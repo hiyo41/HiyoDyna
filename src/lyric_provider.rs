@@ -963,22 +963,26 @@ mod tests {
     fn same_provider_requests_stay_serialized_through_response_body() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let server_active = active.clone();
+        let peak = Arc::new(AtomicUsize::new(1));
         let server_peak = peak.clone();
         let (first_connected_tx, first_connected_rx) = std::sync::mpsc::channel();
+        let (first_returned_tx, first_returned_rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
             let mut handlers = Vec::new();
             for index in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
                 read_request(&mut stream);
-                let running = server_active.fetch_add(1, Ordering::AcqRel) + 1;
-                server_peak.fetch_max(running, Ordering::AcqRel);
                 if index == 0 {
                     first_connected_tx.send(()).unwrap();
+                } else {
+                    // A second connection is allowed only after the first
+                    // request has returned, which also means its body was read.
+                    // Measuring that event directly avoids scheduler-dependent
+                    // races between the final body write and counter updates.
+                    if first_returned_rx.try_recv().is_err() {
+                        server_peak.store(2, Ordering::Release);
+                    }
                 }
-                let handler_active = server_active.clone();
                 handlers.push(std::thread::spawn(move || {
                     stream
                         .write_all(
@@ -988,7 +992,6 @@ mod tests {
                     stream.flush().unwrap();
                     std::thread::sleep(Duration::from_millis(150));
                     stream.write_all(b"{}").unwrap();
-                    handler_active.fetch_sub(1, Ordering::AcqRel);
                 }));
             }
             for handler in handlers {
@@ -1001,7 +1004,9 @@ mod tests {
         let first_client = client.clone();
         let first_url = url.clone();
         let first = std::thread::spawn(move || {
-            request(&first_client, &first_url, Provider::Amll as usize, &|| true)
+            let result = request(&first_client, &first_url, Provider::Amll as usize, &|| true);
+            first_returned_tx.send(()).unwrap();
+            result
         });
         first_connected_rx
             .recv_timeout(Duration::from_secs(2))
@@ -1019,7 +1024,6 @@ mod tests {
             second_result.is_ok(),
             "second request failed: {second_result:?}"
         );
-        assert_eq!(active.load(Ordering::Acquire), 0);
         assert_eq!(
             peak.load(Ordering::Acquire),
             1,
