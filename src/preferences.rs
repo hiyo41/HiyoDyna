@@ -3145,8 +3145,12 @@ pub(crate) mod tests {
                     "Timing offset",
                 ] {
                     let label = crate::i18n::tr_in(language, key);
+                    let measured = painter.width(label, 11.0, false);
+                    eprintln!(
+                        "diagnostic: scale={scale} language={language:?} key={key} measured={measured}"
+                    );
                     assert!(
-                        painter.width(label, 11.0, false) <= 99.0,
+                        measured <= 99.0,
                         "Settings row label is clipped at {scale}x in {language:?}: {label}"
                     );
                 }
