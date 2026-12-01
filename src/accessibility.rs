@@ -18,6 +18,33 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 pub(crate) const MESSAGE: u32 = WM_APP + 41;
 
+#[cfg(test)]
+thread_local! {
+    static SAFE_ARRAY_PUT_FAILURE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static SAFE_ARRAY_DESTROY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn safe_array_put_element(array: *mut SAFEARRAY, index: i32, value: &i32) -> Result<()> {
+    if SAFE_ARRAY_PUT_FAILURE.with(|failure| failure.get()) == Some(index as usize) {
+        return Err(E_INVALIDARG.into());
+    }
+    unsafe { SafeArrayPutElement(array, &index, (value as *const i32).cast()) }
+}
+
+#[cfg(not(test))]
+fn safe_array_put_element(array: *mut SAFEARRAY, index: i32, value: &i32) -> Result<()> {
+    unsafe { SafeArrayPutElement(array, &index, (value as *const i32).cast()) }
+}
+
+fn destroy_safe_array(array: *mut SAFEARRAY) {
+    #[cfg(test)]
+    SAFE_ARRAY_DESTROY_COUNT.with(|count| count.set(count.get() + 1));
+    unsafe {
+        let _ = windows::Win32::System::Ole::SafeArrayDestroy(array);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
     Click(f32, f32),
@@ -92,6 +119,27 @@ impl Data {
         self.native_focused = true;
         self.focused = self.pending_focus.take().flatten();
         Some(self.focused)
+    }
+
+    fn root_rect(&self) -> Option<Rect> {
+        let mut nodes = self.nodes.iter();
+        let first = nodes.next()?.rect;
+        let mut left = first.x;
+        let mut top = first.y;
+        let mut right = first.x + first.w;
+        let mut bottom = first.y + first.h;
+        for node in nodes {
+            left = left.min(node.rect.x);
+            top = top.min(node.rect.y);
+            right = right.max(node.rect.x + node.rect.w);
+            bottom = bottom.max(node.rect.y + node.rect.h);
+        }
+        Some(Rect::new(
+            left,
+            top,
+            (right - left).max(0.0),
+            (bottom - top).max(0.0),
+        ))
     }
 }
 
@@ -204,8 +252,8 @@ impl Host {
                 .map(|n| n.action.clone());
             if let Some(action) = action {
                 d.actions.push(action);
-                unsafe {
-                    PostMessageW(self.hwnd as _, MESSAGE, 0, 0);
+                if unsafe { PostMessageW(self.hwnd as _, MESSAGE, 0, 0) } == 0 {
+                    d.actions.pop();
                 }
             }
         }
@@ -330,8 +378,9 @@ impl Element {
             return Err(windows::core::HRESULT(UIA_E_INVALIDOPERATION as i32).into());
         }
         d.actions.push(action);
-        unsafe {
-            PostMessageW(self.hwnd as _, MESSAGE, 0, 0);
+        if unsafe { PostMessageW(self.hwnd as _, MESSAGE, 0, 0) } == 0 {
+            d.actions.pop();
+            return Err(windows::core::Error::from_thread());
         }
         Ok(())
     }
@@ -380,12 +429,9 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
             } else {
                 UIA_ButtonControlTypeId.0
             })
-        } else if id == UIA_IsEnabledPropertyId {
+        } else if id == UIA_IsEnabledPropertyId || id == UIA_IsKeyboardFocusablePropertyId {
             VARIANT::from(node.enabled)
-        } else if id == UIA_IsKeyboardFocusablePropertyId
-            || id == UIA_IsControlElementPropertyId
-            || id == UIA_IsContentElementPropertyId
-        {
+        } else if id == UIA_IsControlElementPropertyId || id == UIA_IsContentElementPropertyId {
             VARIANT::from(true)
         } else if id == UIA_HasKeyboardFocusPropertyId {
             VARIANT::from(
@@ -455,7 +501,10 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
                 .into_iter()
                 .enumerate()
             {
-                SafeArrayPutElement(array, &(index as i32), (&value as *const i32).cast())?;
+                if let Err(error) = safe_array_put_element(array, index as i32, &value) {
+                    destroy_safe_array(array);
+                    return Err(error);
+                }
             }
             Ok(array)
         }
@@ -467,19 +516,7 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
         // would make magnifiers and screen readers treat the whole island as
         // a single invisible point. Its extent is the union of the nodes.
         let rect = match (self.id, node) {
-            (None, _) if !d.nodes.is_empty() => {
-                let mut left = f32::MAX;
-                let mut top = f32::MAX;
-                let mut right = f32::MIN;
-                let mut bottom = f32::MIN;
-                for node in &d.nodes {
-                    left = left.min(node.rect.x);
-                    top = top.min(node.rect.y);
-                    right = right.max(node.rect.x + node.rect.w);
-                    bottom = bottom.max(node.rect.y + node.rect.h);
-                }
-                Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0))
-            }
+            (None, _) => d.root_rect().unwrap_or_default(),
             (_, node) => node.map_or(Rect::default(), |n| n.rect),
         };
         Ok(UiaRect {
@@ -504,6 +541,9 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
                     return Err(windows::core::HRESULT(UIA_E_ELEMENTNOTENABLED as i32).into());
                 }
             }
+            let previous_focused = d.focused;
+            let previous_pending = d.pending_focus;
+            let previous_action_count = d.actions.len();
             // Queue the native request atomically with its virtual target, so the UI
             // thread cannot receive WM_SETFOCUS before the target is available.
             if !d
@@ -516,9 +556,15 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
                 }
                 d.actions.push(Action::Focus);
             }
-            d.focus(self.id)
+            let target = d.focus(self.id);
+            if unsafe { PostMessageW(self.hwnd as _, MESSAGE, 0, 0) } == 0 {
+                d.focused = previous_focused;
+                d.pending_focus = previous_pending;
+                d.actions.truncate(previous_action_count);
+                return Err(windows::core::Error::from_thread());
+            }
+            target
         };
-        unsafe { PostMessageW(self.hwnd as _, MESSAGE, 0, 0) };
         raise_focus(self.hwnd, &self.data, target);
         Ok(())
     }
@@ -538,15 +584,20 @@ impl IRawElementProviderFragmentRoot_Impl for Element_Impl {
         if !d.alive || d.hidden {
             return Err(UNAVAILABLE.into());
         }
+        let point = (
+            (x as f32 - d.origin.0) / d.scale,
+            (y as f32 - d.origin.1) / d.scale,
+        );
+        if !d
+            .root_rect()
+            .is_some_and(|rect| rect.contains(point.0, point.1))
+        {
+            return Err(windows::core::Error::empty());
+        }
         let id = d
             .nodes
             .iter()
-            .find(|n| {
-                n.rect.contains(
-                    (x as f32 - d.origin.0) / d.scale,
-                    (y as f32 - d.origin.1) / d.scale,
-                )
-            })
+            .find(|n| n.rect.contains(point.0, point.1))
             .map(|n| n.id);
         Ok(self.fragment(id))
     }
@@ -605,15 +656,59 @@ impl IRangeValueProvider_Impl for Element_Impl {
 mod tests {
     use super::*;
 
+    struct TestWindow(windows_sys::Win32::Foundation::HWND);
+
+    impl TestWindow {
+        fn new() -> Self {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP};
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    "STATIC"
+                        .encode_utf16()
+                        .chain(Some(0))
+                        .collect::<Vec<_>>()
+                        .as_ptr(),
+                    std::ptr::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    20,
+                    20,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!hwnd.is_null());
+            Self(hwnd)
+        }
+
+        fn destroyed() -> usize {
+            let window = Self::new();
+            let hwnd = window.0 as usize;
+            drop(window);
+            hwnd
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+        }
+    }
+
     #[test]
     fn accessible_focus_waits_for_native_focus() {
+        let window = TestWindow::new();
         let data = Arc::new(Mutex::new(Data {
             alive: true,
             nodes: vec![Node::button(1, "Play", Rect::default(), true)],
             ..Default::default()
         }));
         let provider: IRawElementProviderFragment = Element {
-            hwnd: 0,
+            hwnd: window.0 as usize,
             data: data.clone(),
             id: Some(1),
         }
@@ -774,8 +869,9 @@ mod tests {
 
     #[test]
     fn hiding_discards_queued_actions_and_rejects_cached_providers_until_restored() {
+        let window = TestWindow::new();
         let host = Host {
-            hwnd: 0,
+            hwnd: window.0 as usize,
             data: Arc::new(Mutex::new(Data {
                 alive: true,
                 nodes: vec![Node::button(1, "Play", Rect::default(), true)],
@@ -787,13 +883,13 @@ mod tests {
             })),
         };
         let root: IRawElementProviderFragment = Element {
-            hwnd: 0,
+            hwnd: window.0 as usize,
             data: host.data.clone(),
             id: None,
         }
         .into();
         let child: IInvokeProvider = Element {
-            hwnd: 0,
+            hwnd: window.0 as usize,
             data: host.data.clone(),
             id: Some(1),
         }
@@ -820,6 +916,7 @@ mod tests {
 
     #[test]
     fn accessible_transport_enforces_disabled_state_and_queues_enabled_action() {
+        let window = TestWindow::new();
         let data = Arc::new(Mutex::new(Data {
             alive: true,
             nodes: vec![Node::button(
@@ -831,7 +928,7 @@ mod tests {
             ..Default::default()
         }));
         let provider: IInvokeProvider = Element {
-            hwnd: 0,
+            hwnd: window.0 as usize,
             data: data.clone(),
             id: Some(1),
         }
@@ -846,6 +943,7 @@ mod tests {
 
     #[test]
     fn accessible_seek_rejects_nonfinite_and_out_of_range_values() {
+        let window = TestWindow::new();
         let mut node = Node::button(7, "Playback position", Rect::default(), true);
         node.range = Some((10.0, 200.0));
         let data = Arc::new(Mutex::new(Data {
@@ -854,7 +952,7 @@ mod tests {
             ..Default::default()
         }));
         let provider: IRangeValueProvider = Element {
-            hwnd: 0,
+            hwnd: window.0 as usize,
             data: data.clone(),
             id: Some(7),
         }
@@ -866,5 +964,139 @@ mod tests {
             data.lock().unwrap().actions.first(),
             Some(Action::Seek(50.0))
         ));
+    }
+
+    #[test]
+    fn point_queries_outside_the_root_return_no_provider() {
+        let data = Arc::new(Mutex::new(Data {
+            alive: true,
+            scale: 1.0,
+            nodes: vec![
+                Node::button(1, "First", Rect::new(0.0, 0.0, 10.0, 10.0), true),
+                Node::button(2, "Second", Rect::new(20.0, 20.0, 10.0, 10.0), true),
+            ],
+            ..Default::default()
+        }));
+        let root: IRawElementProviderFragmentRoot = Element {
+            hwnd: 0,
+            data,
+            id: None,
+        }
+        .into();
+        let gap = unsafe { root.ElementProviderFromPoint(15.0, 15.0) }.unwrap();
+        assert!(
+            unsafe { gap.GetRuntimeId() }.unwrap().is_null(),
+            "a gap inside the root bounds still belongs to the root"
+        );
+        assert!(
+            unsafe { root.ElementProviderFromPoint(100.0, 100.0) }.is_err(),
+            "an outside point must not be clamped to the Island root"
+        );
+    }
+
+    #[test]
+    fn disabled_controls_are_not_keyboard_focusable() {
+        let data = Arc::new(Mutex::new(Data {
+            alive: true,
+            nodes: vec![Node::button(1, "Next", Rect::default(), false)],
+            ..Default::default()
+        }));
+        let provider: IRawElementProviderSimple = Element {
+            hwnd: 0,
+            data: data.clone(),
+            id: Some(1),
+        }
+        .into();
+        let focusable = || {
+            bool::try_from(
+                &unsafe { provider.GetPropertyValue(UIA_IsKeyboardFocusablePropertyId) }.unwrap(),
+            )
+            .unwrap()
+        };
+        assert!(!focusable());
+        data.lock().unwrap().nodes[0].enabled = true;
+        assert!(focusable());
+    }
+
+    #[test]
+    fn failed_invoke_post_rolls_back_the_queued_action() {
+        let data = Arc::new(Mutex::new(Data {
+            alive: true,
+            nodes: vec![Node::button(1, "Play", Rect::default(), true)],
+            ..Default::default()
+        }));
+        let provider: IInvokeProvider = Element {
+            hwnd: TestWindow::destroyed(),
+            data: data.clone(),
+            id: Some(1),
+        }
+        .into();
+        assert!(unsafe { provider.Invoke() }.is_err());
+        assert!(data.lock().unwrap().actions.is_empty());
+    }
+
+    #[test]
+    fn failed_focus_post_rolls_back_focus_and_action_state() {
+        let data = Arc::new(Mutex::new(Data {
+            alive: true,
+            nodes: vec![Node::button(1, "Play", Rect::default(), true)],
+            ..Default::default()
+        }));
+        let provider: IRawElementProviderFragment = Element {
+            hwnd: TestWindow::destroyed(),
+            data: data.clone(),
+            id: Some(1),
+        }
+        .into();
+        assert!(unsafe { provider.SetFocus() }.is_err());
+        let d = data.lock().unwrap();
+        assert_eq!(d.focused, None);
+        assert_eq!(d.pending_focus, None);
+        assert!(d.actions.is_empty());
+    }
+
+    #[test]
+    fn failed_runtime_id_insert_destroys_the_safe_array() {
+        SAFE_ARRAY_DESTROY_COUNT.with(|count| count.set(0));
+        SAFE_ARRAY_PUT_FAILURE.with(|failure| failure.set(Some(1)));
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SAFE_ARRAY_PUT_FAILURE.with(|failure| failure.set(None));
+            }
+        }
+        let _reset = Reset;
+        let provider: IRawElementProviderFragment = Element {
+            hwnd: 0,
+            data: Arc::new(Mutex::new(Data {
+                alive: true,
+                ..Default::default()
+            })),
+            id: Some(7),
+        }
+        .into();
+        let result = unsafe { provider.GetRuntimeId() };
+        if let Ok(array) = &result {
+            unsafe {
+                let _ = windows::Win32::System::Ole::SafeArrayDestroy(*array);
+            };
+        }
+        assert!(result.is_err(), "the second inserted value must fail");
+        assert_eq!(SAFE_ARRAY_DESTROY_COUNT.with(|count| count.get()), 1);
+    }
+
+    #[test]
+    fn failed_host_activation_post_rolls_back_the_queued_action() {
+        let host = Host {
+            hwnd: TestWindow::destroyed(),
+            data: Arc::new(Mutex::new(Data {
+                alive: true,
+                nodes: vec![Node::button(1, "Play", Rect::default(), true)],
+                focused: Some(1),
+                ..Default::default()
+            })),
+        };
+        host.activate();
+        assert!(host.data.lock().unwrap().actions.is_empty());
     }
 }

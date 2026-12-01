@@ -42,17 +42,33 @@ export function initDownload(): void {
 }
 
 async function fetchLatest(): Promise<void> {
+  const headers = { Accept: 'application/vnd.github+json' };
   try {
-    const response = await fetch(
-      'https://api.github.com/repos/hiyo41/HiyoDyna/releases?per_page=20',
-      { headers: { Accept: 'application/vnd.github+json' } },
+    const latestResponse = await fetch(
+      'https://api.github.com/repos/hiyo41/HiyoDyna/releases/latest',
+      { headers },
     );
 
+    if (latestResponse.ok) {
+      const latest = (await latestResponse.json()) as Release;
+      if (!latest || Array.isArray(latest)) return;
+      const info = selectRelease([latest]);
+      if (!info) return;
+      applyDownloadInfo(info);
+      writeCache(info);
+      return;
+    }
+
+    if (latestResponse.status !== 404) return;
+
+    const response = await fetch(
+      'https://api.github.com/repos/hiyo41/HiyoDyna/releases?per_page=20',
+      { headers },
+    );
     if (!response.ok) return;
 
     const data = (await response.json()) as Release[];
     if (!Array.isArray(data)) return;
-
     const info = selectRelease(data);
     if (!info) return;
 

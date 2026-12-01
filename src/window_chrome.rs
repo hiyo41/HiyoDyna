@@ -73,11 +73,13 @@ mod native {
         from: RECT,
         to: RECT,
         updated: Instant,
+        restoring: bool,
     }
 
     #[derive(Default)]
     struct Motion {
         restore: Option<RECT>,
+        expanded: bool,
         transition: Option<Transition>,
     }
 
@@ -471,13 +473,22 @@ mod native {
             GetWindowRect(hwnd, &mut current);
             let work = crate::island_surface::work_area(current);
             let scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-            let to = {
+            let (to, restoring) = {
                 let mut motion = chrome.motion.borrow_mut();
-                if let Some(restore) = motion.restore.take() {
+                let restoring = motion.expanded;
+                motion.expanded = !restoring;
+                if restoring {
                     RemovePropW(hwnd, wide("HiyoDynaExpanded").as_ptr());
-                    crate::island_surface::fit_rect(restore, work)
+                    let restore = motion
+                        .restore
+                        .expect("expanded chrome retains its restore rectangle");
+                    (crate::island_surface::fit_rect(restore, work), true)
                 } else {
-                    motion.restore = Some(current);
+                    // A reversal reuses the original rectangle. Only a new
+                    // expansion after a settled restore captures a new one.
+                    if motion.restore.is_none() {
+                        motion.restore = Some(current);
+                    }
                     SetPropW(
                         hwnd,
                         wide("HiyoDynaExpanded").as_ptr(),
@@ -487,14 +498,17 @@ mod native {
                     let height = (760.0 * scale).round() as i32;
                     let left = current.left + (current.right - current.left - width) / 2;
                     let top = current.top;
-                    crate::island_surface::fit_rect(
-                        RECT {
-                            left,
-                            top,
-                            right: left + width,
-                            bottom: top + height,
-                        },
-                        work,
+                    (
+                        crate::island_surface::fit_rect(
+                            RECT {
+                                left,
+                                top,
+                                right: left + width,
+                                bottom: top + height,
+                            },
+                            work,
+                        ),
+                        false,
                     )
                 }
             };
@@ -514,6 +528,7 @@ mod native {
                 from: current,
                 to,
                 updated: Instant::now(),
+                restoring,
             });
             SetTimer(hwnd, MOTION, 15, None);
             refresh(hwnd);
@@ -560,12 +575,13 @@ mod native {
                 } else {
                     t.to
                 };
+                let settled_restore = !moving && t.restoring;
                 if !moving {
                     motion.transition = None;
                 }
-                (rect, moving)
+                (rect, moving, settled_restore)
             };
-            let (r, moving) = next;
+            let (r, moving, settled_restore) = next;
             SetWindowPos(
                 hwnd,
                 null_mut(),
@@ -577,6 +593,9 @@ mod native {
             );
             if !moving {
                 KillTimer(hwnd, MOTION);
+                if settled_restore {
+                    chrome.motion.borrow_mut().restore = None;
+                }
             }
         }
     }
@@ -677,6 +696,92 @@ mod tests {
             );
             DestroyWindow(host);
             DestroyWindow(owner);
+        }
+    }
+
+    #[test]
+    #[ignore = "Creates a native utility host and reverses real expand/restore transitions; run serially"]
+    fn expand_restore_reversals_preserve_the_original_rectangle() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+            let host = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                null(),
+                WS_OVERLAPPEDWINDOW,
+                120,
+                120,
+                500,
+                400,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!host.is_null());
+            struct Cleanup(HWND);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    unsafe { DestroyWindow(self.0) };
+                }
+            }
+            let _cleanup = Cleanup(host);
+            install(host, true, false).unwrap();
+            let original = RECT {
+                left: 120,
+                top: 120,
+                right: 620,
+                bottom: 520,
+            };
+            SendMessageW(host, WM_COMMAND, MAXIMIZE as usize, 0);
+            for _ in 0..8 {
+                SendMessageW(host, WM_TIMER, 0x4953, 0);
+            }
+            SendMessageW(host, WM_COMMAND, MAXIMIZE as usize, 0);
+            for _ in 0..3 {
+                SendMessageW(host, WM_TIMER, 0x4953, 0);
+            }
+            SendMessageW(host, WM_COMMAND, MAXIMIZE as usize, 0);
+            for _ in 0..4 {
+                SendMessageW(host, WM_TIMER, 0x4953, 0);
+            }
+            SendMessageW(host, WM_COMMAND, MAXIMIZE as usize, 0);
+            for _ in 0..200 {
+                SendMessageW(host, WM_TIMER, 0x4953, 0);
+            }
+            let mut restored = RECT::default();
+            GetWindowRect(host, &mut restored);
+            assert_eq!(
+                (restored.left, restored.top, restored.right, restored.bottom,),
+                (original.left, original.top, original.right, original.bottom),
+                "reversals must not capture an intermediate rectangle"
+            );
+            SetWindowPos(
+                host,
+                null_mut(),
+                200,
+                140,
+                500,
+                400,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            SendMessageW(host, WM_COMMAND, MAXIMIZE as usize, 0);
+            for _ in 0..200 {
+                SendMessageW(host, WM_TIMER, 0x4953, 0);
+            }
+            SendMessageW(host, WM_COMMAND, MAXIMIZE as usize, 0);
+            for _ in 0..200 {
+                SendMessageW(host, WM_TIMER, 0x4953, 0);
+            }
+            GetWindowRect(host, &mut restored);
+            assert_eq!(
+                (restored.left, restored.top, restored.right, restored.bottom,),
+                (200, 140, 700, 540),
+                "a settled restore must clear the old rectangle for the next expansion"
+            );
         }
     }
 

@@ -172,11 +172,16 @@ pub(crate) fn run() -> Result<(), String> {
             return Err(error);
         }
 
-        let result = run_loop(hwnd);
+        let (result, media_shutdown) = run_loop(hwnd);
         if IsWindow(hwnd) != 0 {
             DestroyWindow(hwnd);
         }
         UnregisterClassW(class_name.as_ptr(), instance);
+        // Native UI teardown is complete. The dedicated shutdown thread joins
+        // the media worker and its COM apartment before the process may exit.
+        if let Some(media_shutdown) = media_shutdown {
+            media_shutdown.join();
+        }
         let exit_action = result?;
         drop(_instance_guard);
         if exit_action == ExitAction::Restart
@@ -197,13 +202,28 @@ fn tolerate<T>(context: &str, action: impl FnOnce() -> Result<T, String>) -> Opt
         .ok()
 }
 
-fn run_loop(hwnd: HWND) -> Result<ExitAction, String> {
+fn run_loop(
+    hwnd: HWND,
+) -> (
+    Result<ExitAction, String>,
+    Option<crate::media::MediaShutdown>,
+) {
+    let mut surface = None;
+    let result = run_loop_inner(hwnd, &mut surface);
+    let media_shutdown = surface
+        .as_mut()
+        .map(|surface| surface.player.worker.shutdown());
+    (result, media_shutdown)
+}
+
+fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<ExitAction, String> {
     let mut scale = window_scale(hwnd);
     let mut settings = Settings::load();
     crate::i18n::set_language(settings.language);
     let mut exit_action = ExitAction::Exit;
     let mut clock = ClockSnapshot::now();
-    let mut surface = Surface::new(canvas_size(scale), scale)?;
+    *surface_slot = Some(Surface::new(canvas_size(scale), scale)?);
+    let surface = surface_slot.as_mut().expect("surface was just initialized");
     surface.hotkey = HotkeyGuard::register(hwnd, settings.shortcut, None);
     surface.shortcut_available = surface.hotkey.is_some();
     if !surface.shortcut_available {
@@ -344,7 +364,7 @@ fn run_loop(hwnd: HWND) -> Result<ExitAction, String> {
                             &mut settings,
                             &mut animation,
                             &mut animation_timer,
-                            &mut surface,
+                            surface,
                             tray.as_mut(),
                             scale,
                             &mut position,
@@ -415,7 +435,7 @@ fn run_loop(hwnd: HWND) -> Result<ExitAction, String> {
                             &mut settings,
                             &mut animation,
                             &mut animation_timer,
-                            &mut surface,
+                            surface,
                             scale,
                             &mut position,
                             &clock,
@@ -447,7 +467,7 @@ fn run_loop(hwnd: HWND) -> Result<ExitAction, String> {
                                     tray.as_mut(),
                                     &mut settings,
                                     &mut animation,
-                                    &mut surface,
+                                    surface,
                                     scale,
                                     &mut position,
                                     &clock,
@@ -491,7 +511,7 @@ fn run_loop(hwnd: HWND) -> Result<ExitAction, String> {
                                         &mut settings,
                                         &mut animation,
                                         &mut animation_timer,
-                                        &mut surface,
+                                        surface,
                                         tray.as_mut(),
                                         scale,
                                         &mut position,
@@ -514,7 +534,7 @@ fn run_loop(hwnd: HWND) -> Result<ExitAction, String> {
                                         tray.as_mut(),
                                         &mut settings,
                                         &mut animation,
-                                        &mut surface,
+                                        surface,
                                         scale,
                                         &mut position,
                                         &clock,
@@ -668,7 +688,7 @@ fn run_loop(hwnd: HWND) -> Result<ExitAction, String> {
                             &mut settings,
                             &mut animation,
                             &mut animation_timer,
-                            &mut surface,
+                            surface,
                             tray.as_mut(),
                             scale,
                             &mut position,
@@ -688,7 +708,7 @@ fn run_loop(hwnd: HWND) -> Result<ExitAction, String> {
                             tray.as_mut(),
                             &mut settings,
                             &mut animation,
-                            &mut surface,
+                            surface,
                             scale,
                             &mut position,
                             &clock,
@@ -1017,8 +1037,7 @@ fn run_loop(hwnd: HWND) -> Result<ExitAction, String> {
                         >= Duration::from_millis(u64::from(HOVER_RECHECK_MILLISECONDS))
                     {
                         last_hover_poll = now;
-                        let inside =
-                            hover_inside(hwnd, &mut surface, &animation, position, &settings);
+                        let inside = hover_inside(hwnd, surface, &animation, position, &settings);
                         let command = hover.pointer_moved(inside);
                         tolerate("hover update", || {
                             set_hover(
@@ -1041,8 +1060,7 @@ fn run_loop(hwnd: HWND) -> Result<ExitAction, String> {
                     }
                     if hover_grace_deadline.is_some_and(|deadline| now >= deadline) {
                         hover_grace_deadline = None;
-                        let inside =
-                            hover_inside(hwnd, &mut surface, &animation, position, &settings);
+                        let inside = hover_inside(hwnd, surface, &animation, position, &settings);
                         let command = hover.grace_expired(inside);
                         tolerate("hover update", || {
                             set_hover(
@@ -1319,7 +1337,10 @@ unsafe extern "system" fn window_proc(
     // No Rust state or allocation crosses this callback, including synchronous Win32 reentry.
     match message {
         message if refresh_message_for(message).is_some() => {
-            // DPI/display notifications are sent directly to WndProc, not queued for GetMessageW.
+            if message == WM_SETTINGCHANGE {
+                crate::animation::refresh_reduced_motion();
+            }
+            // DPI/display/settings notifications are sent directly to WndProc, not queued for GetMessageW.
             unsafe { PostMessageW(hwnd, WM_APP_REFRESH_DISPLAY, 0, 0) };
             0
         }
@@ -1574,10 +1595,18 @@ impl Surface {
         Ok(())
     }
     fn set_fullscreen(&mut self, hwnd: HWND, hidden: bool) -> Result<(), String> {
-        self.update_input_style(hwnd, hidden || self.passthrough)?;
+        if hidden && let Some(access) = &self.access {
+            access.set_hidden(true);
+        }
+        if let Err(error) = self.update_input_style(hwnd, hidden || self.passthrough) {
+            if hidden && let Some(access) = &self.access {
+                access.set_hidden(false);
+            }
+            return Err(error);
+        }
         self.fullscreen.hidden = hidden;
-        if let Some(access) = &self.access {
-            access.set_hidden(hidden);
+        if !hidden && let Some(access) = &self.access {
+            access.set_hidden(false);
         }
         self.visibility_updated = Instant::now();
         Ok(())
@@ -1787,7 +1816,8 @@ impl Surface {
             compact_lyric && self.player.snapshot.playing && !self.fullscreen.hidden,
         );
         if compact_mix > 0.0 {
-            self.cover_glow.draw(pixels, self.size, params);
+            self.cover_glow
+                .draw_with_compact_mix(pixels, self.size, params, compact_mix);
         }
         self.text.update(clock, settings.clock);
         let music_mix = self.page_fade.advance(self.player.music, Instant::now());
@@ -2182,7 +2212,8 @@ fn centered_x(left: i32, monitor_width: i32, window_width: i32) -> i32 {
 }
 
 fn refresh_message_for(message: u32) -> Option<u32> {
-    matches!(message, WM_DPICHANGED | WM_DISPLAYCHANGE).then_some(WM_APP_REFRESH_DISPLAY)
+    matches!(message, WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE)
+        .then_some(WM_APP_REFRESH_DISPLAY)
 }
 
 fn scale_shape(state: ShapeState, scale: f32) -> ShapeState {
@@ -3000,7 +3031,9 @@ fn apply_tray_command(
     }
     surface.draw(animation.current, scale, settings, clock, animation.hover);
     surface.present(hwnd, *position)?;
-    settings.save();
+    settings
+        .save()
+        .map_err(|error| format!("could not save settings: {error}"))?;
     Ok(())
 }
 
@@ -3034,7 +3067,9 @@ mod tests {
     use super::{WM_APP_REFRESH_DISPLAY, centered_x, refresh_message_for, scale_shape};
     use crate::animation::COMPACT;
     use std::sync::atomic::Ordering;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_DISPLAYCHANGE, WM_DPICHANGED, WM_TIMER};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE, WM_TIMER,
+    };
 
     #[test]
     fn menu_watchdog_ignores_the_opening_press_and_clicks_inside() {
@@ -4464,7 +4499,7 @@ mod tests {
                             "Island settling: dot_top={dot_top}, window_top={}, expected_top={expected_top}, scale={}, root={}",
                             window_rect.top,
                             window_scale(hwnd),
-                            root.CurrentName().unwrap()
+                            root.CurrentName().unwrap().display()
                         );
                         crate::preferences::tests::save_window(
                             hwnd,
@@ -4510,6 +4545,7 @@ mod tests {
                         assert!(
                             root.CurrentName()
                                 .unwrap()
+                                .display()
                                 .to_string()
                                 .starts_with("HiyoDyna: "),
                             "{reason}"
@@ -4550,6 +4586,7 @@ mod tests {
                 assert!(
                     root.CurrentName()
                         .unwrap()
+                        .display()
                         .to_string()
                         .starts_with("HiyoDyna: "),
                     "Ctrl+wheel must browse without changing pages"
@@ -4565,7 +4602,7 @@ mod tests {
                 let mut source_picker = None;
                 for i in 0..nodes.Length().unwrap() {
                     let node = nodes.GetElement(i).unwrap();
-                    let name = node.CurrentName().unwrap().to_string();
+                    let name = node.CurrentName().unwrap().display().to_string();
                     println!("Island UIA: {name}");
                     found |= name == "Clock page";
                     if name == "Settings" {
@@ -4916,13 +4953,16 @@ mod tests {
                 drop(fixture);
                 CoUninitialize();
             });
-            let result = run_loop(hwnd);
+            let (result, media_shutdown) = run_loop(hwnd);
             driver.join().unwrap();
-            result.unwrap();
             if IsWindow(hwnd) != 0 {
                 DestroyWindow(hwnd);
             }
             UnregisterClassW(class_name.as_ptr(), instance);
+            if let Some(media_shutdown) = media_shutdown {
+                media_shutdown.join();
+            }
+            result.unwrap();
         }
     }
 
@@ -4982,6 +5022,59 @@ mod tests {
             Some(WM_APP_REFRESH_DISPLAY)
         );
         assert_eq!(refresh_message_for(WM_TIMER), None);
+        assert_eq!(
+            refresh_message_for(WM_SETTINGCHANGE),
+            Some(WM_APP_REFRESH_DISPLAY),
+            "live accessibility preference changes must refresh the rendered frame"
+        );
+    }
+
+    #[test]
+    #[ignore = "Changes and restores the real Windows animation preference; run serially"]
+    fn wm_settingchange_refreshes_live_reduced_motion() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SPI_SETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        unsafe {
+            let mut original = 0_i32;
+            assert_ne!(
+                SystemParametersInfoW(
+                    SPI_GETCLIENTAREAANIMATION,
+                    0,
+                    (&mut original as *mut i32).cast(),
+                    0,
+                ),
+                0
+            );
+            struct Restore(i32);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    unsafe {
+                        SystemParametersInfoW(
+                            SPI_SETCLIENTAREAANIMATION,
+                            0,
+                            self.0 as usize as *mut core::ffi::c_void,
+                            0,
+                        );
+                    }
+                    crate::animation::force_reduced_motion(false);
+                }
+            }
+            let _restore = Restore(original);
+            crate::animation::force_reduced_motion(original == 0);
+            let changed = i32::from(original == 0);
+            assert_ne!(
+                SystemParametersInfoW(
+                    SPI_SETCLIENTAREAANIMATION,
+                    0,
+                    changed as usize as *mut core::ffi::c_void,
+                    0,
+                ),
+                0
+            );
+            super::window_proc(std::ptr::null_mut(), WM_SETTINGCHANGE, 0, 0);
+            assert_eq!(crate::animation::reduced_motion(), changed == 0);
+        }
     }
 
     #[test]

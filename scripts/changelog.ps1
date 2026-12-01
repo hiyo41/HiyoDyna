@@ -2,13 +2,32 @@ param(
     [string]$FromTag = "",
     [string]$ToTag = "HEAD",
     [string]$CompareTag = "",
-    [string]$Output = "release-notes.md"
+    [string]$Output = "release-notes.md",
+    [switch]$FromLatestOfficial
 )
 
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 
 $repo = if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { "hiyo41/HiyoDyna" }
+if ($FromLatestOfficial -and $FromTag) {
+    throw "FromTag and FromLatestOfficial cannot be used together."
+}
+if ($FromLatestOfficial) {
+    $latestResponse = gh api "repos/$repo/releases/latest" 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        $latest = $latestResponse | ConvertFrom-Json
+        if (-not $latest.tag_name) {
+            throw "The latest official release response did not include a tag."
+        }
+        $FromTag = [string]$latest.tag_name
+    } else {
+        $message = $latestResponse | Out-String
+        if ($message -notmatch '\b404\b') {
+            throw "Could not resolve the latest official release: $message"
+        }
+    }
+}
 foreach ($ref in @($FromTag, $ToTag, $CompareTag)) {
     if ($ref -and $ref -notmatch '^[A-Za-z0-9._/-]+$') {
         throw "Invalid git ref: $ref"
