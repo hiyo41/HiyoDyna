@@ -9,13 +9,13 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, HWND,
-    SYSTEMTIME, SetLastError, WAIT_ABANDONED, WAIT_OBJECT_0,
+    CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, HWND, SYSTEMTIME, WAIT_ABANDONED,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, WaitForSingleObject,
+    QueryFullProcessImageNameW, ReleaseMutex, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -281,16 +281,29 @@ fn stage_paths(installed: &Path) -> ApplyPaths {
         staged: install_dir.join("HiyoDyna.update.exe"),
         manifest: install_dir.join("HiyoDyna.update.txt"),
         installed: installed.to_path_buf(),
-        state: state_path().unwrap_or_else(|| install_dir.join("update-state.ini")),
+        state: state_path(installed).unwrap_or_else(|| install_dir.join("update-state.ini")),
     }
 }
 
-fn state_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|base| {
+fn state_path(installed: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    let install_dir = installed
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let identity = fs::canonicalize(install_dir).unwrap_or_else(|_| install_dir.to_path_buf());
+    let mut bytes = Vec::new();
+    for unit in identity.as_os_str().encode_wide() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let hash = crate::sha256::to_hex(&crate::sha256::hash_bytes(&bytes).ok()?);
+    Some(
         PathBuf::from(base)
             .join("HiyoDyna")
-            .join("update-state.ini")
-    })
+            .join(format!("update-state-{hash}.ini")),
+    )
 }
 
 fn read_manifest(path: &Path) -> Option<StageManifest> {
@@ -374,10 +387,8 @@ fn read_state_from(path: &Path) -> UpdateState {
         .unwrap_or_default()
 }
 
-fn read_state() -> UpdateState {
-    state_path()
-        .map(|path| read_state_from(&path))
-        .unwrap_or_default()
+fn read_state(installed: &Path) -> UpdateState {
+    read_state_from(&stage_paths(installed).state)
 }
 
 fn write_state(path: &Path, state: &UpdateState) {
@@ -443,20 +454,25 @@ fn select_from_atom(entries: &[Release], channel: UpdateChannel) -> Option<Relea
     match channel {
         UpdateChannel::Build => entries
             .iter()
-            .find(|entry| is_pre_release(&entry.tag))
+            .filter(|entry| is_pre_release(&entry.tag))
+            .max_by(|left, right| {
+                let left = left.tag.trim_start_matches("pre-").trim_start_matches('0');
+                let right = right.tag.trim_start_matches("pre-").trim_start_matches('0');
+                left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+            })
             .cloned(),
         UpdateChannel::Stable => entries
             .iter()
             .find(|entry| is_official_tag(&entry.tag))
-            .or_else(|| entries.iter().find(|entry| is_pre_release(&entry.tag)))
-            .cloned(),
+            .cloned()
+            .or_else(|| select_from_atom(entries, UpdateChannel::Build)),
     }
 }
 
 fn stable_candidate(latest: Option<Release>, atom: &[Release]) -> Option<Release> {
     latest
         .filter(|release| is_official_tag(&release.tag))
-        .or_else(|| select_from_atom(atom, UpdateChannel::Build))
+        .or_else(|| select_from_atom(atom, UpdateChannel::Stable))
 }
 
 fn parse_rfc3339(text: &str) -> Option<i64> {
@@ -687,6 +703,17 @@ fn apply_staged_update(
     current_channel: UpdateChannel,
     launch: &mut dyn FnMut(&Path) -> Result<(), String>,
 ) -> Result<ApplyOutcome, String> {
+    apply_staged_update_with_rename(paths, current_channel, launch, |from, to| {
+        fs::rename(from, to)
+    })
+}
+
+fn apply_staged_update_with_rename(
+    paths: &ApplyPaths,
+    current_channel: UpdateChannel,
+    launch: &mut dyn FnMut(&Path) -> Result<(), String>,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<ApplyOutcome, String> {
     let manifest = read_manifest(&paths.manifest).ok_or("staged update has no valid manifest")?;
     let actual = crate::sha256::to_hex(&crate::sha256::hash_file(&paths.staged)?);
     if !actual.eq_ignore_ascii_case(manifest.sha256.trim()) {
@@ -709,31 +736,48 @@ fn apply_staged_update(
     if paths.installed.exists() {
         let _ = fs::remove_file(&old);
     } else if old.exists() {
-        fs::rename(&old, &paths.installed)
+        rename(&old, &paths.installed)
             .map_err(|error| format!("could not restore the previous exe: {error}"))?;
     }
     let had_installed = paths.installed.exists();
     if had_installed {
-        fs::rename(&paths.installed, &old)
+        rename(&paths.installed, &old)
             .map_err(|error| format!("could not back up the installed exe: {error}"))?;
     }
-    fs::rename(&paths.staged, &paths.installed).map_err(|error| {
-        if had_installed {
-            let _ = fs::rename(&old, &paths.installed);
+    if let Err(error) = rename(&paths.staged, &paths.installed) {
+        let mut errors = vec![format!(
+            "could not install the staged exe from {} to {}: {error}",
+            paths.staged.display(),
+            paths.installed.display()
+        )];
+        if had_installed && let Err(restore) = rename(&old, &paths.installed) {
+            errors.push(format!(
+                "could not restore the previous exe from {} to {}: {restore}",
+                old.display(),
+                paths.installed.display()
+            ));
         }
-        format!("could not install the staged exe: {error}")
-    })?;
+        return Err(errors.join("; "));
+    }
 
     if let Err(error) = launch(&paths.installed) {
-        let _ = fs::rename(&paths.installed, &paths.staged);
-        if had_installed {
-            fs::rename(&old, &paths.installed)
-                .map_err(|restore| format!("could not restore the previous exe: {restore}"))?;
+        let mut errors = vec![format!("could not launch the updated exe: {error}")];
+        if let Err(rollback) = rename(&paths.installed, &paths.staged) {
+            errors.push(format!(
+                "could not return the failed exe to the staged path {:?}: {rollback}",
+                paths.staged
+            ));
+        }
+        if had_installed && let Err(restore) = rename(&old, &paths.installed) {
+            errors.push(format!(
+                "could not restore the previous exe from {:?}: {restore}",
+                old
+            ));
         }
         let mut state = read_state_from(&paths.state);
         state.failed_tag = Some(manifest.tag.clone());
         write_state(&paths.state, &state);
-        return Err(format!("could not launch the updated exe: {error}"));
+        return Err(errors.join("; "));
     }
 
     write_state(
@@ -1249,11 +1293,16 @@ pub(crate) fn cleanup_old_binary() {
 }
 
 pub(crate) fn applied_tag() -> Option<String> {
-    read_state().applied_tag.or_else(|| {
-        BUILD_TAG
-            .filter(|tag| !tag.trim().is_empty())
-            .map(std::string::ToString::to_string)
-    })
+    std::env::current_exe()
+        .ok()
+        .map(|exe| read_state(&exe))
+        .unwrap_or_default()
+        .applied_tag
+        .or_else(|| {
+            BUILD_TAG
+                .filter(|tag| !tag.trim().is_empty())
+                .map(std::string::ToString::to_string)
+        })
 }
 
 pub(crate) fn log_path() -> String {
@@ -1309,7 +1358,7 @@ fn perform_check(channel: UpdateChannel) -> CheckOutcome {
         }
     };
 
-    let state = read_state();
+    let state = read_state(&exe);
     if state.failed_tag.as_deref() == Some(release.tag.as_str()) {
         log(&format!(
             "skipping {} after an earlier apply failure",
@@ -1454,17 +1503,22 @@ fn timestamp() -> String {
     )
 }
 
-struct UpdateMutex(HANDLE);
+struct UpdateMutex {
+    handle: HANDLE,
+    owned: bool,
+}
 
 impl Drop for UpdateMutex {
     fn drop(&mut self) {
-        unsafe { CloseHandle(self.0) };
+        if self.owned {
+            unsafe { ReleaseMutex(self.handle) };
+        }
+        unsafe { CloseHandle(self.handle) };
     }
 }
 
 fn acquire_update_mutex() -> Option<UpdateMutex> {
     let name = wide(UPDATE_MUTEX_NAME);
-    unsafe { SetLastError(0) };
     let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
     if handle.is_null() {
         log(&format!(
@@ -1473,15 +1527,18 @@ fn acquire_update_mutex() -> Option<UpdateMutex> {
         ));
         return None;
     }
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let wait = unsafe { WaitForSingleObject(handle, 60_000) };
-        if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
-            log("timed out waiting for another update helper");
-            unsafe { CloseHandle(handle) };
-            return None;
-        }
+    // A newly created mutex is not owned because bInitialOwner is false.
+    // WAIT_ABANDONED also transfers ownership to this thread.
+    let wait = unsafe { WaitForSingleObject(handle, 60_000) };
+    if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+        log("timed out waiting for another update helper");
+        unsafe { CloseHandle(handle) };
+        return None;
     }
-    Some(UpdateMutex(handle))
+    Some(UpdateMutex {
+        handle,
+        owned: true,
+    })
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -1689,6 +1746,94 @@ mod tests {
     }
 
     #[test]
+    fn combined_rollback_failures_report_every_error_and_retain_recovery_artifacts() {
+        let dir = unique_temp_dir("apply-rollback-errors");
+        let paths = test_stage(&dir, b"old", b"new", UpdateChannel::Build, "pre-9");
+        let old = super::old_path(&paths.installed);
+        let mut installed_lock = None;
+        let result = super::apply_staged_update(&paths, UpdateChannel::Build, &mut |path| {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Keep the failed exe open without delete sharing so both rollback
+            // renames fail and the original must remain available for recovery.
+            installed_lock = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(path)
+                    .unwrap(),
+            );
+            Err("simulated launch failure".into())
+        });
+
+        let error = result.unwrap_err();
+        assert!(error.contains("simulated launch failure"), "{error}");
+        assert!(error.contains("staged"), "{error}");
+        assert!(error.contains("restore"), "{error}");
+        assert_eq!(std::fs::read(&paths.installed).unwrap(), b"new");
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        assert!(paths.manifest.is_file());
+        assert_eq!(
+            super::read_state_from(&paths.state).failed_tag.as_deref(),
+            Some("pre-9")
+        );
+        drop(installed_lock);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn install_and_restore_failures_report_both_paths_and_keep_recovery_files() {
+        let dir = unique_temp_dir("apply-install-restore-errors");
+        let paths = test_stage(&dir, b"old", b"new", UpdateChannel::Build, "pre-10");
+        let old = super::old_path(&paths.installed);
+        let mut calls = 0;
+        let result = super::apply_staged_update_with_rename(
+            &paths,
+            UpdateChannel::Build,
+            &mut |_| panic!("an update that failed installation must not launch"),
+            |from, to| {
+                calls += 1;
+                match calls {
+                    1 => {
+                        assert_eq!(from, paths.installed);
+                        assert_eq!(to, old);
+                        std::fs::rename(from, to)
+                    }
+                    2 => {
+                        assert_eq!(from, paths.staged);
+                        assert_eq!(to, paths.installed);
+                        Err(std::io::Error::other("simulated install failure"))
+                    }
+                    3 => {
+                        assert_eq!(from, old);
+                        assert_eq!(to, paths.installed);
+                        Err(std::io::Error::other("simulated restore failure"))
+                    }
+                    _ => panic!("unexpected rename {calls}: {from:?} -> {to:?}"),
+                }
+            },
+        );
+
+        let error = result.unwrap_err();
+        for expected in [
+            "could not install the staged exe".to_string(),
+            "simulated install failure".to_string(),
+            paths.staged.display().to_string(),
+            "could not restore the previous exe".to_string(),
+            "simulated restore failure".to_string(),
+            old.display().to_string(),
+            paths.installed.display().to_string(),
+        ] {
+            assert!(error.contains(&expected), "missing {expected:?}: {error}");
+        }
+        assert_eq!(calls, 3);
+        assert!(!paths.installed.exists());
+        assert_eq!(std::fs::read(&paths.staged).unwrap(), b"new");
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        assert!(paths.manifest.is_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn restores_the_previous_exe_when_launch_fails() {
         let dir = unique_temp_dir("apply-rollback");
         let paths = test_stage(&dir, b"old", b"new", UpdateChannel::Build, "pre-2");
@@ -1803,6 +1948,69 @@ mod tests {
     }
 
     #[test]
+    fn portable_installations_keep_applied_and_failed_state_separate() {
+        struct RestoreLocalAppData(Option<std::ffi::OsString>);
+        impl Drop for RestoreLocalAppData {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => unsafe { std::env::set_var("LOCALAPPDATA", value) },
+                    None => unsafe { std::env::remove_var("LOCALAPPDATA") },
+                }
+            }
+        }
+
+        let dir = unique_temp_dir("portable-state");
+        let previous = std::env::var_os("LOCALAPPDATA");
+        let _restore = RestoreLocalAppData(previous);
+        let local_app_data = dir.join("shared-local-app-data");
+        unsafe { std::env::set_var("LOCALAPPDATA", &local_app_data) };
+        let install_a = dir.join("portable-a");
+        let install_b = dir.join("portable-b");
+        std::fs::create_dir_all(&install_a).unwrap();
+        std::fs::create_dir_all(&install_b).unwrap();
+        let exe_a = install_a.join("HiyoDyna.exe");
+        let exe_b = install_b.join("HiyoDyna.exe");
+        std::fs::write(&exe_a, b"a").unwrap();
+        std::fs::write(&exe_b, b"b").unwrap();
+
+        let paths_a = super::stage_paths(&exe_a);
+        let paths_b = super::stage_paths(&exe_b);
+        assert_ne!(paths_a.state, paths_b.state);
+        assert_eq!(
+            paths_a.state,
+            super::stage_paths(&install_a.join(".").join("HiyoDyna.exe")).state
+        );
+        super::write_state(
+            &paths_a.state,
+            &super::UpdateState {
+                applied_tag: Some("pre-8".into()),
+                applied_published: Some("2026-11-20T00:00:00Z".into()),
+                failed_tag: Some("pre-9".into()),
+            },
+        );
+        assert_eq!(
+            super::read_state_from(&paths_b.state),
+            super::UpdateState::default()
+        );
+        super::write_state(
+            &paths_b.state,
+            &super::UpdateState {
+                applied_tag: Some("pre-10".into()),
+                applied_published: Some("2026-11-21T00:00:00Z".into()),
+                failed_tag: Some("pre-11".into()),
+            },
+        );
+        let state_a = super::read_state_from(&paths_a.state);
+        let state_b = super::read_state_from(&paths_b.state);
+        assert_eq!(state_a.applied_tag.as_deref(), Some("pre-8"));
+        assert_eq!(state_a.failed_tag.as_deref(), Some("pre-9"));
+        assert_eq!(state_b.applied_tag.as_deref(), Some("pre-10"));
+        assert_eq!(state_b.failed_tag.as_deref(), Some("pre-11"));
+        drop(_restore);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn restores_a_missing_installed_exe_from_old_before_applying() {
         let dir = unique_temp_dir("apply-missing-installed");
         let paths = test_stage(&dir, b"previous", b"new", UpdateChannel::Build, "pre-2");
@@ -1907,6 +2115,32 @@ mod tests {
         .unwrap();
         assert_eq!(release.tag, "v0.0.1-3");
         assert_eq!(release.published, "2026-11-19T09:00:00Z");
+    }
+
+    #[test]
+    fn build_selection_ignores_feed_order_when_an_older_prerelease_was_edited() {
+        let entries = vec![
+            release("pre-7", "2099-01-01T00:00:00Z"),
+            release("pre-9", "2026-11-20T00:00:00Z"),
+        ];
+        assert_eq!(
+            super::select_from_atom(&entries, UpdateChannel::Build)
+                .unwrap()
+                .tag,
+            "pre-9"
+        );
+    }
+
+    #[test]
+    fn stable_fallback_prefers_an_official_release_from_the_feed() {
+        let entries = vec![
+            release("pre-9", "2099-01-01T00:00:00Z"),
+            release("v0.0.1-8", "2026-11-20T00:00:00Z"),
+        ];
+        assert_eq!(
+            super::stable_candidate(None, &entries).unwrap().tag,
+            "v0.0.1-8"
+        );
     }
 
     #[test]
@@ -2090,5 +2324,65 @@ mod tests {
         super::signal_ready();
         assert!(super::take_ready());
         assert!(!super::take_ready());
+    }
+
+    #[test]
+    fn update_mutex_excludes_a_second_thread_and_releases_on_drop() {
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::Duration;
+        use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            CreateMutexW, ReleaseMutex, WaitForSingleObject,
+        };
+
+        let (first_acquired_sender, first_acquired) = std::sync::mpsc::channel();
+        let (release_first_sender, release_first) = std::sync::mpsc::channel();
+        let first = std::thread::spawn(move || {
+            let guard = super::acquire_update_mutex().expect("first thread must acquire the mutex");
+            first_acquired_sender.send(()).unwrap();
+            release_first.recv().unwrap();
+            drop(guard);
+        });
+        first_acquired.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let name = super::wide(super::UPDATE_MUTEX_NAME);
+        let observer = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        assert!(!observer.is_null());
+
+        let (second_started_sender, second_started) = std::sync::mpsc::channel();
+        let (second_acquired_sender, second_acquired) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            second_started_sender.send(()).unwrap();
+            let guard =
+                super::acquire_update_mutex().expect("second thread must eventually acquire");
+            second_acquired_sender.send(()).unwrap();
+            drop(guard);
+        });
+        second_started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let early = second_acquired.recv_timeout(Duration::from_millis(100));
+        release_first_sender.send(()).unwrap();
+        if matches!(early, Err(RecvTimeoutError::Timeout)) {
+            second_acquired
+                .recv_timeout(Duration::from_secs(2))
+                .expect("second thread did not acquire after the first guard dropped");
+        }
+        first.join().unwrap();
+        second.join().unwrap();
+
+        let wait = unsafe { WaitForSingleObject(observer, 0) };
+        if wait == WAIT_OBJECT_0 {
+            assert_ne!(unsafe { ReleaseMutex(observer) }, 0);
+        }
+        assert_ne!(unsafe { super::CloseHandle(observer) }, 0);
+
+        assert!(
+            matches!(early, Err(RecvTimeoutError::Timeout)),
+            "second thread acquired the update mutex while the first guard was alive"
+        );
+        assert_ne!(
+            wait, WAIT_ABANDONED,
+            "dropping an update guard must release ownership, not abandon the mutex"
+        );
+        assert_eq!(wait, WAIT_OBJECT_0);
     }
 }

@@ -28,7 +28,7 @@ pub(crate) struct Player {
     pub dirty: bool,
     following: bool,
     layout: Vec<LineLayout>,
-    layout_key: (usize, u32),
+    layout_key: (usize, u32, u32),
     layout_lyrics: Option<std::sync::Arc<crate::lyrics::Lyrics>>,
     source_scroll: usize,
     height: f32,
@@ -36,7 +36,8 @@ pub(crate) struct Player {
     last_lyric_frame: Instant,
     anchor_line: usize,
     last_lyric_position: Option<f64>,
-    artwork_shown: Option<usize>,
+    artwork_shown: Option<std::sync::Arc<image::RgbaImage>>,
+    artwork_outgoing: Option<std::sync::Arc<image::RgbaImage>>,
     artwork_fade_started: Option<Instant>,
     pending_toggle: Option<PendingToggle>,
 }
@@ -159,7 +160,7 @@ impl Player {
             dirty: true,
             following: false,
             layout: Vec::new(),
-            layout_key: (0, 0),
+            layout_key: (0, 0, 0),
             layout_lyrics: None,
             source_scroll: 0,
             height: 500.0,
@@ -168,6 +169,7 @@ impl Player {
             anchor_line: 0,
             last_lyric_position: None,
             artwork_shown: None,
+            artwork_outgoing: None,
             artwork_fade_started: None,
             pending_toggle: None,
         }
@@ -705,25 +707,31 @@ impl Player {
             );
             return;
         }
-        // Crossfade between artworks. Pointer identity is safe here: the
-        // Arc clone cached in `layout_lyrics`/the snapshot keeps each image
-        // alive, so a matching address always means the same image.
-        let artwork_key = s
-            .artwork
-            .as_ref()
-            .map(|art| std::sync::Arc::as_ptr(art) as usize);
-        if artwork_key != self.artwork_shown {
-            self.artwork_fade_started = match (self.artwork_shown, artwork_key) {
+        // Keep the outgoing image alive for the whole crossfade. The media
+        // snapshot owns only the incoming image after an artwork change.
+        let artwork_changed = match (&self.artwork_shown, &s.artwork) {
+            (Some(shown), Some(current)) => !std::sync::Arc::ptr_eq(shown, current),
+            (None, None) => false,
+            _ => true,
+        };
+        if artwork_changed {
+            self.artwork_fade_started = match (&self.artwork_shown, &s.artwork) {
                 (Some(_), Some(_)) if !crate::animation::reduced_motion() => Some(now),
                 _ => None,
             };
-            self.artwork_shown = artwork_key;
+            self.artwork_outgoing = if self.artwork_fade_started.is_some() {
+                self.artwork_shown.clone()
+            } else {
+                None
+            };
+            self.artwork_shown = s.artwork.clone();
         }
         let artwork_alpha = match self.artwork_fade_started {
             Some(started) => {
                 let elapsed = now.saturating_duration_since(started).as_secs_f32();
                 if elapsed >= ARTWORK_FADE_SECONDS {
                     self.artwork_fade_started = None;
+                    self.artwork_outgoing = None;
                     1.0
                 } else {
                     (elapsed / ARTWORK_FADE_SECONDS).min(1.0)
@@ -731,6 +739,11 @@ impl Player {
             }
             None => 1.0,
         };
+        if self.artwork_fade_started.is_some()
+            && let Some(outgoing) = &self.artwork_outgoing
+        {
+            c.artwork(outgoing, artwork_rect, 14.0);
+        }
         if let Some(art) = &s.artwork {
             let opacity = c.opacity;
             c.opacity *= artwork_alpha;
@@ -869,7 +882,11 @@ impl Player {
                 .and_then(|t| t.position_at(now))
                 .is_some()
         {
-            let layout_key = (std::sync::Arc::as_ptr(lyrics) as usize, width.to_bits());
+            let layout_key = (
+                std::sync::Arc::as_ptr(lyrics) as usize,
+                width.to_bits(),
+                c.painter.scale.to_bits(),
+            );
             let layout_changed = self.layout_key != layout_key
                 || !self
                     .layout_lyrics
@@ -1518,36 +1535,59 @@ fn time(seconds: f64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 fn wrap(text: &str, c: &mut Canvas<'_>, width: f32, size: f32) -> Vec<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    // Absolute grapheme boundaries are built once for the whole lyric. Every
+    // prefix search then reuses this table instead of rescanning each remainder.
+    let mut boundaries = vec![0];
+    let mut whitespace = Vec::new();
+    for (offset, grapheme) in text.grapheme_indices(true) {
+        boundaries.push(offset + grapheme.len());
+        whitespace.push(grapheme.chars().any(char::is_whitespace));
+    }
+    let last = boundaries.len() - 1;
+    let mut start = 0;
     let mut lines = Vec::new();
-    let mut remainder = text;
-    while !remainder.is_empty() {
-        let boundaries: Vec<_> = remainder
-            .char_indices()
-            .map(|(i, _)| i)
-            .chain(Some(remainder.len()))
-            .collect();
-        let mut low = 1;
-        let mut high = boundaries.len() - 1;
-        while low < high {
-            let mid = (low + high).div_ceil(2);
-            if c.painter.width(&remainder[..boundaries[mid]], size, true) <= width {
-                low = mid;
-            } else {
-                high = mid - 1;
+    while start < last {
+        // Probe near the start of the line instead of binary-searching the
+        // entire remaining lyric. Short visual rows therefore need only a
+        // few measurements regardless of how much text follows them.
+        let mut low = start;
+        let mut high = start + 1;
+        let mut step = 1;
+        while high < last {
+            let prefix = &text[boundaries[start]..boundaries[high]];
+            if c.painter.width(prefix, size, true) > width {
+                break;
+            }
+            low = high;
+            step *= 2;
+            high = (high + step).min(last);
+        }
+        if high == last {
+            let prefix = &text[boundaries[start]..boundaries[high]];
+            if c.painter.width(prefix, size, true) <= width {
+                low = high;
             }
         }
-        let mut end = boundaries[low];
-        if end < remainder.len()
-            && let Some((i, ch)) = remainder[..end]
-                .char_indices()
-                .rev()
-                .find(|(_, ch)| ch.is_whitespace())
-            && i > 0
-        {
-            end = i + ch.len_utf8();
+        while low + 1 < high {
+            let mid = (low + high).div_ceil(2);
+            let prefix = &text[boundaries[start]..boundaries[mid]];
+            if c.painter.width(prefix, size, true) <= width {
+                low = mid;
+            } else {
+                high = mid;
+            }
         }
-        lines.push(remainder[..end].to_owned());
-        remainder = &remainder[end..];
+        // Always make progress, even when one grapheme exceeds the viewport.
+        let mut end = if low == start { start + 1 } else { low };
+        if end < last
+            && let Some(break_at) = (start + 2..=end).rev().find(|index| whitespace[index - 1])
+        {
+            end = break_at;
+        }
+        lines.push(text[boundaries[start]..boundaries[end]].to_owned());
+        start = end;
     }
     lines
 }
@@ -2753,6 +2793,72 @@ mod tests {
     }
 
     #[test]
+    fn lyric_layout_rebuilds_when_painter_scale_changes() {
+        let lyrics = crate::lyrics::parse_lrc(&format!("[00:01]{}", "M".repeat(240)))
+            .map(std::sync::Arc::new)
+            .unwrap();
+        let make_player = || {
+            let mut player = seekable_player();
+            player.snapshot.lyrics = Some(lyrics.clone());
+            player
+        };
+        let mut reused = make_player();
+        raster_player(&mut reused, &Settings::default(), 1.0);
+        reused.layout[0].fragments[0] = "STALE AT THE OLD DPI".into();
+        raster_player(&mut reused, &Settings::default(), 1.5);
+        let cached_at_150_percent = reused.layout[0].fragments.clone();
+        let mut fresh = make_player();
+        raster_player(&mut fresh, &Settings::default(), 1.5);
+        assert_eq!(
+            cached_at_150_percent, fresh.layout[0].fragments,
+            "changing DPI must invalidate the lyric layout even at the same logical width"
+        );
+    }
+
+    #[test]
+    fn artwork_crossfade_retains_the_outgoing_cover() {
+        let mut player = alignment_player();
+        let start = Instant::now();
+        let draw = |player: &mut Player, now| {
+            let size = (420, 500);
+            let mut painter = crate::canvas::Painter::new(1.0).unwrap();
+            let mut pixels = vec![0; 420 * 500 * 4];
+            player.draw_at(
+                &mut Canvas::new(&mut pixels, size, &mut painter),
+                0.0,
+                420.0,
+                500.0,
+                &Settings::default(),
+                now,
+            );
+            pixels
+        };
+        let outgoing = draw(&mut player, start);
+        player.snapshot.artwork = Some(std::sync::Arc::new(image::RgbaImage::from_pixel(
+            32,
+            32,
+            image::Rgba([0, 0, 255, 255]),
+        )));
+        let changed = start + std::time::Duration::from_millis(16);
+        assert_eq!(
+            draw(&mut player, changed),
+            outgoing,
+            "the first replacement frame must retain the old cover"
+        );
+        let halfway = draw(
+            &mut player,
+            changed + std::time::Duration::from_secs_f32(ARTWORK_FADE_SECONDS * 0.5),
+        );
+        let center = (90 * 420 + 60) * 4;
+        assert!(
+            halfway[center] > 100 && halfway[center + 2] > 100,
+            "halfway must contain both blue incoming and red outgoing artwork: {:?}",
+            &halfway[center..center + 4]
+        );
+        assert_eq!(halfway[center + 3], 255);
+    }
+
+    #[test]
     fn replaced_lyrics_cannot_reuse_stale_layout_even_with_same_address_key() {
         let mut player = player_at_gap(1.5);
         player.snapshot.key = "track".into();
@@ -2764,6 +2870,7 @@ mod tests {
         player.layout_key = (
             std::sync::Arc::as_ptr(&replacement) as usize,
             420.0_f32.to_bits(),
+            1.0_f32.to_bits(),
         );
         player.snapshot.lyrics = Some(replacement);
         draw_test_player(&mut player, 500.0);
@@ -2855,6 +2962,71 @@ mod tests {
         let lines = wrap(text, &mut c, 90.0, 21.0);
         assert!(lines.len() > 1);
         assert_eq!(lines.concat(), text);
+    }
+
+    #[test]
+    fn wrapping_does_not_break_at_a_lines_leading_space() {
+        let mut painter = crate::canvas::Painter::new(1.0).unwrap();
+        let mut pixels = vec![0; 320 * 200 * 4];
+        let mut c = Canvas::new(&mut pixels, (320, 200), &mut painter);
+        let text = " abcdef";
+        let width = c.painter.width(" ab", 21.0, true);
+        let lines = wrap(text, &mut c, width, 21.0);
+        assert_eq!(lines.concat(), text);
+        assert_eq!(lines.first().map(String::as_str), Some(" ab"));
+    }
+
+    #[test]
+    fn consecutive_whitespace_does_not_create_a_standalone_space_line() {
+        let mut painter = crate::canvas::Painter::new(1.0).unwrap();
+        let mut pixels = vec![0; 320 * 200 * 4];
+        let mut c = Canvas::new(&mut pixels, (320, 200), &mut painter);
+        let text = "a  iii";
+        let one_space = c.painter.width("a ", 21.0, true);
+        let two_spaces = c.painter.width("a  ", 21.0, true);
+        let lines = wrap(text, &mut c, (one_space + two_spaces) * 0.5, 21.0);
+        assert_eq!(lines.concat(), text);
+        assert_eq!(lines.first().map(String::as_str), Some("a "));
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.chars().any(|ch| !ch.is_whitespace())),
+            "a remainder's leading space must stay with following text: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn wrapping_never_splits_nfd_or_zwj_graphemes() {
+        let mut painter = crate::canvas::Painter::new(1.0).unwrap();
+        let mut pixels = vec![0; 320 * 200 * 4];
+        let mut c = Canvas::new(&mut pixels, (320, 200), &mut painter);
+        let lines = wrap("e\u{301}👩\u{200d}💻", &mut c, 1.0, 21.0);
+        assert_eq!(lines, ["e\u{301}", "👩\u{200d}💻"]);
+    }
+
+    #[test]
+    #[ignore = "Measures lyric wrapping complexity; run in release mode"]
+    fn wrap_measurement_scales_subquadratically() {
+        use std::hint::black_box;
+        fn elapsed(text: &str) -> std::time::Duration {
+            let mut painter = crate::canvas::Painter::new(1.0).unwrap();
+            let mut pixels = vec![0; 320 * 40 * 4];
+            let mut c = Canvas::new(&mut pixels, (320, 40), &mut painter);
+            let start = Instant::now();
+            let lines = wrap(black_box(text), &mut c, 100.0, 21.0);
+            assert_eq!(lines.concat(), text);
+            black_box(lines);
+            start.elapsed()
+        }
+        let small = "M".repeat(2_000);
+        let large = "M".repeat(4_000);
+        let small_time = elapsed(&small);
+        let large_time = elapsed(&large);
+        println!("wrap 2000={small_time:?}, 4000={large_time:?}");
+        assert!(
+            large_time < small_time.mul_f64(2.8) + std::time::Duration::from_millis(20),
+            "doubling the input must not quadruple wrapping work: {small_time:?} -> {large_time:?}"
+        );
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::media::WorkerHandle;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -142,6 +143,15 @@ impl<R, L> Drop for Session<R, L> {
     }
 }
 
+fn begin_search<R, L>(session: &mut Session<R, L>, worker: &mut WorkerHandle) -> Option<Job<R, L>> {
+    // Reap first, but leave the live revision and its results untouched when
+    // no replacement can start. The caller spawns in the same state borrow.
+    if !worker.available() {
+        return None;
+    }
+    Some(session.begin())
+}
+
 #[cfg(windows)]
 mod native {
     use super::*;
@@ -154,6 +164,7 @@ mod native {
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::ptr::{null, null_mut};
+    use std::sync::Arc;
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::*;
@@ -192,7 +203,11 @@ mod native {
 
     struct State {
         owner: HWND,
+        // The session invalidates first; owned workers then observe the closed
+        // revision before their handles move to the background reaper.
         session: Session<SearchResult, Arc<Lyrics>>,
+        search_worker: WorkerHandle,
+        fetch_worker: WorkerHandle,
         suppress_edits: bool,
         fetching: bool,
         font: HFONT,
@@ -1254,18 +1269,13 @@ mod native {
                 SetFocus(GetDlgItem(hwnd, TITLE));
                 return;
             }
-            let Some(job) = access(hwnd, |state| {
+            let worker = access(hwnd, move |state| {
+                let Some(job) = begin_search(&mut state.session, &mut state.search_worker) else {
+                    return Ok(false);
+                };
                 state.fetching = false;
                 state.session.results.clear();
-                state.session.begin()
-            }) else {
-                return;
-            };
-            clear_results(hwnd);
-            text(hwnd, STATUS, "Searching lyric providers...");
-            let worker = std::thread::Builder::new()
-                .name("lyric-search".into())
-                .spawn(move || {
+                state.search_worker.spawn("lyric-search", move || {
                     // A worker panic must not leave the window "Searching"
                     // forever; an error completion still unlocks the UI.
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1283,14 +1293,28 @@ mod native {
                             "The lyric search stopped unexpectedly. Please try again.".into(),
                         ))),
                     }
-                });
-            if let Err(error) = worker {
-                eprintln!("Could not start lyric search: {error}");
-                text(
+                })
+            });
+            match worker {
+                Some(Ok(true)) => {
+                    clear_results(hwnd);
+                    text(hwnd, STATUS, "Searching lyric providers...");
+                }
+                Some(Ok(false)) => text(
                     hwnd,
                     STATUS,
-                    "Could not start lyric search. Please try again.",
-                );
+                    "The previous search is still stopping. Please try again.",
+                ),
+                Some(Err(error)) => {
+                    clear_results(hwnd);
+                    eprintln!("Could not start lyric search: {error}");
+                    text(
+                        hwnd,
+                        STATUS,
+                        "Could not start lyric search. Please try again.",
+                    );
+                }
+                None => {}
             }
         }
     }
@@ -1323,9 +1347,8 @@ mod native {
             };
             apply_enabled(hwnd, false);
             text(hwnd, STATUS, "Fetching selected lyrics...");
-            let worker = std::thread::Builder::new()
-                .name("lyric-selection".into())
-                .spawn(move || {
+            let worker = access(hwnd, move |state| {
+                state.fetch_worker.spawn("lyric-selection", move || {
                     let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         lyric_provider::fetch(&result, || job.current())
                     }))
@@ -1334,12 +1357,25 @@ mod native {
                     ))
                     .map(Arc::new);
                     job.deliver(Completion::Fetch(response));
-                });
-            if let Err(error) = worker {
-                access(hwnd, |state| state.fetching = false);
-                apply_enabled(hwnd, true);
-                eprintln!("Could not fetch lyrics: {error}");
-                text(hwnd, STATUS, "Could not fetch lyrics. Please try again.");
+                })
+            });
+            match worker {
+                Some(Ok(false)) => {
+                    access(hwnd, |state| state.fetching = false);
+                    apply_enabled(hwnd, true);
+                    text(
+                        hwnd,
+                        STATUS,
+                        "The previous lyric fetch is still stopping. Please try again.",
+                    );
+                }
+                Some(Err(error)) => {
+                    access(hwnd, |state| state.fetching = false);
+                    apply_enabled(hwnd, true);
+                    eprintln!("Could not fetch lyrics: {error}");
+                    text(hwnd, STATUS, "Could not fetch lyrics. Please try again.");
+                }
+                _ => {}
             }
         }
     }
@@ -1371,7 +1407,12 @@ mod native {
 
     unsafe fn poll(hwnd: HWND) {
         unsafe {
-            let events = access(hwnd, |state| state.session.poll()).unwrap_or_default();
+            let events = access(hwnd, |state| {
+                state.search_worker.reap();
+                state.fetch_worker.reap();
+                state.session.poll()
+            })
+            .unwrap_or_default();
             for event in events {
                 match event {
                     Event::Results(count) => {
@@ -2085,7 +2126,8 @@ mod native {
                         }
                         DeleteObject(state.brush);
                         DeleteObject(state.field_brush);
-                        // Session drop only invalidates the mailbox; it never joins workers.
+                        // Field order invalidates the session before worker handles
+                        // move to the background reaper; teardown does not wait here.
                         drop(state);
                     }
                     DefWindowProcW(hwnd, message, wparam, lparam)
@@ -2169,6 +2211,8 @@ mod native {
             let state = Box::new(RefCell::new(State {
                 owner,
                 session: Session::new(target(snapshot)),
+                search_worker: WorkerHandle::default(),
+                fetch_worker: WorkerHandle::default(),
                 suppress_edits: true,
                 fetching: false,
                 font: null_mut(),
@@ -3067,6 +3111,8 @@ mod native {
                         key: "scroll-fixture".into(),
                         generation: 7,
                     }),
+                    search_worker: WorkerHandle::default(),
+                    fetch_worker: WorkerHandle::default(),
                     suppress_edits: false,
                     fetching: false,
                     font: null_mut(),
@@ -4421,7 +4467,7 @@ mod native {
                                 element.GetCurrentPattern(UIA_ScrollPatternId)?.cast()?;
                             let scrollable = pattern.CurrentVerticallyScrollable()?.as_bool();
                             pattern.SetScrollPercent(-1.0, 50.0)?;
-                            Ok((scrollable, element.CurrentName()?.to_string()))
+                            Ok((scrollable, element.CurrentName()?.display().to_string()))
                         })();
                         send.send(result.map_err(|error| error.to_string()))
                             .unwrap();
@@ -5639,5 +5685,140 @@ mod tests {
         );
         session.begin().deliver(Completion::Search(Ok(vec![])));
         assert!(matches!(&session.poll()[..], [Event::Results(0)]));
+    }
+
+    #[test]
+    fn repeated_search_is_single_flight_and_completed_workers_are_reaped() {
+        use crate::media::WorkerHandle;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::time::{Duration, Instant};
+
+        fn gated_search(
+            active: Arc<AtomicUsize>,
+            peak: Arc<AtomicUsize>,
+            starts: Arc<AtomicUsize>,
+            release: Arc<AtomicBool>,
+        ) -> impl FnOnce() {
+            move || {
+                let running = active.fetch_add(1, Ordering::AcqRel) + 1;
+                peak.fetch_max(running, Ordering::AcqRel);
+                starts.fetch_add(1, Ordering::AcqRel);
+                while !release.load(Ordering::Acquire) {
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                active.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        fn wait_for(mut condition: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !condition() {
+                assert!(
+                    Instant::now() < deadline,
+                    "gated worker did not change state"
+                );
+                std::thread::yield_now();
+            }
+        }
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let mut worker = WorkerHandle::default();
+        assert!(
+            worker
+                .spawn(
+                    "lyric-search",
+                    gated_search(
+                        active.clone(),
+                        peak.clone(),
+                        starts.clone(),
+                        release.clone()
+                    ),
+                )
+                .unwrap()
+        );
+        wait_for(|| starts.load(Ordering::Acquire) == 1);
+        assert!(
+            !worker
+                .spawn("lyric-search", || panic!(
+                    "a second live search must not start"
+                ))
+                .unwrap()
+        );
+        assert_eq!(active.load(Ordering::Acquire), 1);
+        assert_eq!(starts.load(Ordering::Acquire), 1);
+
+        release.store(true, Ordering::Release);
+        wait_for(|| active.load(Ordering::Acquire) == 0);
+        worker.reap();
+
+        release.store(false, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !worker
+            .spawn(
+                "lyric-search",
+                gated_search(
+                    active.clone(),
+                    peak.clone(),
+                    starts.clone(),
+                    release.clone(),
+                ),
+            )
+            .unwrap()
+        {
+            // The fake decrements `active` just before its closure returns;
+            // spawn must also observe JoinHandle::is_finished before reaping.
+            assert!(
+                Instant::now() < deadline,
+                "a reaped worker must not block the next search"
+            );
+            std::thread::yield_now();
+        }
+        wait_for(|| starts.load(Ordering::Acquire) == 2);
+        release.store(true, Ordering::Release);
+        drop(worker);
+        wait_for(|| active.load(Ordering::Acquire) == 0);
+        assert_eq!(peak.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn rejected_search_preserves_live_revision_and_results() {
+        use crate::media::WorkerHandle;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let mut session = Session::<u32, String>::new(target("track", 7));
+        session.results = vec![10];
+        let live = session.begin();
+        let revision = session.mailbox.revision.load(Ordering::Acquire);
+        let release = Arc::new(AtomicBool::new(false));
+        let worker_release = release.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let mut worker = WorkerHandle::default();
+        worker
+            .spawn("gated-search", move || {
+                started_tx.send(()).unwrap();
+                while !worker_release.load(Ordering::Acquire) {
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+            })
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        assert!(begin_search(&mut session, &mut worker).is_none());
+        assert_eq!(session.mailbox.revision.load(Ordering::Acquire), revision);
+        assert_eq!(session.results, vec![10]);
+        assert!(live.current(), "rejection must not cancel the live search");
+
+        release.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !worker.available() {
+            assert!(Instant::now() < deadline, "worker was not reaped");
+            std::thread::yield_now();
+        }
+        assert!(begin_search(&mut session, &mut worker).is_some());
+        assert!(!live.current());
     }
 }

@@ -6,10 +6,12 @@ use std::time::{Duration, SystemTime};
 use crate::lyrics::{LyricLine, LyricWord, Lyrics, parse_lrc, parse_lyricsfile, parse_ttml};
 use reqwest::blocking::Client;
 use serde_json::Value;
+use unicode_normalization::UnicodeNormalization;
 
 fn normalize(text: &str) -> String {
     text.chars()
         .flat_map(char::to_lowercase)
+        .nfc()
         .filter(|c| c.is_alphanumeric())
         .collect()
 }
@@ -45,6 +47,7 @@ fn cache_path(key: &str) -> Option<PathBuf> {
 }
 
 static COOLDOWN: OnceLock<Mutex<[Option<SystemTime>; 3]>> = OnceLock::new();
+static REQUEST_LOCKS: OnceLock<[Mutex<()>; 3]> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Provider {
@@ -144,6 +147,11 @@ fn request(
     provider: usize,
     current: &impl Fn() -> bool,
 ) -> Result<Value, String> {
+    check_current(current)?;
+    let request_locks = REQUEST_LOCKS.get_or_init(|| std::array::from_fn(|_| Mutex::new(())));
+    let _request_guard = request_locks[provider]
+        .lock()
+        .map_err(|_| "Provider state unavailable")?;
     check_current(current)?;
     let cooldown = COOLDOWN.get_or_init(|| Mutex::new([None; 3]));
     if cooldown.lock().map_err(|_| "Provider state unavailable")?[provider]
@@ -321,11 +329,15 @@ fn search_url(provider: Provider, title: &str, artist: &str) -> String {
             ],
         ),
         Provider::Lrclib => {
-            let pairs: Vec<_> = [("track_name", title), ("artist_name", artist)]
-                .into_iter()
-                .filter(|(_, value)| !value.is_empty())
-                .map(|(key, value)| (key, value.into()))
-                .collect();
+            let pairs = if title.is_empty() {
+                vec![("q", artist.into())]
+            } else {
+                [("track_name", title), ("artist_name", artist)]
+                    .into_iter()
+                    .filter(|(_, value)| !value.is_empty())
+                    .map(|(key, value)| (key, value.into()))
+                    .collect()
+            };
             url("https://lrclib.net/api/search", &pairs)
         }
         // Public endpoints on NetEase's own host, without cookies, keys, or a proxy.
@@ -778,6 +790,21 @@ fn length_prefix(field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn read_request(stream: &mut TcpStream) {
+        let mut request = [0_u8; 2048];
+        let _ = stream.read(&mut request).unwrap();
+    }
+
+    fn json_response(stream: &mut TcpStream) {
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .unwrap();
+    }
 
     #[test]
     fn length_prefixed_cache_keys_disambiguate_metadata_newlines() {
@@ -929,6 +956,161 @@ mod tests {
             })
             .unwrap_err()
             .contains("cancel")
+        );
+    }
+
+    #[test]
+    fn same_provider_requests_stay_serialized_through_response_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let server_active = active.clone();
+        let server_peak = peak.clone();
+        let (first_connected_tx, first_connected_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_request(&mut stream);
+                let running = server_active.fetch_add(1, Ordering::AcqRel) + 1;
+                server_peak.fetch_max(running, Ordering::AcqRel);
+                if index == 0 {
+                    first_connected_tx.send(()).unwrap();
+                }
+                let handler_active = server_active.clone();
+                handlers.push(std::thread::spawn(move || {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                    stream.flush().unwrap();
+                    std::thread::sleep(Duration::from_millis(150));
+                    stream.write_all(b"{}").unwrap();
+                    handler_active.fetch_sub(1, Ordering::AcqRel);
+                }));
+            }
+            for handler in handlers {
+                handler.join().unwrap();
+            }
+        });
+
+        let client = client().unwrap();
+        let url = format!("http://{address}/serialized");
+        let first_client = client.clone();
+        let first_url = url.clone();
+        let first = std::thread::spawn(move || {
+            request(&first_client, &first_url, Provider::Amll as usize, &|| true)
+        });
+        first_connected_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        let second =
+            std::thread::spawn(move || request(&client, &url, Provider::Amll as usize, &|| true));
+        let first_result = first.join().unwrap();
+        let second_result = second.join().unwrap();
+        server.join().unwrap();
+        assert!(
+            first_result.is_ok(),
+            "first request failed: {first_result:?}"
+        );
+        assert!(
+            second_result.is_ok(),
+            "second request failed: {second_result:?}"
+        );
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert_eq!(
+            peak.load(Ordering::Acquire),
+            1,
+            "a second request overlapped the first response body"
+        );
+    }
+
+    #[test]
+    fn queued_provider_request_checks_cancellation_before_sending() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = requests.clone();
+        let (first_connected_tx, first_connected_rx) = std::sync::mpsc::channel();
+        let (release_first_tx, release_first_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            read_request(&mut first);
+            server_requests.fetch_add(1, Ordering::AcqRel);
+            first_connected_tx.send(()).unwrap();
+            release_first_rx.recv().unwrap();
+            json_response(&mut first);
+            listener.set_nonblocking(true).unwrap();
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        server_requests.fetch_add(1, Ordering::AcqRel);
+                        read_request(&mut stream);
+                        json_response(&mut stream);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if stop_rx.try_recv().is_ok() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) => panic!("local test server failed: {error}"),
+                }
+            }
+        });
+
+        let client = client().unwrap();
+        let url = format!("http://{address}/cancelled");
+        let first_client = client.clone();
+        let first_url = url.clone();
+        let first = std::thread::spawn(move || {
+            request(
+                &first_client,
+                &first_url,
+                Provider::Lrclib as usize,
+                &|| true,
+            )
+        });
+        first_connected_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        let current = Arc::new(AtomicBool::new(true));
+        let entered = Arc::new(AtomicBool::new(false));
+        let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+        let second_current = current.clone();
+        let second_entered = entered.clone();
+        let second = std::thread::spawn(move || {
+            let current_check = || {
+                let is_current = second_current.load(Ordering::Acquire);
+                if is_current && !second_entered.swap(true, Ordering::AcqRel) {
+                    queued_tx.send(()).unwrap();
+                }
+                is_current
+            };
+            request(&client, &url, Provider::Lrclib as usize, &current_check)
+        });
+        queued_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        current.store(false, Ordering::Release);
+        release_first_tx.send(()).unwrap();
+        let first_result = first.join().unwrap();
+        let second_result = second.join().unwrap();
+        stop_tx.send(()).unwrap();
+        server.join().unwrap();
+        assert!(
+            first_result.is_ok(),
+            "first request failed: {first_result:?}"
+        );
+        assert!(
+            second_result.unwrap_err().contains("cancel"),
+            "the queued request was not cancelled"
+        );
+        assert_eq!(
+            requests.load(Ordering::Acquire),
+            1,
+            "the cancelled queued request reached the server"
         );
     }
 
@@ -1162,24 +1344,35 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires public lyric providers and writes the application lyric cache"]
-    fn public_provider_smoke() {
-        let lyrics = super::resolve(
-            "Blinding Lights",
-            "The Weeknd",
-            "After Hours",
-            200.0,
-            || true,
-        )
-        .expect("provider lyrics");
-        assert!(lyrics.has_words());
-        assert!(lyrics.lines.len() > 10);
-        assert!(lyrics.lines.iter().all(|l| l.end <= 203.0));
-        println!(
-            "{}: {} timed lines; credits: {}",
-            lyrics.source,
-            lyrics.lines.len(),
-            lyrics.credits
+    fn recording_matching_normalizes_canonical_unicode_equivalence() {
+        assert!(matches_recording(
+            "Café",
+            "Beyoncé",
+            "Cafe\u{301}",
+            "Beyonce\u{301}"
+        ));
+    }
+
+    #[test]
+    fn lrclib_uses_artist_query_only_when_title_is_empty() {
+        assert_eq!(
+            search_url(Provider::Lrclib, "", "A & B"),
+            "https://lrclib.net/api/search?q=A+%26+B"
         );
+        assert_eq!(
+            search_url(Provider::Lrclib, "Song", "Artist"),
+            "https://lrclib.net/api/search?track_name=Song&artist_name=Artist"
+        );
+    }
+
+    #[test]
+    #[ignore = "Requires LRCLIB's public artist search; does not write cache"]
+    fn lrclib_artist_only_read_only_smoke() {
+        let client = client().unwrap();
+        let url = search_url(Provider::Lrclib, "", "The Weeknd");
+        let data = request(&client, &url, Provider::Lrclib as usize, &|| true).unwrap();
+        let results = search_results(Provider::Lrclib, &data).unwrap();
+        assert!(!results.is_empty());
+        println!("{url}\n{} LRCLIB results", results.len());
     }
 }

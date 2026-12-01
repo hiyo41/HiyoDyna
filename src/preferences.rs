@@ -4867,7 +4867,7 @@ pub(crate) mod tests {
                     let element = automation
                         .ElementFromHandle(windows::Win32::Foundation::HWND(child as HWND))?;
                     Ok((
-                        element.CurrentName()?.to_string(),
+                        element.CurrentName()?.display().to_string(),
                         element.CurrentControlType()? == UIA_TextControlTypeId,
                         element.CurrentIsKeyboardFocusable()?.as_bool(),
                     ))

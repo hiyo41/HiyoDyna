@@ -52,9 +52,12 @@ export function initPlayground(): void {
 
   let current: IslandSettings = { ...DEFAULT_SETTINGS };
   const note = document.querySelector<HTMLElement>('[data-reduced-note]');
-  if (note && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
-    note.hidden = false;
-  }
+  const motionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+  const syncReducedNote = () => {
+    if (note) note.hidden = !motionQuery?.matches;
+  };
+  syncReducedNote();
+  motionQuery?.addEventListener('change', syncReducedNote);
 
   const preview = document.querySelector<HTMLButtonElement>('[data-preview]');
   const islandRoot = document.querySelector<HTMLElement>('[data-island="playground"]');
