@@ -124,6 +124,9 @@ Check "a failing CI test simulates a skipped publication" $publishSkipped
 Check "publication targets the checked workflow SHA" (
     @($workflows["release.yml"] | Where-Object { $_ -match "gh release create.*--target\s+\`$env:GITHUB_SHA" }).Count -ge 1
 )
+Check "publish checks out the repository before running gh" (
+    @($publish.Lines | Where-Object { $_ -match "uses:\s*actions/checkout@" }).Count -eq 1
+)
 
 $cargoCommands = @($workflows["ci.yml"]) + @($workflows["release.yml"]) + @(Read-Lines (Join-Path $PSScriptRoot "check.ps1"))
 $cargoCommands = @($cargoCommands | Where-Object { $_ -match "cargo\s+(clippy|test|build)(?:\s|$)" })
