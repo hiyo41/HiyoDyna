@@ -261,3 +261,4 @@ if ($script:failures.Count -gt 0) {
 }
 
 Write-Output "Workflow checks passed ($($script:checks) checks)."
+exit 0
