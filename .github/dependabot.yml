@@ -14,3 +14,7 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      # TypeScript 7.0 lacks the API required by astro check.
+      - dependency-name: typescript
+        versions: [">=7.0.0 <7.1.0"]
