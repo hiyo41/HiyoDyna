@@ -117,6 +117,9 @@ impl Drop for InstanceGuard {
 }
 
 pub(crate) fn run() -> Result<(), String> {
+    // The Island's UI Automation provider is marshalled to clients, which
+    // needs COM on this thread; the guard releases it when the loop exits.
+    let _com = crate::accessibility::ComApartment::initialize();
     // SAFETY: All HWND/GDI handles remain owned by this thread until the loop exits.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

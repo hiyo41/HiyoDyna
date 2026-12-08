@@ -1,10 +1,25 @@
 param(
-    [switch]$KeepSettings
+    [switch]$KeepSettings,
+    [string]$InstallDir,
+    [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
 
-$InstallDir = $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+    $InstallDir = $PSScriptRoot
+}
+$InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\', '/')
+$root = [IO.Path]::GetPathRoot($InstallDir).TrimEnd('\', '/')
+if ([string]::IsNullOrWhiteSpace($InstallDir) -or $InstallDir -eq $root) {
+    Write-Host "Refusing to remove '$InstallDir': it is not an installation directory."
+    exit 1
+}
+if (-not $Force -and -not (Test-Path -LiteralPath (Join-Path $InstallDir "HiyoDyna.exe"))) {
+    Write-Host "Refusing to remove $InstallDir because it does not contain HiyoDyna.exe."
+    Write-Host "Pass -InstallDir <path> to choose the installation or -Force to remove it anyway."
+    exit 1
+}
 $DataDir = Join-Path $env:LOCALAPPDATA "HiyoDyna"
 $SettingsDir = Join-Path $env:APPDATA "HiyoDyna"
 $StartupDir = [Environment]::GetFolderPath("Startup")
@@ -123,10 +138,14 @@ Stop-LegacyWatcher
 Stop-Apps
 Remove-LegacyWatcher
 
-$desktopShortcut = Join-Path ([Environment]::GetFolderPath("Desktop")) "HiyoDyna.lnk"
-Remove-Item -LiteralPath $desktopShortcut -Force -ErrorAction SilentlyContinue
-$startMenuDir = Join-Path ([Environment]::GetFolderPath("Programs")) "HiyoDyna"
-Remove-Item -LiteralPath $startMenuDir -Recurse -Force -ErrorAction SilentlyContinue
+$desktop = [Environment]::GetFolderPath("Desktop")
+if (-not [string]::IsNullOrWhiteSpace($desktop)) {
+    Remove-Item -LiteralPath (Join-Path $desktop "HiyoDyna.lnk") -Force -ErrorAction SilentlyContinue
+}
+$programs = [Environment]::GetFolderPath("Programs")
+if (-not [string]::IsNullOrWhiteSpace($programs)) {
+    Remove-Item -LiteralPath (Join-Path $programs "HiyoDyna") -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" `
     -Name "HiyoDyna" -ErrorAction SilentlyContinue

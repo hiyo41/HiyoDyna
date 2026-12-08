@@ -9,13 +9,13 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, HWND,
-    SYSTEMTIME, SetLastError, WAIT_ABANDONED, WAIT_OBJECT_0,
+    CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, HWND, SYSTEMTIME, WAIT_ABANDONED,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, WaitForSingleObject,
+    QueryFullProcessImageNameW, ReleaseMutex, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -492,23 +492,86 @@ fn parse_latest_json(text: &str) -> Result<Release, String> {
 }
 
 fn select_from_atom(entries: &[Release], channel: UpdateChannel) -> Option<Release> {
-    match channel {
-        UpdateChannel::Build => entries
-            .iter()
-            .find(|entry| is_pre_release(&entry.tag))
-            .cloned(),
-        UpdateChannel::Stable => entries
-            .iter()
-            .find(|entry| is_official_tag(&entry.tag))
-            .or_else(|| entries.iter().find(|entry| is_pre_release(&entry.tag)))
-            .cloned(),
-    }
+    candidate_releases(channel, None, entries).into_iter().next()
 }
 
 fn stable_candidate(latest: Option<Release>, atom: &[Release]) -> Option<Release> {
-    latest
-        .filter(|release| is_official_tag(&release.tag))
-        .or_else(|| select_from_atom(atom, UpdateChannel::Build))
+    candidate_releases(UpdateChannel::Stable, latest, atom)
+        .into_iter()
+        .next()
+}
+
+/// Ordered releases to consider for a channel: the preferred kind first, and
+/// every later entry as a fallback instead of committing to one release before
+/// its `should_apply` guard runs.
+fn candidate_releases(
+    channel: UpdateChannel,
+    latest: Option<Release>,
+    atom: &[Release],
+) -> Vec<Release> {
+    fn push_unique(candidates: &mut Vec<Release>, release: &Release) {
+        if !candidates
+            .iter()
+            .any(|existing| existing.tag == release.tag)
+        {
+            candidates.push(release.clone());
+        }
+    }
+    let mut candidates = Vec::new();
+    match channel {
+        UpdateChannel::Build => {
+            for entry in atom.iter().filter(|entry| is_pre_release(&entry.tag)) {
+                push_unique(&mut candidates, entry);
+            }
+        }
+        UpdateChannel::Stable => {
+            for release in latest
+                .iter()
+                .filter(|release| is_official_tag(&release.tag))
+            {
+                push_unique(&mut candidates, release);
+            }
+            for entry in atom.iter().filter(|entry| is_official_tag(&entry.tag)) {
+                push_unique(&mut candidates, entry);
+            }
+            for entry in atom.iter().filter(|entry| is_pre_release(&entry.tag)) {
+                push_unique(&mut candidates, entry);
+            }
+        }
+    }
+    candidates
+}
+
+/// The first candidate that is not blocked by an earlier failure and that the
+/// downgrade guard accepts. The feed is ordered by last-edit time, so a
+/// rejected first entry must not hide a newer release further down.
+fn choose_release<'a>(
+    candidates: &'a [Release],
+    failed_tag: Option<&str>,
+    applied_tag: Option<&str>,
+    applied_time: Option<i64>,
+    installed_time: Option<i64>,
+    embedded_tag: Option<&str>,
+) -> Option<&'a Release> {
+    for release in candidates {
+        if failed_tag == Some(release.tag.as_str()) {
+            log(&format!(
+                "skipping {} after an earlier apply failure",
+                release.tag
+            ));
+            continue;
+        }
+        if should_apply(
+            release,
+            applied_tag,
+            applied_time,
+            installed_time,
+            embedded_tag,
+        ) {
+            return Some(release);
+        }
+    }
+    None
 }
 
 fn parse_rfc3339(text: &str) -> Option<i64> {
@@ -610,23 +673,30 @@ fn tag_is_newer(candidate: &str, applied: &str) -> Option<bool> {
 }
 
 fn select_release(channel: UpdateChannel) -> Result<Option<Release>, String> {
+    Ok(select_candidates(channel)?.into_iter().next())
+}
+
+fn select_candidates(channel: UpdateChannel) -> Result<Vec<Release>, String> {
     match channel {
-        UpdateChannel::Build => Ok(select_from_atom(&fetch_atom()?, channel)),
+        UpdateChannel::Build => Ok(candidate_releases(channel, None, &fetch_atom()?)),
         UpdateChannel::Stable => match crate::net::get(&latest_release_url(), 1024 * 1024) {
             Ok(bytes) => {
                 let text = String::from_utf8(bytes)
                     .map_err(|error| format!("release JSON is not UTF-8: {error}"))?;
                 // A non-conforming latest tag degrades to the atom feed just
                 // like a missing release instead of failing the channel.
-                match parse_latest_json(&text) {
-                    Ok(release) => Ok(Some(release)),
+                let latest = match parse_latest_json(&text) {
+                    Ok(release) => Some(release),
                     Err(error) => {
                         log(&format!("could not use the latest release: {error}"));
-                        Ok(stable_candidate(None, &fetch_atom()?))
+                        None
                     }
-                }
+                };
+                Ok(candidate_releases(channel, latest, &fetch_atom()?))
             }
-            Err(error) if error.status == Some(404) => Ok(stable_candidate(None, &fetch_atom()?)),
+            Err(error) if error.status == Some(404) => {
+                Ok(candidate_releases(channel, None, &fetch_atom()?))
+            }
             Err(error) => Err(error.to_string()),
         },
     }
@@ -1333,41 +1403,38 @@ fn perform_check(channel: UpdateChannel) -> CheckOutcome {
         return CheckOutcome::Status(UpdateResult::UpToDate);
     }
 
-    let release = match select_release(channel) {
-        Ok(Some(release)) => release,
-        Ok(None) => {
-            log(&format!("no {} release is available", channel.label()));
-            return CheckOutcome::Status(UpdateResult::NoRelease);
-        }
+    let candidates = match select_candidates(channel) {
+        Ok(candidates) => candidates,
         Err(error) => {
             log(&format!("the {} check failed: {error}", channel.label()));
             return CheckOutcome::Status(UpdateResult::Failed);
         }
     };
+    let Some(first) = candidates.first() else {
+        log(&format!("no {} release is available", channel.label()));
+        return CheckOutcome::Status(UpdateResult::NoRelease);
+    };
 
     let state = read_state();
-    if state.failed_tag.as_deref() == Some(release.tag.as_str()) {
-        log(&format!(
-            "skipping {} after an earlier apply failure",
-            release.tag
-        ));
-        return CheckOutcome::Status(UpdateResult::UpToDate);
-    }
     let applied_time = state.applied_published.as_deref().and_then(parse_rfc3339);
-    if !should_apply(
-        &release,
+    let release = match choose_release(
+        &candidates,
+        state.failed_tag.as_deref(),
         state.applied_tag.as_deref(),
         applied_time,
         installed_time_near(&exe),
         BUILD_TAG,
     ) {
-        log(&format!(
-            "{} is up to date ({})",
-            channel.label(),
-            release.tag
-        ));
-        return CheckOutcome::Status(UpdateResult::UpToDate);
-    }
+        Some(release) => release.clone(),
+        None => {
+            log(&format!(
+                "{} is up to date ({})",
+                channel.label(),
+                first.tag
+            ));
+            return CheckOutcome::Status(UpdateResult::UpToDate);
+        }
+    };
 
     // A channel switch or an exiting app invalidates the work before any
     // bytes move; these were previously checked only after the download.
@@ -1550,13 +1617,15 @@ struct UpdateMutex(HANDLE);
 
 impl Drop for UpdateMutex {
     fn drop(&mut self) {
-        unsafe { CloseHandle(self.0) };
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
     }
 }
 
 fn acquire_update_mutex() -> Option<UpdateMutex> {
     let name = wide(UPDATE_MUTEX_NAME);
-    unsafe { SetLastError(0) };
     let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
     if handle.is_null() {
         log(&format!(
@@ -1565,13 +1634,15 @@ fn acquire_update_mutex() -> Option<UpdateMutex> {
         ));
         return None;
     }
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let wait = unsafe { WaitForSingleObject(handle, 60_000) };
-        if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
-            log("timed out waiting for another update helper");
-            unsafe { CloseHandle(handle) };
-            return None;
-        }
+    // The mutex is unowned until a thread waits on it: the creating thread is
+    // not its owner (bInitialOwner is false), and an existing handle does not
+    // block a second waiter by itself. Always take ownership, or two update
+    // helpers could rename the same files at once.
+    let wait = unsafe { WaitForSingleObject(handle, 60_000) };
+    if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+        log("timed out waiting for another update helper");
+        unsafe { CloseHandle(handle) };
+        return None;
     }
     Some(UpdateMutex(handle))
 }
@@ -2201,6 +2272,75 @@ mod tests {
     }
 
     #[test]
+    fn candidate_releases_order_official_then_pre_releases() {
+        let atom = super::parse_atom(ATOM);
+        let official = super::Release {
+            tag: "v0.0.1-3".into(),
+            published: "2026-11-19T10:00:00Z".into(),
+        };
+        let tags = |candidates: Vec<super::Release>| -> Vec<String> {
+            candidates.into_iter().map(|release| release.tag).collect()
+        };
+        assert_eq!(
+            tags(super::candidate_releases(
+                UpdateChannel::Stable,
+                Some(official),
+                &atom
+            )),
+            ["v0.0.1-3", "pre-2", "pre-1"]
+        );
+        assert_eq!(
+            tags(super::candidate_releases(
+                UpdateChannel::Build,
+                None,
+                &atom
+            )),
+            ["pre-2", "pre-1"]
+        );
+    }
+
+    #[test]
+    fn choose_release_tries_candidates_after_a_rejected_first_entry() {
+        let candidates = vec![
+            super::Release {
+                tag: "pre-4".into(),
+                published: "2026-12-01T10:00:00Z".into(),
+            },
+            super::Release {
+                tag: "pre-5".into(),
+                published: "2026-12-02T10:00:00Z".into(),
+            },
+        ];
+        // The first feed entry is the installed release; the newer one is next.
+        let chosen = super::choose_release(&candidates, None, Some("pre-4"), None, None, None);
+        assert_eq!(
+            chosen.map(|release| release.tag.as_str()),
+            Some("pre-5"),
+            "a rejected first entry must not hide a newer release"
+        );
+    }
+
+    #[test]
+    fn choose_release_skips_a_failed_tag_but_keeps_the_rest() {
+        let candidates = vec![
+            super::Release {
+                tag: "pre-4".into(),
+                published: "2026-12-01T10:00:00Z".into(),
+            },
+            super::Release {
+                tag: "pre-5".into(),
+                published: "2026-12-02T10:00:00Z".into(),
+            },
+        ];
+        let chosen = super::choose_release(&candidates, Some("pre-4"), None, None, None, None);
+        assert_eq!(
+            chosen.map(|release| release.tag.as_str()),
+            Some("pre-5"),
+            "a failed tag must not block later releases"
+        );
+    }
+
+    #[test]
     #[ignore = "Child-process fixture for the owned long executable path test"]
     fn process_image_path_fixture() {
         std::thread::sleep(std::time::Duration::from_secs(30));
@@ -2360,5 +2500,29 @@ mod tests {
         super::signal_ready();
         assert!(super::take_ready());
         assert!(!super::take_ready());
+    }
+
+    #[test]
+    fn update_mutex_serializes_holders() {
+        let held = super::acquire_update_mutex().expect("the first mutex acquisition");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let second = super::acquire_update_mutex();
+            sender.send(second.is_some()).unwrap();
+        });
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "a second update mutex holder must wait for the first"
+        );
+        drop(held);
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or(false),
+            "the second holder must acquire the mutex after release"
+        );
+        worker.join().unwrap();
     }
 }
