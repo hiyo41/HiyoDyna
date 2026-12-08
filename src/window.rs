@@ -645,6 +645,10 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     for _ in 0..steps {
                         surface.player.wheel_at(down, control);
                     }
+                    // These notches are applied now; buffered ones must not be
+                    // replayed later as a second, delayed scroll.
+                    pending_wheel = 0;
+                    pending_wheel_control = false;
                     animation.target = if surface.player.music {
                         player_shape(hwnd, scale)
                     } else {

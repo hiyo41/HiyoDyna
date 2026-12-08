@@ -1924,8 +1924,16 @@ unsafe fn advance_scroll(hwnd: HWND, state: &RefCell<State>, now: Instant) {
             InvalidateRect(hwnd, &dirty, 0);
             // Posted frame messages outrank WM_PAINT, so a scrolling animation
             // otherwise presents only every second or third tick. Paint in the
-            // frame instead of waiting for an idle queue.
-            UpdateWindow(hwnd);
+            // frame instead of waiting for an idle queue, and include the moved
+            // children: they are repositioned with SWP_NOREDRAW, so without this
+            // pass their labels stay frames behind the background and the
+            // window looks torn.
+            RedrawWindow(
+                hwnd,
+                &dirty,
+                null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
         }
         if !moving {
             state.borrow_mut().frame_pump.stop();
