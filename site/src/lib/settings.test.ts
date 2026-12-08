@@ -31,7 +31,7 @@ describe('settings', () => {
     expect(reset.compactLyrics).toBe(true);
   });
 
-  it('maps the app accents', () => {
+  it('maps the web preview accents', () => {
     expect(ACCENTS).toEqual({
       ice: '#8FC7FF',
       amber: '#FFC478',

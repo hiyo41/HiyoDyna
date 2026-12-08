@@ -110,8 +110,8 @@ class Island implements IslandController {
     this.spring.setTuning(tuningFor(next.motion, next.bounce));
     this.applySettings();
     this.updateClock();
-    this.dirty = true;
     this.render();
+    this.dirty = false;
   }
 
   destroy(): void {
@@ -161,6 +161,12 @@ class Island implements IslandController {
     }
 
     return active;
+  }
+
+  resume(): void {
+    this.updateClock();
+    const moving = (!this.reducedMotion || this.forceMotion) && this.spring.advance(0);
+    if (this.dirty || moving) startLoop();
   }
 
   private setOpen(open: boolean): void {
@@ -339,7 +345,7 @@ function prefersReducedMotion(): boolean {
 }
 
 function startLoop(): void {
-  if (frame || typeof requestAnimationFrame === 'undefined') return;
+  if (document.hidden || frame || typeof requestAnimationFrame === 'undefined') return;
   lastFrame = performance.now();
   frame = requestAnimationFrame(tick);
 }
@@ -403,7 +409,6 @@ if (typeof document !== 'undefined') {
       return;
     }
 
-    lastFrame = performance.now();
-    startLoop();
+    for (const island of live) island.resume();
   });
 }

@@ -261,11 +261,28 @@ pub(crate) fn parse_ttml(text: &str) -> Option<Lyrics> {
         return None;
     }
     for p in doc.descendants().filter(|n| n.has_tag_name("p")) {
-        let start = timestamp(p.attribute("begin")?)?;
-        let end = p
-            .attribute("end")
-            .and_then(timestamp)
-            .or_else(|| p.attribute("dur").and_then(timestamp).map(|d| start + d))?;
+        if p.ancestors()
+            .any(|node| node.has_tag_name("head") || node.has_tag_name("metadata"))
+        {
+            continue;
+        }
+        // Descriptive paragraphs may be untimed. Unsupported timing must
+        // reject the document rather than silently publish only some lyrics.
+        let Some(begin) = p.attribute("begin") else {
+            if p.descendants().chain(p.ancestors().skip(1)).any(|node| {
+                node.attributes()
+                    .any(|attribute| matches!(attribute.name(), "begin" | "end" | "dur"))
+            }) {
+                return None;
+            }
+            continue;
+        };
+        let start = timestamp(begin)?;
+        let end = if let Some(end) = p.attribute("end") {
+            timestamp(end)?
+        } else {
+            start + timestamp(p.attribute("dur")?)?
+        };
         let mut words = Vec::new();
         let mut word_sync = true;
         timed_text(p, (start, end), None, &mut words, &mut word_sync, &mut None);
@@ -516,6 +533,68 @@ pub(crate) fn parse_lyricsfile(text: &str) -> Option<Lyrics> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ttml_rejects_unsupported_timed_paragraphs_instead_of_publishing_partial_lyrics() {
+        for paragraph in [
+            "<p><span begin='5s' end='7s'>Second line</span></p>",
+            "<p end='7s'>Second line</p>",
+            "<p dur='2s'>Second line</p>",
+        ] {
+            let text = format!(
+                "<tt><body><div><p begin='1s' end='3s'>First line</p>{paragraph}</div></body></tt>"
+            );
+            assert!(
+                parse_ttml(&text).is_none(),
+                "unsupported paragraph timing must allow provider fallback: {paragraph}"
+            );
+        }
+    }
+
+    #[test]
+    fn ttml_rejects_unsupported_inherited_paragraph_timing() {
+        assert!(
+            parse_ttml("<tt><body><div><p begin='1s' end='3s'>First line</p></div><div begin='5s' end='7s'><p>Second line</p></div></body></tt>")
+                .is_none(),
+            "inherited timing must not silently discard a substantive paragraph"
+        );
+    }
+
+    #[test]
+    fn ttml_untimed_metadata_does_not_discard_synchronized_lyrics() {
+        let lyrics = parse_ttml(
+            "<tt><head><metadata><p>Credits</p><p end='invalid'>Description</p><p><span begin='5s' end='7s'>Timed credit</span></p></metadata></head><body><p begin='1s' end='3s'>First line</p><p begin='5s' dur='2s'>Next line</p><p>Footer</p></body></tt>",
+        )
+        .unwrap();
+        assert!(lyrics.is_synchronized());
+        assert_eq!(lyrics.lines.len(), 2);
+        assert_eq!(lyrics.lines[0].text(), "First line");
+        assert_eq!(lyrics.lines[1].text(), "Next line");
+        assert_eq!(lyrics.active(4.0), None);
+        assert_eq!(lyrics.active(6.0), Some(1));
+        assert!(parse_ttml("<tt><p>Only metadata</p></tt>").is_none());
+    }
+
+    #[test]
+    fn ttml_rejects_malformed_explicit_paragraph_bounds_even_with_duration() {
+        for bounds in [
+            "begin='invalid' end='5s'",
+            "begin='4s' end='invalid' dur='1s'",
+            "begin='4s' end='NaN' dur='1s'",
+            "begin='4s' end='-1s' dur='1s'",
+            "begin='4s' end='86401s' dur='1s'",
+            "begin='4s' dur='invalid'",
+            "begin='4s'",
+        ] {
+            let text = format!(
+                "<tt><p>Metadata</p><p begin='1s' end='2s'>First</p><p {bounds}>Lost line</p></tt>"
+            );
+            assert!(
+                parse_ttml(&text).is_none(),
+                "invalid timed content must reject the document: {bounds}"
+            );
+        }
+    }
 
     #[test]
     fn ttml_rejects_dropped_substantive_paragraphs() {

@@ -1,11 +1,11 @@
 ---
-import { ACCENTS, DEFAULT_SETTINGS, type IslandSettings } from '../lib/settings';
+import { ACCENTS, PLAYGROUND_DEFAULT_SETTINGS, type IslandSettings } from '../lib/settings';
 
 interface Props {
   settings?: IslandSettings;
 }
 
-const { settings = DEFAULT_SETTINGS } = Astro.props;
+const { settings = PLAYGROUND_DEFAULT_SETTINGS } = Astro.props;
 
 const motions = [
   { value: 'slow', label: 'Slow' },

@@ -17,17 +17,17 @@ Website: [hiyo41.github.io/HiyoDyna](https://hiyo41.github.io/HiyoDyna/)
 - Bundled Inter typography, concave shoulders at the screen edge, rounded lower corners, and a soft shadow
 - Expanded panel adds the weekday and date above the larger time
 - Native Win32 + software rendering — no webview, HTML, or JavaScript
-- Tray icon and right-click menu for Motion, Bounce, Shadow, Accent, Seconds, Position, Clock, and Update
+- Tray and Island quick menus for clock/player selection, lyrics, interaction recovery, Settings, and exit
 - In-app updater with Build and Stable channels, SHA-256 verification, and startup plus 30-minute checks
 - Shared black/gray/white theme with pastel accents across the Island, native windows, and tray icon
 - Resizable native Settings and Find lyrics windows, plus live English/Vietnamese switching
 - Scroll from the expanded clock to a player with artwork, source selection, seeking, and synchronized lyrics
-- Optional Start with Windows, plus restart, settings folder, and about actions
+- Optional Start with Windows, plus restart, settings folder, and about actions in Settings
 - Settings persist to `%APPDATA%\HiyoDyna\settings.ini`
 - Compact line lyrics are white, with a soft lower glow sampled from the cover; resizing stays centered by default, with optional left and right docking
 - Configurable Ctrl+Alt+D shortcut temporarily fades the Island and lets clicks pass through
 - Persistent compact-lyrics toggle, preserved manual page choice, and a Clock return after ten continuous seconds without playback
- - Manual published-release checks in Settings alongside automatic staged download and installation
+- Manual published-release checks in Settings alongside automatic staged download and installation
 - Retracts automatically over another app's fullscreen window and returns when fullscreen ends
 - Flush to the top edge by default, absent from the taskbar, and never activates when clicked
 
@@ -58,7 +58,7 @@ This installer builds the checkout locally and needs Rust. Release downloads run
 
 ## Auto-update
 
-HiyoDyna updates itself from GitHub. It checks at startup and every 30 minutes, and the tray **Update** menu can switch channels or check now.
+HiyoDyna updates itself from GitHub. It checks at startup and every 30 minutes. Select the update channel or run **Check for updates** in Settings.
 
 - **Build** follows pre-release builds from `main` (`pre-N`).
 - **Stable** follows official releases; until the first official release exists it uses the newest pre-release.
@@ -71,7 +71,7 @@ The updater runs inside HiyoDyna. It starts a short-lived helper only while repl
 
 ### Uninstall a release
 
-Turn off Start with Windows from the tray, exit HiyoDyna, and delete `HiyoDyna.exe`. Delete `%APPDATA%\HiyoDyna` as well to remove your settings.
+Turn off **Start with Windows** in Settings, exit HiyoDyna, and delete `HiyoDyna.exe`. Delete `%APPDATA%\HiyoDyna` as well to remove your settings.
 
 ### Uninstall a source install
 
@@ -91,7 +91,9 @@ cargo run --release
 
 Hover over the capsule to expand the clock. Scroll down/up or use the two dots at the right center to switch between clock and player; the active page's dot is brighter. Play music in Spotify desktop or another app that publishes a Windows media session. HiyoDyna prefers Spotify automatically when its session is available; a manual source choice stays selected until that source disappears. No Spotify login is required. Dragging the white seek thumb previews the position immediately and sends the final seek when released. Moving away collapses the Island after a short delay; dragging keeps it open. The collapsed capsule displays the current timed lyric and adapts its width to the text, with a clock fallback when timing is unavailable. Before the next lyric starts, it shows the upcoming line in muted text, retaining the note icon and cover glow. During the final three seconds, the lyric and note gently pulse in brightness while playing; pausing stops the pulse, and the capsule itself stays steady. A baseline-aligned countdown appears only while the wait exceeds three seconds.
 
-Right-click the Island for quick actions: clock, player, resume lyrics, find lyrics, fade/click-through, Settings, and exit. The tray also provides Settings and interaction recovery. Click the expanded gear to open Settings directly. Settings uses a two-column category sidebar and scrollable cards, with a fixed header and footer. Narrow windows replace the sidebar with a horizontal category row; selecting a category scrolls to its section. The window can be moved, resized, minimized, and left open while using other apps; changes apply immediately. Tab/Shift+Tab reveals each control, Enter/Space activates, Page Up/Down scrolls, and Escape closes the window.
+Right-click the Island or tray icon for **Clock**, **Music player**, **Resume following lyrics**, **Find lyrics…**, **Fade and click through**, **Settings…**, and **Exit**. While click-through is active, its action becomes **Restore Island interaction**. Open Settings from this menu or the expanded gear for motion, bounce, shadow, accent, clock format, seconds, docking, lyrics, language, startup, and update options.
+
+Settings uses a two-column category sidebar and scrollable cards, with a fixed header and footer. Narrow windows replace the sidebar with a horizontal category row; selecting a category scrolls to its section. The window can be moved, resized, minimized, and left open while using other apps; changes apply immediately. Tab/Shift+Tab reveals each control, Enter/Space activates, Page Up/Down scrolls, and Escape closes the window.
 
 Settings offers left, center, or right docking and an optional 8 or 16 px top gap. Ctrl+Alt+D is the default shortcut for temporary fading and click-through; capture and apply another combination in Settings. A conflict preserves the previous binding and shows an explanation. Use the tray's **Restore Island interaction** action if the shortcut is unavailable. Fullscreen apps covering the Island's monitor automatically retract and fade it; leaving fullscreen restores it with the selected page and click-through preference retained. Ordinary maximized windows keep it visible. The clock defaults to 24-hour time and also supports 12-hour time.
 

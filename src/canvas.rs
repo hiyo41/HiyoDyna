@@ -198,10 +198,17 @@ impl<'a> Canvas<'a> {
         let Some(mask) = self.painter.mask(text, size, bold) else {
             return;
         };
-        let start_x = (rect.x * s).round() as i32;
+        let origin_x = (rect.x * s).round() as i32;
+        let start_x = origin_x + mask.offset_x;
         let start_y = ((rect.y + (rect.h - mask.height as f32 / s) * 0.5) * s).round() as i32;
-        let max_x = start_x
-            + ((mask.width as f32 * fill.clamp(0.0, 1.0)).ceil() as i32).min((rect.w * s) as i32);
+        let fill_right = if fill >= 1.0 {
+            start_x + mask.width as i32
+        } else {
+            origin_x + (mask.advance as f32 * fill).ceil() as i32
+        };
+        let max_x = fill_right
+            .min(origin_x + (rect.w * s) as i32)
+            .min(start_x + mask.width as i32);
         let left = start_x.max(clip_left as i32);
         let right = max_x.min(clip_right as i32);
         let top = start_y.max(clip_top as i32);
@@ -407,10 +414,8 @@ fn blend_span(pixels: &mut [u8], color: [u8; 3], alpha: f32) {
     ];
     for pixel in pixels.as_chunks_mut::<4>().0 {
         for channel in 0..4 {
-            // Widen before adding half so a value just below 0.5 cannot round
-            // up to 1.0 during the addition. The blend itself remains f32.
             let value = source[channel] + pixel[channel] as f32 * inverse;
-            pixel[channel] = (f64::from(value) + 0.5) as u8;
+            pixel[channel] = value.round().clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -518,6 +523,62 @@ mod tests {
     }
 
     #[test]
+    fn label_drawing_preserves_negative_bearings_and_partial_highlight_position() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mut painter = Painter::new(scale).unwrap();
+            let size = ((120.0 * scale) as u32, (40.0 * scale) as u32);
+            let mut plain = vec![0; (size.0 * size.1 * 4) as usize];
+            let rect = Rect::new(10.0, 0.0, 100.0, 40.0);
+            Canvas::new(&mut plain, size, &mut painter).text(
+                "jiffy",
+                rect,
+                20.0,
+                true,
+                crate::theme::TEXT,
+            );
+            assert!(
+                plain.chunks_exact(size.0 as usize * 4).any(|row| {
+                    row[..(10.0 * scale).round() as usize * 4]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| pixel[3] != 0)
+                }),
+                "the leading j must keep its ink left of the advance origin at {scale}x DPI"
+            );
+            let advance = painter.width("jiffy", 20.0, true);
+            let mut highlighted = vec![0; plain.len()];
+            Canvas::new(&mut highlighted, size, &mut painter).text_fill(
+                "jiffy",
+                rect,
+                20.0,
+                true,
+                crate::theme::TEXT,
+                0.5,
+            );
+            let boundary = (10.0 * scale).round() as u32 + (advance * scale * 0.5).ceil() as u32;
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    let i = ((y * size.0 + x) * 4) as usize;
+                    if x < boundary {
+                        assert_eq!(
+                            highlighted[i..i + 4],
+                            plain[i..i + 4],
+                            "partial highlight moved glyph ink at ({x}, {y}), {scale}x DPI"
+                        );
+                    } else {
+                        assert_eq!(
+                            highlighted[i + 3],
+                            0,
+                            "partial highlight crossed its advance boundary at {scale}x DPI"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn text_clipping_and_fill_preserve_cached_glyph_coverage() {
         // Asymmetric fixture channels expose channel-order and premultiplication mistakes.
         for scale in [1.0, 1.25, 1.5, 2.0] {
@@ -530,11 +591,16 @@ mod tests {
                 let mut expected = actual.clone();
                 let mask = painter.mask("Maybe on my own ", 21.0, true).unwrap();
                 let mask_pointer = mask.coverage.as_ptr();
-                let start_x = (rect.x * scale).round() as i32;
+                let origin_x = (rect.x * scale).round() as i32;
+                let start_x = origin_x + mask.offset_x;
                 let start_y =
                     ((rect.y + (rect.h - mask.height as f32 / scale) * 0.5) * scale).round() as i32;
-                let max_x = start_x
-                    + ((mask.width as f32 * fill).ceil() as i32).min((rect.w * scale) as i32);
+                let max_x = if fill >= 1.0 {
+                    start_x + mask.width as i32
+                } else {
+                    origin_x + (mask.advance as f32 * fill).ceil() as i32
+                }
+                .min(origin_x + (rect.w * scale) as i32);
                 for my in 0..mask.height {
                     for mx in 0..mask.width {
                         let x = start_x + mx as i32;

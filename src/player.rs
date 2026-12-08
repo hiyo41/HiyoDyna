@@ -28,7 +28,7 @@ pub(crate) struct Player {
     pub dirty: bool,
     following: bool,
     layout: Vec<LineLayout>,
-    layout_key: (usize, u32),
+    layout_key: (usize, u32, u32),
     layout_lyrics: Option<std::sync::Arc<crate::lyrics::Lyrics>>,
     source_scroll: usize,
     height: f32,
@@ -159,7 +159,7 @@ impl Player {
             dirty: true,
             following: false,
             layout: Vec::new(),
-            layout_key: (0, 0),
+            layout_key: (0, 0, 0),
             layout_lyrics: None,
             source_scroll: 0,
             height: 500.0,
@@ -172,7 +172,8 @@ impl Player {
             pending_toggle: None,
         }
     }
-    pub fn refresh(&mut self) {
+    /// Returns whether the source indicator needs repainting.
+    pub fn refresh(&mut self) -> bool {
         let mut next = self.worker.snapshot();
         if let Some(pending) = self.pending_toggle {
             if next.playing == pending.requested {
@@ -199,9 +200,13 @@ impl Player {
             }
         }
         self.reconcile_seek(&next, Instant::now());
+        let source_changed = self.snapshot.source != next.source;
         self.dirty |= !same_visual(&self.snapshot, &next);
         self.snapshot = next;
         self.clamp_sources();
+        if self.snapshot.key.is_empty() {
+            self.source_picker = false;
+        }
         if self.key != self.snapshot.key {
             self.key = self.snapshot.key.clone();
             self.pending_toggle = None;
@@ -212,6 +217,7 @@ impl Player {
             self.last_lyric_position = None;
             self.dragging = false;
         }
+        source_changed
     }
     pub fn reset(&mut self) {
         self.cancel_seek();
@@ -514,6 +520,10 @@ impl Player {
         self.dirty = true;
     }
     pub fn click(&mut self, x: f32, y: f32, left: f32, width: f32) -> bool {
+        // The empty state has no source picker or media controls to activate.
+        if self.snapshot.key.is_empty() {
+            return false;
+        }
         self.dirty = true;
         if Rect::new(left + width - 132.0, 12.0, 76.0, 28.0).contains(x, y) {
             self.clamp_sources();
@@ -869,7 +879,11 @@ impl Player {
                 .and_then(|t| t.position_at(now))
                 .is_some()
         {
-            let layout_key = (std::sync::Arc::as_ptr(lyrics) as usize, width.to_bits());
+            let layout_key = (
+                std::sync::Arc::as_ptr(lyrics) as usize,
+                width.to_bits(),
+                c.painter.scale.to_bits(),
+            );
             let layout_changed = self.layout_key != layout_key
                 || !self
                     .layout_lyrics
@@ -1071,7 +1085,9 @@ impl Player {
             }
             edge_fade.apply(c);
             c.clip = old_clip;
-            let mode = if timed && lyrics.has_words() && settings.lyrics != LyricsMode::Lines {
+            let mode = if lyrics.instrumental {
+                tr("Instrumental")
+            } else if timed && lyrics.has_words() && settings.lyrics != LyricsMode::Lines {
                 tr("Words")
             } else if timed {
                 tr("Lines")
@@ -1103,7 +1119,7 @@ impl Player {
             );
             c.text(
                 if s.loading {
-                    "AMLL TTML DB · LRCLIB"
+                    "AMLL TTML DB · LRCLIB · NetEase"
                 } else {
                     tr("Enjoy the music. Controls are ready.")
                 },
@@ -2058,6 +2074,77 @@ mod tests {
     }
 
     #[test]
+    fn empty_player_ignores_source_picker_clicks() {
+        let mut player = Player::with_worker(MediaWorker::test_worker());
+        assert!(player.snapshot.key.is_empty());
+        assert!(!player.click(350.0, 25.0, 0.0, 420.0));
+        assert!(!player.source_picker);
+    }
+
+    #[test]
+    fn disappearing_session_closes_picker_and_preserves_wheel_navigation() {
+        let mut player = Player::with_worker(MediaWorker::test_worker());
+        player.worker.set_test_snapshot(MediaSnapshot {
+            key: "source\ntrack".into(),
+            source: "source.exe".into(),
+            sources: vec!["source.exe".into()],
+            playing: true,
+            ..Default::default()
+        });
+        player.refresh();
+        player.select_page(true);
+        assert!(player.click(350.0, 25.0, 0.0, 420.0));
+        assert!(player.source_picker);
+        player.worker.set_test_snapshot(MediaSnapshot::default());
+        player.refresh();
+        player.update_selection(Instant::now(), 0);
+        player.wheel_at(false, false);
+        assert!(
+            !player.music,
+            "the empty music page must return to Clock on wheel-up"
+        );
+        assert!(
+            !player.source_picker,
+            "the vanished picker must not consume navigation"
+        );
+    }
+
+    #[test]
+    fn source_indicator_changes_are_distinct_from_timeline_updates() {
+        let mut player = Player::with_worker(MediaWorker::test_worker());
+        let mut snapshot = MediaSnapshot {
+            key: "Chrome\ntrack".into(),
+            source: "Chrome.exe".into(),
+            timeline: Some(crate::media::Timeline {
+                position: 1.0,
+                duration: 60.0,
+                playing: true,
+                rate: 1.0,
+                sampled: Instant::now(),
+            }),
+            ..Default::default()
+        };
+        player.worker.set_test_snapshot(snapshot.clone());
+        assert!(
+            player.refresh(),
+            "a new source must update the compact indicator"
+        );
+        snapshot.timeline.as_mut().unwrap().position = 2.0;
+        player.worker.set_test_snapshot(snapshot.clone());
+        assert!(
+            !player.refresh(),
+            "clock-only compact mode must sleep through progress updates"
+        );
+        snapshot.source = "Spotify.exe".into();
+        snapshot.key = "Spotify\ntrack".into();
+        player.worker.set_test_snapshot(snapshot);
+        assert!(
+            player.refresh(),
+            "equal-width source indicators must still repaint"
+        );
+    }
+
+    #[test]
     fn play_pause_flips_before_the_media_app_reports_the_new_state() {
         let mut player = seekable_player();
         player.snapshot.key = "track".into();
@@ -2753,6 +2840,33 @@ mod tests {
     }
 
     #[test]
+    fn lyric_layout_rewraps_when_the_painter_dpi_changes() {
+        let mut player = player_at_gap(1.5);
+        player.snapshot.lyrics =
+            crate::lyrics::parse_lrc("[00:01]render jiffy sky a render to music brig")
+                .map(std::sync::Arc::new);
+        draw_test_player(&mut player, 500.0);
+        assert_eq!(player.layout[0].fragments.len(), 1);
+
+        let mut painter = crate::canvas::Painter::new(1.5).unwrap();
+        let mut pixels = vec![0; 630 * 750 * 4];
+        player.draw(
+            &mut Canvas::new(&mut pixels, (630, 750), &mut painter),
+            0.0,
+            420.0,
+            500.0,
+            &Settings::default(),
+        );
+        assert_eq!(
+            player.layout[0].fragments.len(),
+            2,
+            "the retained player must rewrap text using its new DPI's font advances"
+        );
+        draw_test_player(&mut player, 500.0);
+        assert_eq!(player.layout[0].fragments.len(), 1);
+    }
+
+    #[test]
     fn replaced_lyrics_cannot_reuse_stale_layout_even_with_same_address_key() {
         let mut player = player_at_gap(1.5);
         player.snapshot.key = "track".into();
@@ -2764,6 +2878,7 @@ mod tests {
         player.layout_key = (
             std::sync::Arc::as_ptr(&replacement) as usize,
             420.0_f32.to_bits(),
+            1.0_f32.to_bits(),
         );
         player.snapshot.lyrics = Some(replacement);
         draw_test_player(&mut player, 500.0);
@@ -2825,6 +2940,7 @@ mod tests {
     #[test]
     fn compact_resume_click_never_seeks_in_overlap() {
         let mut player = Player::with_worker(MediaWorker::test_worker());
+        player.snapshot.key = "track".into();
         player.height = 300.0;
         player.music = true;
         player.browse = Some(1);

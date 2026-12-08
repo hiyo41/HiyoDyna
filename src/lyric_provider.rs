@@ -134,8 +134,14 @@ fn read_json(mut reader: impl Read, current: &impl Fn() -> bool) -> Result<Value
     serde_json::from_slice(&body).map_err(|_| "Invalid provider JSON".into())
 }
 
-fn get(client: &Client, url: &str, provider: usize, current: &impl Fn() -> bool) -> Option<Value> {
-    request(client, url, provider, current).ok()
+fn retry_after_deadline(value: Option<&str>, now: SystemTime) -> Option<SystemTime> {
+    // A provider must not disable automatic lyrics for more than five minutes.
+    const MAX_COOLDOWN_SECONDS: u64 = 300;
+    let delay = value
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(60)
+        .clamp(1, MAX_COOLDOWN_SECONDS - 1);
+    now.checked_add(Duration::from_secs(delay + 1))
 }
 
 fn request(
@@ -144,6 +150,16 @@ fn request(
     provider: usize,
     current: &impl Fn() -> bool,
 ) -> Result<Value, String> {
+    request_optional(client, url, provider, current)?
+        .ok_or_else(|| format!("Provider returned HTTP {}", reqwest::StatusCode::NOT_FOUND))
+}
+
+fn request_optional(
+    client: &Client,
+    url: &str,
+    provider: usize,
+    current: &impl Fn() -> bool,
+) -> Result<Option<Value>, String> {
     check_current(current)?;
     let cooldown = COOLDOWN.get_or_init(|| Mutex::new([None; 3]));
     if cooldown.lock().map_err(|_| "Provider state unavailable")?[provider]
@@ -154,16 +170,17 @@ fn request(
     let response = client.get(url).send().map_err(|e| e.to_string())?;
     check_current(current)?;
     if response.status().as_u16() == 429 || response.status().as_u16() == 503 {
-        let delay = response
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(60)
-            .max(1);
-        cooldown.lock().map_err(|_| "Provider state unavailable")?[provider] =
-            SystemTime::now().checked_add(Duration::from_secs(delay.saturating_add(1)));
+        cooldown.lock().map_err(|_| "Provider state unavailable")?[provider] = retry_after_deadline(
+            response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok()),
+            SystemTime::now(),
+        );
         return Err(format!("Provider returned HTTP {}", response.status()));
+    }
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
     }
     if !response.status().is_success() {
         return Err(format!("Provider returned HTTP {}", response.status()));
@@ -171,7 +188,7 @@ fn request(
     if response.content_length().is_some_and(|len| len > 2_000_000) {
         return Err("Provider response exceeds 2 MB".into());
     }
-    read_json(response, current)
+    read_json(response, current).map(Some)
 }
 
 fn url(base: &str, pairs: &[(&str, String)]) -> String {
@@ -467,6 +484,16 @@ fn fetch_with(
     result: &SearchResult,
     current: &impl Fn() -> bool,
 ) -> Result<Lyrics, String> {
+    fetch_using(result, current, |url, provider| {
+        request_optional(client, url, provider, current)
+    })
+}
+
+fn fetch_using(
+    result: &SearchResult,
+    current: &impl Fn() -> bool,
+    mut request: impl FnMut(&str, usize) -> Result<Option<Value>, String>,
+) -> Result<Lyrics, String> {
     check_current(current)?;
     if let Some(mut lyrics) = result.lyrics.clone() {
         lyrics.source = result.source.clone();
@@ -481,7 +508,8 @@ fn fetch_with(
             result.id
         ),
     };
-    let data = request(client, &url, result.provider as usize, current)?;
+    let data = request(&url, result.provider as usize)?
+        .ok_or_else(|| format!("Provider returned HTTP {}", reqwest::StatusCode::NOT_FOUND))?;
     let lyrics = provider_lyrics(result.provider, &data).ok_or_else(|| {
         format!(
             "{} returned no usable lyrics for this recording",
@@ -610,7 +638,33 @@ pub(crate) fn resolve(
         length_prefix(album),
         duration.round()
     );
-    let path = cache_path(&key);
+    let http = std::cell::OnceCell::new();
+    resolve_with(
+        title,
+        artist,
+        album,
+        duration,
+        &current,
+        cache_path(&key),
+        |url, provider| {
+            let client = http.get_or_init(client).as_ref().map_err(Clone::clone)?;
+            request_optional(client, url, provider, &current)
+        },
+    )
+}
+
+fn resolve_with(
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration: f64,
+    current: &impl Fn() -> bool,
+    path: Option<PathBuf>,
+    mut request: impl FnMut(&str, usize) -> Result<Option<Value>, String>,
+) -> Option<Lyrics> {
+    if !current() {
+        return None;
+    }
     if let Some(path) = &path
         && let Ok(meta) = path.metadata()
         && meta.len() <= 2_000_000
@@ -623,7 +677,7 @@ pub(crate) fn resolve(
         && let Ok(lyrics) = serde_json::from_slice::<Option<Lyrics>>(&bytes)
         && lyrics.as_ref().is_none_or(|lyrics| quality(lyrics).0 > 0)
     {
-        // Retry misses promptly after outages; successful metadata matches live for a week.
+        // Authoritative misses expire sooner than successful metadata matches.
         if lyrics.is_some()
             || meta
                 .modified()
@@ -634,7 +688,20 @@ pub(crate) fn resolve(
             return lyrics;
         }
     }
-    let client = client().ok()?;
+    let complete = std::cell::Cell::new(true);
+    let mut get = |url: &str, provider| match request(url, provider) {
+        Ok(data) => {
+            // Only LRCLIB's direct recording lookup defines HTTP 404 as a miss.
+            if data.is_none() && provider != Provider::Lrclib as usize {
+                complete.set(false);
+            }
+            data
+        }
+        Err(_) => {
+            complete.set(false);
+            None
+        }
+    };
     let mut best = None;
     let search = url(
         "https://api.amll.dev/v1/lyrics/search",
@@ -644,9 +711,20 @@ pub(crate) fn resolve(
             ("pageSize", "8".into()),
         ],
     );
-    if let Some(data) = get(&client, &search, 0, &current)
+    if let Some(data) = get(&search, 0)
+        && data["status"].as_u64() == Some(200)
         && let Some(items) = data["data"]["items"].as_array()
     {
+        if items.iter().any(|item| {
+            item["id"].as_u64().is_none()
+                || ["musicNames", "artistNames"].into_iter().any(|field| {
+                    !item[field]
+                        .as_array()
+                        .is_some_and(|names| names.iter().all(Value::is_string))
+                })
+        }) {
+            complete.set(false);
+        }
         let matches: Vec<_> = items
             .iter()
             .filter(|item| {
@@ -664,14 +742,9 @@ pub(crate) fn resolve(
         if matches.len() == 1 {
             let item = matches[0];
             if let Some(id) = item["id"].as_u64()
-                && let Some(data) = get(
-                    &client,
-                    &format!("https://api.amll.dev/v1/lyrics/get?id={id}"),
-                    0,
-                    &current,
-                )
+                && let Some(data) = get(&format!("https://api.amll.dev/v1/lyrics/get?id={id}"), 0)
+                && data["status"].as_u64() == Some(200)
                 && let Some(mut lyrics) = data["data"]["lyrics"].as_str().and_then(parse_ttml)
-                && (duration <= 0.0 || lyrics.lines.iter().all(|l| l.end <= duration + 3.0))
             {
                 lyrics.source = "AMLL TTML DB".into();
                 lyrics.credits = data["data"]["authorUsernames"]
@@ -683,9 +756,15 @@ pub(crate) fn resolve(
                             .join(", ")
                     })
                     .unwrap_or_default();
-                choose_lyrics(&mut best, lyrics);
+                if duration <= 0.0 || lyrics.lines.iter().all(|line| line.end <= duration + 3.0) {
+                    choose_lyrics(&mut best, lyrics);
+                }
+            } else {
+                complete.set(false);
             }
         }
+    } else {
+        complete.set(false);
     }
     if needs_fallback(best.as_ref()) {
         let mut pairs = vec![("track_name", title.into()), ("artist_name", artist.into())];
@@ -695,49 +774,78 @@ pub(crate) fn resolve(
         if (1.0..=3600.0).contains(&duration) {
             pairs.push(("duration", duration.round().to_string()));
         }
-        if let Some(data) = get(
-            &client,
-            &url("https://lrclib.net/api/get", &pairs),
-            1,
-            &current,
-        ) && matches_recording(
-            title,
-            artist,
-            data["trackName"].as_str().unwrap_or_default(),
-            data["artistName"].as_str().unwrap_or_default(),
-        ) && (duration <= 0.0
-            || data["duration"]
-                .as_f64()
-                .is_some_and(|d| (d - duration).abs() <= 2.0))
-        {
-            let result = lrclib_lyrics(&data);
-            if let Some(mut result) = result {
-                result.source = "LRCLIB".into();
-                choose_lyrics(&mut best, result);
+        if let Some(data) = get(&url("https://lrclib.net/api/get", &pairs), 1) {
+            if !data["trackName"].is_string()
+                || !data["artistName"].is_string()
+                || !data["duration"]
+                    .as_f64()
+                    .is_some_and(|value| value.is_finite() && value >= 0.0)
+            {
+                complete.set(false);
+            } else if matches_recording(
+                title,
+                artist,
+                data["trackName"].as_str().unwrap_or_default(),
+                data["artistName"].as_str().unwrap_or_default(),
+            ) && (duration <= 0.0
+                || data["duration"]
+                    .as_f64()
+                    .is_some_and(|d| (d - duration).abs() <= 2.0))
+            {
+                if let Some(mut result) = lrclib_lyrics(&data) {
+                    if quality(&result).0 == 0
+                        && ["syncedLyrics", "lyricsfile"].into_iter().any(|field| {
+                            data[field]
+                                .as_str()
+                                .is_some_and(|text| !text.trim().is_empty())
+                        })
+                    {
+                        complete.set(false);
+                    }
+                    result.source = "LRCLIB".into();
+                    choose_lyrics(&mut best, result);
+                } else if !(data.get("syncedLyrics").is_some_and(Value::is_null)
+                    && data.get("plainLyrics").is_some_and(Value::is_null)
+                    && data.get("lyricsfile").is_none_or(Value::is_null))
+                {
+                    complete.set(false);
+                }
             }
         }
     }
-    if needs_fallback(best.as_ref())
-        && let Some(data) = get(
-            &client,
+    if needs_fallback(best.as_ref()) {
+        if let Some(data) = get(
             &search_url(Provider::Netease, title, artist),
             Provider::Netease as usize,
-            &current,
-        )
-        && let Ok(mut results) = search_results(Provider::Netease, &data)
-    {
-        results.retain(|result| automatic_match(result, title, artist, duration));
-        results.sort_by_key(|result| (normalize(&result.album) != normalize(album), result.id));
-        for result in results.into_iter().take(2) {
-            if let Ok(lyrics) = fetch_with(&client, &result, &current) {
-                choose_lyrics(&mut best, lyrics);
+        ) && let Ok(mut results) = search_results(Provider::Netease, &data)
+        {
+            if data["result"]["songs"]
+                .as_array()
+                .is_some_and(|items| results.len() < items.len().min(100))
+            {
+                complete.set(false);
             }
-            if !current() || !needs_fallback(best.as_ref()) {
-                break;
+            results.retain(|result| automatic_match(result, title, artist, duration));
+            results.sort_by_key(|result| (normalize(&result.album) != normalize(album), result.id));
+            for result in results.into_iter().take(2) {
+                match fetch_using(&result, current, &mut request) {
+                    Ok(lyrics) => choose_lyrics(&mut best, lyrics),
+                    Err(_) => complete.set(false),
+                }
+                if !current() || !needs_fallback(best.as_ref()) {
+                    break;
+                }
             }
+        } else {
+            complete.set(false);
         }
     }
     if !current() {
+        return None;
+    }
+    // An incomplete lookup cannot establish absence. Preserve usable results,
+    // but leave transient failures and invalid responses immediately retryable.
+    if best.is_none() && !complete.get() {
         return None;
     }
     if let Some(path) = path {
@@ -778,6 +886,277 @@ fn length_prefix(field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct ResolutionCache(PathBuf);
+
+    impl ResolutionCache {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join("opencode").join(format!(
+                "hiyodyna-lyrics-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir.join("entry.json"))
+        }
+
+        fn resolve(
+            &self,
+            current: &impl Fn() -> bool,
+            request: impl FnMut(&str, usize) -> Result<Option<Value>, String>,
+        ) -> Option<Lyrics> {
+            resolve_with(
+                "Title",
+                "Artist",
+                "Album",
+                120.0,
+                current,
+                Some(self.0.clone()),
+                request,
+            )
+        }
+    }
+
+    impl Drop for ResolutionCache {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(self.0.with_extension("json.tmp"));
+            let _ = std::fs::remove_dir(self.0.parent().unwrap());
+        }
+    }
+
+    fn no_match(provider: usize) -> Value {
+        match provider {
+            0 => serde_json::json!({"status": 200, "data": {"items": []}}),
+            1 => {
+                serde_json::json!({"trackName": "Title", "artistName": "Artist", "duration": 120.0,
+                "instrumental": false, "syncedLyrics": null, "plainLyrics": null})
+            }
+            2 => serde_json::json!({"code": 200, "result": {"songCount": 0}}),
+            _ => panic!("unexpected provider {provider}"),
+        }
+    }
+
+    #[test]
+    fn automatic_resolution_does_not_cache_transient_failures() {
+        for error in [
+            "offline",
+            "operation timed out",
+            "Provider returned HTTP 503 Service Unavailable",
+            "Invalid provider JSON",
+        ] {
+            let cache = ResolutionCache::new();
+            assert!(cache.resolve(&|| true, |_, _| Err(error.into())).is_none());
+            assert!(
+                !cache.0.exists(),
+                "transient failure must stay retryable: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_resolution_does_not_cache_partial_outages_or_malformed_responses() {
+        for malformed in [false, true] {
+            for failed_provider in 0..3 {
+                let cache = ResolutionCache::new();
+                assert!(
+                    cache
+                        .resolve(&|| true, |_, provider| {
+                            if provider == failed_provider {
+                                if malformed {
+                                    Ok(Some(serde_json::json!({})))
+                                } else {
+                                    Err("offline".into())
+                                }
+                            } else {
+                                Ok(Some(no_match(provider)))
+                            }
+                        })
+                        .is_none()
+                );
+                assert!(
+                    !cache.0.exists(),
+                    "an incomplete lookup cannot establish a cached miss"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_resolution_does_not_cache_silently_dropped_invalid_recordings() {
+        for (malformed_provider, data) in [
+            (
+                0,
+                serde_json::json!({"status": 200, "data": {"items": [{}]}}),
+            ),
+            (
+                1,
+                serde_json::json!({"trackName": "Title", "artistName": "Artist", "duration": 120.0,
+                "syncedLyrics": "[invalid]Broken timing", "plainLyrics": "First line"}),
+            ),
+            (
+                2,
+                serde_json::json!({"code": 200, "result": {"songCount": 1, "songs": [{}]}}),
+            ),
+        ] {
+            let cache = ResolutionCache::new();
+            assert!(
+                cache
+                    .resolve(&|| true, |_, provider| Ok(Some(
+                        if provider == malformed_provider {
+                            data.clone()
+                        } else {
+                            no_match(provider)
+                        }
+                    )))
+                    .is_none()
+            );
+            assert!(
+                !cache.0.exists(),
+                "malformed recordings from provider {malformed_provider} cannot establish absence"
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_resolution_does_not_cache_failed_matched_lyric_downloads() {
+        for failed_provider in [0, 2] {
+            let cache = ResolutionCache::new();
+            assert!(cache.resolve(&|| true, |url, provider| {
+                if provider != failed_provider {
+                    return Ok(Some(no_match(provider)));
+                }
+                if url.contains("/lyrics/get") || url.contains("/song/lyric") {
+                    return Err("operation timed out".into());
+                }
+                Ok(Some(if provider == 0 {
+                    serde_json::json!({"status": 200, "data": {"items": [{"id": 42, "musicNames": ["Title"], "artistNames": ["Artist"]}]}})
+                } else {
+                    serde_json::json!({"code": 200, "result": {"songCount": 1, "songs": [{"id": 42, "name": "Title", "artists": [{"name": "Artist"}], "album": {"name": "Album"}, "duration": 120000}]}})
+                }))
+            }).is_none());
+            assert!(
+                !cache.0.exists(),
+                "a matched recording with a failed download must remain retryable"
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_resolution_caches_authoritative_misses() {
+        let cache = ResolutionCache::new();
+        assert!(
+            cache
+                .resolve(&|| true, |_, provider| Ok(Some(no_match(provider))))
+                .is_none()
+        );
+        assert_eq!(std::fs::read(&cache.0).unwrap(), b"null");
+        assert!(
+            cache
+                .resolve(&|| true, |_, _| panic!(
+                    "fresh authoritative miss should use the cache"
+                ))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn automatic_resolution_only_caches_not_found_from_direct_lrclib_lookup() {
+        for (missing_provider, cacheable) in [(0, false), (1, true), (2, false)] {
+            let cache = ResolutionCache::new();
+            assert!(
+                cache
+                    .resolve(&|| true, |_, provider| {
+                        Ok((provider != missing_provider).then(|| no_match(provider)))
+                    })
+                    .is_none()
+            );
+            assert_eq!(
+                cache.0.exists(),
+                cacheable,
+                "HTTP 404 from provider {missing_provider} has different absence semantics"
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_resolution_cancellation_never_writes_a_miss() {
+        let cache = ResolutionCache::new();
+        let current = std::cell::Cell::new(true);
+        assert!(
+            cache
+                .resolve(&|| current.get(), |_, provider| {
+                    current.set(false);
+                    Ok(Some(no_match(provider)))
+                })
+                .is_none()
+        );
+        assert!(
+            !cache.0.exists(),
+            "cancelled lookups cannot write negative cache entries"
+        );
+    }
+
+    #[test]
+    fn automatic_resolution_caches_usable_lyrics_despite_fallback_outage() {
+        let cache = ResolutionCache::new();
+        let lyrics = cache.resolve(&|| true, |_, provider| match provider {
+            0 => Ok(Some(no_match(provider))),
+            1 => Ok(Some(serde_json::json!({"trackName": "Title", "artistName": "Artist", "duration": 120.0,
+                "syncedLyrics": "[00:01]First line\n[00:04]Next line"}))),
+            _ => Err("offline".into()),
+        }).unwrap();
+        assert_eq!(lyrics.lines[0].text(), "First line");
+        let cached = cache
+            .resolve(&|| true, |_, _| {
+                panic!("usable lyrics should use the cache")
+            })
+            .unwrap();
+        assert_eq!(cached.lines[1].text(), "Next line");
+    }
+
+    #[test]
+    fn retry_after_cooldown_remains_bounded_for_large_valid_headers() {
+        let now = SystemTime::UNIX_EPOCH;
+        for value in ["86400", "18446744073709551615"] {
+            let deadline = retry_after_deadline(Some(value), now)
+                .expect("a valid Retry-After must retain a finite cooldown");
+            assert!(
+                deadline > now && deadline <= now + Duration::from_secs(300),
+                "Retry-After {value:?} must not disable a provider beyond five minutes"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_after_uses_safe_defaults_for_invalid_headers() {
+        let now = SystemTime::UNIX_EPOCH;
+        for value in [
+            None,
+            Some(""),
+            Some("NaN"),
+            Some("inf"),
+            Some("-1"),
+            Some("1.5"),
+            Some("18446744073709551616"),
+        ] {
+            assert_eq!(
+                retry_after_deadline(value, now),
+                Some(now + Duration::from_secs(61)),
+                "invalid Retry-After {value:?} should use the default cooldown"
+            );
+        }
+        assert_eq!(
+            retry_after_deadline(Some("0"), now),
+            Some(now + Duration::from_secs(2))
+        );
+        assert_eq!(
+            retry_after_deadline(Some("10"), now),
+            Some(now + Duration::from_secs(11))
+        );
+    }
 
     #[test]
     fn length_prefixed_cache_keys_disambiguate_metadata_newlines() {

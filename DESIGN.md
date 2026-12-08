@@ -1,6 +1,6 @@
 # HiyoDyna website design system
 
-The site is built around one picture: the HiyoDyna capsule at the top of a dark desktop, alive. Everything else is quiet editorial support. Source values come from the app (`src/animation.rs`, `src/geometry.rs`, `src/render.rs`, `src/settings.rs`, `src/text.rs`, `src/theme.rs`). The app also ships a Lyrics section on the site that illustrates the player and compact lyrics.
+The site is built around the HiyoDyna capsule at the top of a dark desktop. The SVG preview illustrates the native app; its larger compact shape and editorial palette are intentional web adaptations. Native references are `src/animation.rs`, `src/geometry.rs`, `src/render.rs`, `src/settings.rs`, `src/text.rs`, and `src/theme.rs`. The Lyrics section illustrates the player and compact lyrics.
 
 ## Direction
 
@@ -11,7 +11,7 @@ The site is built around one picture: the HiyoDyna capsule at the top of a dark 
 
 ## Color
 
-| Token | Value | Use |
+| Token | Site value | Use |
 | --- | --- | --- |
 | Ink | `#0A0B0C` | Page background |
 | Surface | `#141617` | Raised areas |
@@ -25,6 +25,8 @@ The site is built around one picture: the HiyoDyna capsule at the top of a dark 
 | Amber | `#FFC478` | Accent preset |
 | Mint | `#96F0C8` | Accent preset |
 
+The native palette stores BGR bytes. Converted to RGB, its Text is `#F8F8F8`, Ice is `#A9C8F5`, Amber is `#F6C9A8`, and Mint is `#A7E8C8`. The site retains the warmer text and brighter accents above in `site/src/styles/global.css`, `site/src/lib/settings.ts`, and the illustrations; these are web colors, not exact native tokens.
+
 Body and secondary text pass AA on ink. Accent is used for indicators and small marks, not for long body copy.
 
 ## Type
@@ -37,18 +39,19 @@ Body and secondary text pass AA on ink. Accent is used for indicators and small 
 
 ## Shape
 
-- Compact capsule: 184×54, radius 27. Expanded: 420×150, radius 30.
+- Native compact capsule: 148×40 logical pixels, radius 20; synchronized lyrics can widen it. Native expanded clock: 420×150, radius 30 (`src/animation.rs`).
+- Web compact preview: 184×54, radius 27, enlarged for readable time and sample lyrics. Web expanded preview: 420×150, radius 30 (`site/src/lib/superellipse.ts`). These targets scale to the container; lyric length does not resize them. The native attached top-edge shoulders are not illustrated.
 - Exponent-3 superellipse, not a CSS border-radius pill.
 - The island is rendered in SVG so the path, rim, shadow, and halo keep the silhouette.
 - Rim is white 18% at the top fading to 5% at the bottom. Hover deepens the drop shadow instead of lifting the shape. The halo is the accent at 18% behind the path.
 
 ## Motion
 
-- Expand response 0.30s, damping 0.62; collapse 0.32s, damping 0.76.
+- The web spring uses the app's Settings presets (`Settings::tuning`): expand response 0.30s, damping 0.62; collapse 0.32s, damping 0.76 for Normal/Medium.
 - Slow 0.38/0.42, fast 0.22/0.24. Bounce low 0.78/0.85, medium 0.62/0.76, high 0.50/0.64.
 - Hover grace 160ms. Hover, focus, tap, and Enter/Space expand; Escape collapses and keeps it closed until blur or another explicit open.
 - Reduced motion removes the automatic spring, overshoot, and halo. A Motion/Bounce change or the Preview motion button runs one spring preview with the halo, then records the new setting.
-- One shared animation loop; pause offscreen and on hidden tabs.
+- One shared animation loop; pause on hidden tabs. On return, refresh clocks immediately and resume only pending rendering or unsettled springs.
 
 ## Layout
 
@@ -61,7 +64,7 @@ Body and secondary text pass AA on ink. Accent is used for indicators and small 
 
 - **Island:** SVG capsule + HTML text overlay; two cross-fading visual layers; a transparent `<button>` overlay carries the stable name and `aria-expanded`; the active clock layer is exposed as content; hint below.
 - **Buttons:** solid ivory primary, hairline ghost secondary, 10px radius, 50px minimum height.
-- **Settings:** native radios/checkboxes, segmented controls, switches, Reset, Preview. Adds Dock and Compact lyrics controls.
+- **Settings:** native HTML radios/checkboxes, segmented controls, switches, Reset, Preview, Dock, and Compact lyrics. The playground starts and resets with Compact lyrics off so clock controls remain visible; the app defaults keep Compact lyrics on.
 - **Lyrics:** static editorial mock of the player and compact capsule; labelled as an illustration, no images or animation.
 - **FAQ:** native `<details>` with a drawn plus/minus.
 - **Download:** static Releases fallback; GitHub API upgrades the label and asset.

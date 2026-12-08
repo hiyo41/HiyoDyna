@@ -286,12 +286,13 @@ fn run_loop(hwnd: HWND) -> Result<ExitAction, String> {
     update::cleanup_old_binary();
     update::request_check(hwnd, settings.update, false);
     let mut message = MSG::default();
+    let mut messages = MessagePump::default();
     let mut quick_menu: Option<crate::quick_menu::Menu> = None;
     let mut closing_menu: Option<crate::quick_menu::Menu> = None;
     let mut menu_button_latched = false;
     loop {
         // At rest the message loop sleeps between input, display and clock messages.
-        let received = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
+        let received = messages.next(&mut message);
         if received == -1 {
             return Err(last_error("GetMessageW"));
         }
@@ -362,12 +363,15 @@ fn run_loop(hwnd: HWND) -> Result<ExitAction, String> {
                 if message.hwnd == hwnd
                     && (message.wParam == HOTKEY_PASSTHROUGH as usize || message.wParam == 74) =>
             {
-                if crate::preferences::capturing_shortcut()
-                    || surface
-                        .hotkey
-                        .as_ref()
-                        .is_none_or(|binding| binding.id as usize != message.wParam)
+                if surface
+                    .hotkey
+                    .as_ref()
+                    .is_none_or(|binding| binding.id as usize != message.wParam)
                 {
+                    continue;
+                }
+                if crate::preferences::capturing_shortcut() {
+                    crate::preferences::translate_message(&message);
                     continue;
                 }
                 tolerate("passthrough", || {
@@ -1183,7 +1187,7 @@ fn run_loop(hwnd: HWND) -> Result<ExitAction, String> {
                     animation_timer.ensure_started();
                 }
                 let was_dragging = surface.player.dragging;
-                surface.player.refresh();
+                let source_changed = surface.player.refresh();
                 let page_changed = surface
                     .player
                     .update_selection(Instant::now(), settings.lyric_offset_ms);
@@ -1207,19 +1211,16 @@ fn run_loop(hwnd: HWND) -> Result<ExitAction, String> {
                     };
                     resized = true;
                 }
-                let visible = page_changed
-                    || (surface.player.music && animation.current.progress() > 0.9)
-                    || collapsed;
-                let needs_frame = surface.player.needs_frame();
+                let needs_frame =
+                    surface.media_needs_frame(animation.current, collapsed, &settings);
                 // A failed re-arm would silently freeze the media poll and the
                 // lyrics/progress with it; surface the failure the same way as
                 // the other transient steady-state errors.
                 if unsafe { SetTimer(hwnd, TIMER_ID_MEDIA, 100, None) } == 0 {
                     eprintln!("HiyoDyna media poll re-arm: {}", last_error("SetTimer"));
                 }
-                if visible
-                    && !surface.fullscreen.hidden
-                    && (needs_frame || resized)
+                if !surface.fullscreen.hidden
+                    && (needs_frame || resized || page_changed || (collapsed && source_changed))
                     && !animation_timer.is_active()
                 {
                     last_frame = Instant::now();
@@ -1306,6 +1307,44 @@ fn run_loop(hwnd: HWND) -> Result<ExitAction, String> {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             },
+        }
+    }
+}
+
+#[derive(Default)]
+struct MessagePump {
+    next_priority: usize,
+    priority_count: usize,
+}
+
+impl MessagePump {
+    fn next(&mut self, message: &mut MSG) -> i32 {
+        // GetMessage prefers posted frames to hardware input, paint and timers.
+        // Drain a bounded batch so child controls paint together, then service
+        // the ordinary queue even under continuous input or invalidation.
+        // One timer per turn keeps expensive periodic work from monopolizing it.
+        const PRIORITIES: [(u32, u32, usize); 6] = [
+            (WM_KEYFIRST, WM_KEYLAST, 32),
+            (WM_MOUSEFIRST, WM_MOUSELAST, 32),
+            (WM_NCMOUSEMOVE, WM_NCXBUTTONDBLCLK, 32),
+            (WM_HOTKEY, WM_HOTKEY, 32),
+            (WM_PAINT, WM_PAINT, 32),
+            (WM_TIMER, WM_TIMER, 1),
+        ];
+        // SAFETY: message is writable and a null HWND includes this thread's windows.
+        unsafe {
+            while let Some(&(first, last, limit)) = PRIORITIES.get(self.next_priority) {
+                if self.priority_count < limit
+                    && PeekMessageW(message, null_mut(), first, last, PM_REMOVE) != 0
+                {
+                    self.priority_count += 1;
+                    return i32::from(message.message != WM_QUIT);
+                }
+                self.next_priority += 1;
+                self.priority_count = 0;
+            }
+            self.next_priority = 0;
+            GetMessageW(message, null_mut(), 0, 0)
         }
     }
 }
@@ -1458,6 +1497,23 @@ struct Surface {
 }
 
 impl Surface {
+    fn media_needs_frame(&self, state: ShapeState, collapsed: bool, settings: &Settings) -> bool {
+        if !collapsed {
+            return self.player.music && state.progress() > 0.9 && self.player.needs_frame();
+        }
+        let now = Instant::now();
+        let compact_active = self.player.music
+            && settings.compact_lyrics
+            && self
+                .player
+                .compact_lyric(now, settings.lyric_offset_ms)
+                .is_some();
+        compact_active != self.compact_active
+            || (compact_active && self.player.needs_frame())
+            || self.compact.moving(now)
+            || self.compact_fade.as_ref().is_some_and(PageFade::moving)
+    }
+
     fn hover_contains(
         &mut self,
         animation: &Animation,
@@ -1620,7 +1676,10 @@ impl Surface {
         }
         Ok(())
     }
-    fn new(size: (u32, u32), scale: f32) -> Result<Self, String> {
+    fn create_buffers(
+        size: (u32, u32),
+        scale: f32,
+    ) -> Result<(TextLayer, Painter, HDC, HBITMAP, HGDIOBJ, *mut u8), String> {
         let text = TextLayer::new(scale)?;
         let painter = Painter::new(scale)?;
         // SAFETY: The DIB is top-down, 32-bit BGRA. Handles are cleaned up on every exit path.
@@ -1658,33 +1717,37 @@ impl Surface {
                 DeleteDC(dc);
                 return Err(error);
             }
-            Ok(Self {
-                dc,
-                bitmap,
-                previous_bitmap,
-                bits: bits.cast(),
-                size,
-                text,
-                page_fade: PageFade::new(Instant::now()),
-                compact_fade: None,
-                music_height: 500.0,
-                painter,
-                player: Player::new(),
-                access: None,
-                background: vec![0; size.0 as usize * size.1 as usize * 4],
-                background_params: None,
-                passthrough: false,
-                visibility: 1.0,
-                visibility_updated: Instant::now(),
-                fullscreen: crate::fullscreen::Transition::default(),
-                shortcut_available: false,
-                hotkey: None,
-                compact_active: false,
-                compact: crate::compact::Presentation::default(),
-                hover_entry: None,
-                cover_glow: crate::compact_glow::CoverGlow::default(),
-            })
+            Ok((text, painter, dc, bitmap, previous_bitmap, bits.cast()))
         }
+    }
+    fn new(size: (u32, u32), scale: f32) -> Result<Self, String> {
+        let (text, painter, dc, bitmap, previous_bitmap, bits) = Self::create_buffers(size, scale)?;
+        Ok(Self {
+            dc,
+            bitmap,
+            previous_bitmap,
+            bits,
+            size,
+            text,
+            page_fade: PageFade::new(Instant::now()),
+            compact_fade: None,
+            music_height: 500.0,
+            painter,
+            player: Player::new(),
+            access: None,
+            background: vec![0; size.0 as usize * size.1 as usize * 4],
+            background_params: None,
+            passthrough: false,
+            visibility: 1.0,
+            visibility_updated: Instant::now(),
+            fullscreen: crate::fullscreen::Transition::default(),
+            shortcut_available: false,
+            hotkey: None,
+            compact_active: false,
+            compact: crate::compact::Presentation::default(),
+            hover_entry: None,
+            cover_glow: crate::compact_glow::CoverGlow::default(),
+        })
     }
 
     fn draw(
@@ -1861,13 +1924,8 @@ impl Surface {
         canvas.opacity = state.expanded_content_alpha();
         if music_mix > 0.0 {
             canvas.opacity *= music_mix;
-            self.player.draw(
-                &mut canvas,
-                left,
-                crate::animation::EXPANDED.width,
-                self.music_height,
-                settings,
-            );
+            self.player
+                .draw(&mut canvas, left, state.width, self.music_height, settings);
             canvas.opacity = state.expanded_content_alpha();
         }
         if music_mix < 1.0 && canvas.opacity > 0.0 {
@@ -1966,20 +2024,29 @@ impl Surface {
     }
 
     fn resize(&mut self, size: (u32, u32), scale: f32) -> Result<(), String> {
-        let mut replacement = Self::new(size, scale)?;
-        std::mem::swap(&mut replacement.player, &mut self.player);
-        std::mem::swap(&mut replacement.access, &mut self.access);
-        std::mem::swap(&mut replacement.page_fade, &mut self.page_fade);
-        std::mem::swap(&mut replacement.compact_fade, &mut self.compact_fade);
-        std::mem::swap(&mut replacement.compact, &mut self.compact);
-        replacement.music_height = self.music_height;
-        replacement.passthrough = self.passthrough;
-        replacement.visibility = self.visibility;
-        std::mem::swap(&mut replacement.fullscreen, &mut self.fullscreen);
-        replacement.shortcut_available = self.shortcut_available;
-        replacement.hotkey = self.hotkey.take();
-        replacement.compact_active = self.compact_active;
-        *self = replacement;
+        if self.size == size && self.painter.scale == scale {
+            return Ok(());
+        }
+        // Rebuild only the surface resources. Replacing the whole Surface would
+        // start and then drop a fresh MediaWorker and lose pointer/glow state.
+        let (text, painter, dc, bitmap, previous_bitmap, bits) = Self::create_buffers(size, scale)?;
+        let (old_dc, old_bitmap, old_previous_bitmap) =
+            (self.dc, self.bitmap, self.previous_bitmap);
+        self.dc = dc;
+        self.bitmap = bitmap;
+        self.previous_bitmap = previous_bitmap;
+        self.bits = bits;
+        self.size = size;
+        self.text = text;
+        self.painter = painter;
+        self.background = vec![0; size.0 as usize * size.1 as usize * 4];
+        self.background_params = None;
+        // SAFETY: `old_dc` still owns the old bitmap, restored before teardown.
+        unsafe {
+            SelectObject(old_dc, old_previous_bitmap);
+            DeleteObject(old_bitmap);
+            DeleteDC(old_dc);
+        }
         Ok(())
     }
 
@@ -2968,6 +3035,13 @@ fn apply_tray_command(
     {
         tray.set_accent(settings.accent);
     }
+    if matches!(
+        command,
+        TrayCommand::Accent(_) | TrayCommand::Reset | TrayCommand::Language(_)
+    ) {
+        crate::lyric_search::refresh_accent(settings.accent_bgra());
+        crate::native_ui::refresh_accent(settings.accent_bgra());
+    }
     tolerate("unlimited fps switch", || {
         animation_timer.set_unlimited(settings.unlimited_fps)
     });
@@ -3011,7 +3085,7 @@ fn show_update_status(tray: &mut Option<Tray>, result: isize) {
         _ => ("The update check failed. See the update log.", true),
     };
     if let Some(tray) = tray.as_mut() {
-        tray.notify("Update", text, warning);
+        tray.notify(crate::i18n::tr("Update"), text, warning);
     }
 }
 
@@ -3035,6 +3109,193 @@ mod tests {
     use crate::animation::COMPACT;
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::UI::WindowsAndMessaging::{WM_DISPLAYCHANGE, WM_DPICHANGED, WM_TIMER};
+
+    #[test]
+    fn continuous_frames_do_not_starve_native_paint_and_timers() {
+        use super::*;
+        use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+
+        struct Window(HWND);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                // SAFETY: this test owns the HWND and its queued messages on this thread.
+                unsafe {
+                    KillTimer(self.0, 91);
+                    let mut message = MSG::default();
+                    while PeekMessageW(
+                        &mut message,
+                        self.0,
+                        WM_APP_ANIMATION_FRAME,
+                        WM_APP_ANIMATION_FRAME,
+                        PM_REMOVE,
+                    ) != 0
+                    {}
+                    DestroyWindow(self.0);
+                }
+            }
+        }
+
+        // SAFETY: the offscreen STATIC window has no app state and never takes focus.
+        unsafe {
+            let window = Window(CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                wide("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                -16000,
+                -16000,
+                100,
+                100,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            ));
+            assert!(
+                !window.0.is_null(),
+                "native scheduling fixture must be created"
+            );
+            ShowWindow(window.0, SW_SHOWNOACTIVATE);
+            ValidateRect(window.0, null());
+            let children: Vec<_> = (0..8)
+                .map(|index| {
+                    CreateWindowExW(
+                        0,
+                        wide("STATIC").as_ptr(),
+                        wide("Control").as_ptr(),
+                        WS_CHILD | WS_VISIBLE,
+                        0,
+                        index * 10,
+                        80,
+                        10,
+                        window.0,
+                        null_mut(),
+                        GetModuleHandleW(null()),
+                        null(),
+                    )
+                })
+                .collect();
+            assert!(children.iter().all(|child| !child.is_null()));
+            assert_ne!(SetTimer(window.0, 91, 10, None), 0);
+            std::thread::sleep(Duration::from_millis(25));
+            InvalidateRect(window.0, null(), 0);
+            assert_ne!(PostMessageW(window.0, WM_APP_ANIMATION_FRAME, 0, 0), 0);
+            for input in [WM_KEYDOWN, WM_MOUSEWHEEL, WM_HOTKEY] {
+                assert_ne!(PostMessageW(window.0, input, 0, 0), 0);
+            }
+
+            let mut messages = MessagePump::default();
+            let mut painted = false;
+            let mut controls_painted = [false; 8];
+            let mut input_handled = [false; 3];
+            let mut timer = false;
+            let mut frames = 0;
+            let mut delivered = Vec::new();
+            for _ in 0..24 {
+                let mut message = MSG::default();
+                assert!(
+                    messages.next(&mut message) > 0,
+                    "fixture message loop must stay live"
+                );
+                delivered.push((message.hwnd as usize, message.message));
+                match message.message {
+                    WM_APP_ANIMATION_FRAME => {
+                        if frames == 0 {
+                            assert!(
+                                input_handled.iter().all(|handled| *handled),
+                                "queued keyboard, wheel and shortcut input must precede the next frame"
+                            );
+                            assert!(
+                                painted && controls_painted.iter().all(|painted| *painted),
+                                "native parent and controls must paint together before the next animation frame: {controls_painted:?}"
+                            );
+                        }
+                        frames += 1;
+                        // Reproduce a renderer whose next frame is always ready.
+                        PostMessageW(window.0, WM_APP_ANIMATION_FRAME, 0, 0);
+                    }
+                    WM_PAINT if message.hwnd == window.0 => {
+                        painted = true;
+                        DispatchMessageW(&message);
+                    }
+                    WM_PAINT if children.contains(&message.hwnd) => {
+                        let index = children
+                            .iter()
+                            .position(|child| *child == message.hwnd)
+                            .unwrap();
+                        controls_painted[index] = true;
+                        DispatchMessageW(&message);
+                    }
+                    WM_TIMER if message.hwnd == window.0 && message.wParam == 91 => {
+                        timer = true;
+                        KillTimer(window.0, 91);
+                    }
+                    WM_KEYDOWN => input_handled[0] = true,
+                    WM_MOUSEWHEEL => input_handled[1] = true,
+                    WM_HOTKEY => input_handled[2] = true,
+                    _ => {
+                        DispatchMessageW(&message);
+                    }
+                }
+                if painted && controls_painted.iter().all(|painted| *painted) && timer && frames > 0
+                {
+                    break;
+                }
+            }
+            assert!(
+                painted,
+                "continuous animation frames starved native paint: parent={:?}, children={children:?}, delivered={delivered:?}",
+                window.0
+            );
+            assert!(
+                controls_painted.iter().all(|painted| *painted),
+                "native controls must repaint promptly together under animation load: {controls_painted:?}"
+            );
+            assert!(
+                timer,
+                "continuous animation frames starved the native window's timer"
+            );
+            assert!(
+                frames > 0,
+                "servicing native UI must also let animation frames progress"
+            );
+
+            // The reverse load must remain fair too: repainting controls cannot
+            // prevent posted commands from reaching the ordinary dispatcher.
+            let command = WM_APP + 92;
+            assert_ne!(PostMessageW(window.0, command, 0, 0), 0);
+            let mut handled = false;
+            for _ in 0..80 {
+                InvalidateRect(window.0, null(), 0);
+                let mut message = MSG::default();
+                assert!(messages.next(&mut message) > 0);
+                if message.hwnd == window.0 && message.message == command {
+                    handled = true;
+                    break;
+                }
+                DispatchMessageW(&message);
+            }
+            assert!(
+                handled,
+                "continuous native paints must not starve posted commands"
+            );
+        }
+    }
+
+    #[test]
+    fn priority_message_retrieval_preserves_quit_and_exit_code() {
+        use super::*;
+        // SAFETY: WM_QUIT is posted to and removed from this test's own thread.
+        unsafe { PostQuitMessage(37) };
+        let mut messages = MessagePump::default();
+        let mut message = MSG::default();
+        assert_eq!(messages.next(&mut message), 0, "WM_QUIT must end the loop");
+        assert_eq!(message.message, WM_QUIT);
+        assert_eq!(
+            message.wParam, 37,
+            "the caller must retain its requested exit code"
+        );
+    }
 
     #[test]
     fn menu_watchdog_ignores_the_opening_press_and_clicks_inside() {
@@ -3069,6 +3330,85 @@ mod tests {
             Some(true),
             "a click on the settled Music dot must not miss while expanding"
         );
+    }
+
+    #[test]
+    fn moving_player_width_keeps_visible_controls_and_seek_hits_aligned() {
+        use super::*;
+        for scale in [1.0, 1.5] {
+            for width in [300.0, 453.0] {
+                let size = ((512.0 * scale) as u32, (600.0 * scale) as u32);
+                let mut surface = Surface::new(size, scale).unwrap();
+                surface.player.worker = crate::media::MediaWorker::test_worker();
+                surface.player.select_page(true);
+                surface.page_fade.snap_to_music();
+                surface.music_height = 300.0;
+                surface.player.snapshot.key = "moving-player-fixture".into();
+                surface.player.snapshot.can_previous = true;
+                surface.player.snapshot.can_toggle = true;
+                surface.player.snapshot.can_seek = true;
+                surface.player.snapshot.timeline = Some(crate::media::Timeline {
+                    position: 30.0,
+                    duration: 60.0,
+                    playing: false,
+                    rate: 1.0,
+                    sampled: Instant::now(),
+                });
+                let shape = ShapeState {
+                    width,
+                    height: 300.0,
+                    radius: 30.0,
+                };
+                let settings = Settings::default();
+                let clock = compact_icon_test_clock();
+                surface.draw(shape, scale, &settings, &clock, 0.0);
+                let enabled = compact_test_pixels(&surface);
+                surface.player.snapshot.can_previous = false;
+                surface.draw(shape, scale, &settings, &clock, 0.0);
+                let disabled = compact_test_pixels(&surface);
+                let mut previous = (0.0, 0.0, 0);
+                for y in (110.0 * scale) as u32..(150.0 * scale) as u32 {
+                    for x in 0..size.0 {
+                        let i = ((y * size.0 + x) * 4) as usize;
+                        if enabled[i..i + 4] != disabled[i..i + 4] {
+                            previous.0 += (x as f32 + 0.5) / scale;
+                            previous.1 += (y as f32 + 0.5) / scale;
+                            previous.2 += 1;
+                        }
+                    }
+                }
+                assert!(previous.2 > 0, "the Previous icon must be visible");
+                surface.player.snapshot.can_previous = true;
+                let left = (512.0 - width) * 0.5;
+                assert!(surface.player.click(
+                    previous.0 / previous.2 as f32,
+                    previous.1 / previous.2 as f32,
+                    left,
+                    width,
+                ));
+                assert!(
+                    !surface.player.snapshot.playing,
+                    "clicking the rendered Previous icon must not toggle playback at width {width}, {scale}x"
+                );
+
+                let y = (172.0 * scale) as u32;
+                let knob: Vec<_> = (0..size.0)
+                    .filter(|&x| {
+                        let i = ((y * size.0 + x) * 4) as usize;
+                        enabled[i..i + 3].iter().all(|channel| *channel > 220)
+                    })
+                    .collect();
+                assert!(!knob.is_empty(), "the seek thumb must be visible");
+                let x = (*knob.first().unwrap() + *knob.last().unwrap() + 1) as f32 / (2.0 * scale);
+                assert!(surface.player.click(x, 175.5, left, width));
+                surface.player.finish_seek();
+                let seek = surface.player.worker.take_test_seek().unwrap();
+                assert!(
+                    (seek - 30.0).abs() < 0.5,
+                    "the rendered halfway thumb must seek halfway at width {width}, {scale}x: {seek}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3309,6 +3649,26 @@ mod tests {
             assert_eq!(surface.compact_fade.as_ref().unwrap().value, 0.0);
             assert!(!surface.compact.matches("compact-icon-fixture", 1));
         }
+    }
+
+    #[test]
+    fn media_poll_keeps_compact_clocks_idle_but_reveals_new_lyrics() {
+        use super::*;
+        let mut surface = compact_icon_test_surface(1.0, true);
+        let mut settings = Settings::default();
+        surface.player.snapshot.lyrics = None;
+        surface.player.snapshot.timeline.as_mut().unwrap().playing = true;
+        surface.player.dirty = true;
+        assert!(!surface.media_needs_frame(crate::animation::COMPACT, true, &settings));
+        surface.player.snapshot.lyrics =
+            crate::lyrics::parse_lrc("[00:00]New lyrics").map(std::sync::Arc::new);
+        settings.compact_lyrics = false;
+        assert!(!surface.media_needs_frame(crate::animation::COMPACT, true, &settings));
+        settings.compact_lyrics = true;
+        assert!(
+            surface.media_needs_frame(crate::animation::COMPACT, true, &settings),
+            "the first lyric must render even before compact_active changes or width changes"
+        );
     }
 
     #[test]
@@ -3787,10 +4147,17 @@ mod tests {
         surface.player.music = true;
         surface.page_fade.music = true;
         surface.page_fade.value = 1.0;
+        surface.hover_entry = Some(super::HoverEntry {
+            shape: crate::animation::EXPANDED,
+            origin: super::POINT { x: 10, y: 20 },
+            attached: false,
+        });
         surface.resize((768, 900), 1.5).unwrap();
         assert!(surface.player.music);
         assert_eq!(surface.page_fade.value, 1.0);
         assert!(!surface.page_fade.moving());
+        assert_eq!(surface.size, (768, 900));
+        assert!(surface.hover_entry.is_some());
     }
 
     #[test]

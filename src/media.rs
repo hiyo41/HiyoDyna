@@ -112,6 +112,25 @@ fn apply_lyrics(snapshot: &mut MediaSnapshot, generation: u64, lyrics: Option<Ar
     }
 }
 
+fn load_artwork(
+    output: &Mutex<MediaSnapshot>,
+    generation: u64,
+    stop: &AtomicBool,
+    load: impl FnOnce() -> Option<Arc<image::RgbaImage>>,
+) {
+    if stop.load(Ordering::Acquire) || !output.lock().is_ok_and(|s| s.generation == generation) {
+        return;
+    }
+    let image = load();
+    // A manual lyric choice cancels automatic lyrics, but the cover still belongs to this track.
+    if let Ok(mut s) = output.lock()
+        && s.generation == generation
+        && !stop.load(Ordering::Acquire)
+    {
+        s.artwork = image;
+    }
+}
+
 fn publish_snapshot(output: &mut MediaSnapshot, mut next: MediaSnapshot, changed: bool) {
     if !changed && output.key == next.key {
         next.generation = output.generation;
@@ -126,6 +145,43 @@ fn publish_snapshot(output: &mut MediaSnapshot, mut next: MediaSnapshot, changed
         next.loading = output.loading;
     }
     *output = next;
+}
+
+fn publish_media_snapshot(
+    output: &mut MediaSnapshot,
+    mut next: MediaSnapshot,
+    changed: bool,
+    requested_duration: &mut f64,
+) -> Option<LyricRequest> {
+    if changed {
+        next.loading = true;
+    }
+    publish_snapshot(output, next, changed);
+    let duration = output
+        .timeline
+        .as_ref()
+        .map_or(0.0, |timeline| timeline.duration);
+    // Retry a completed duration-free miss once bounds become usable. Waiting
+    // for completion also handles bounds arriving during the original lookup.
+    if !changed
+        && (output.loading
+            || output.lyrics.is_some()
+            || output.manual_lyrics
+            || *requested_duration > 0.0
+            || duration <= 0.0)
+    {
+        return None;
+    }
+    *requested_duration = duration;
+    output.loading = true;
+    Some((
+        output.generation,
+        output.title.clone(),
+        output.artist.clone(),
+        output.album.clone(),
+        duration,
+        None,
+    ))
 }
 
 pub(crate) struct MediaWorker {
@@ -482,7 +538,13 @@ fn read_timeline(session: &Session, playing: bool, rate: f64) -> Option<Timeline
             .ok()?
             .as_secs_f64()
             + 11_644_473_600.0;
-        let age = (ticks - t.LastUpdatedTime().ok()?.UniversalTime as f64 / 10_000_000.0).max(0.0);
+        // A zero UniversalTime means the session never supplied an update
+        // time. Treating it as the 1601 epoch would extrapolate the position
+        // past the end of the track, so only a real timestamp adds age.
+        let age = match t.LastUpdatedTime().ok().map(|time| time.UniversalTime) {
+            Some(updated) if updated > 0 => (ticks - updated as f64 / 10_000_000.0).max(0.0),
+            _ => 0.0,
+        };
         authoritative_timeline(
             t.Position().ok()?.Duration as f64 / 10_000_000.0 - start,
             duration,
@@ -508,8 +570,17 @@ fn authoritative_timeline(
     {
         return None;
     }
+    // SMTC timestamps may be unset, in the future, or left over from a previous
+    // session. Keep sparse updates valid for up to a day without extrapolating
+    // an epoch timestamp across centuries.
+    const MAX_TIMELINE_AGE: f64 = 86_400.0;
+    let elapsed = if playing && (0.0..=MAX_TIMELINE_AGE).contains(&age) {
+        age * rate
+    } else {
+        0.0
+    };
     Some(Timeline {
-        position: (position + if playing { age.max(0.0) * rate } else { 0.0 }).clamp(0.0, duration),
+        position: (position + elapsed).clamp(0.0, duration),
         duration,
         playing,
         rate,
@@ -554,6 +625,10 @@ fn worker(
         while let Some((generation, title, artist, album, duration, session)) =
             lyric_requests.take(&lyric_stop)
         {
+            // Artwork can await WinRT and decode images; keep it off the transport worker.
+            if let Some(session) = session {
+                load_artwork(&lyric_output, generation, &lyric_stop, || artwork(&session));
+            }
             let current = || {
                 !lyric_stop.load(Ordering::Acquire)
                     && lyric_output
@@ -562,16 +637,6 @@ fn worker(
             };
             if !current() {
                 continue;
-            }
-            // Artwork can await WinRT and decode images; keep it off the transport worker.
-            let image = session.as_ref().and_then(artwork);
-            if !current() {
-                continue;
-            }
-            if let Ok(mut s) = lyric_output.lock()
-                && s.generation == generation
-            {
-                s.artwork = image;
             }
             let lyrics = crate::lyric_provider::resolve(&title, &artist, &album, duration, current)
                 .map(Arc::new);
@@ -587,6 +652,7 @@ fn worker(
     });
     let mut selected: Option<String> = None;
     let mut previous_key = String::new();
+    let mut requested_duration = 0.0;
     let mut generation = 0_u64;
     let mut watched: Option<SessionWatch> = None;
     while !stop.load(Ordering::Acquire) {
@@ -721,23 +787,9 @@ fn worker(
             && refresh_playback(s, &mut snapshot).is_ok()
         {
             snapshot.sources = sources;
-            // Timeline bounds are a cheap additional signal that the cached
-            // track changed. Compare with a tolerance so live streams whose
-            // window slides cannot invalidate the cache on every pass.
-            let duration_changed = match (
-                snapshot.timeline.as_ref().map(|t| t.duration),
-                watch.cache.snapshot.timeline.as_ref().map(|t| t.duration),
-            ) {
-                (Some(next), Some(cached)) => (next - cached).abs() > 0.05,
-                (a, b) => a != b,
-            };
-            if duration_changed {
-                watch.cache.revision = None;
-                generation = generation.wrapping_add(1);
-                previous_key.clear();
-                std::thread::park_timeout(Duration::from_millis(350));
-                continue;
-            }
+            // Duration is playback state, not track identity: live streams can
+            // grow indefinitely. Metadata revisions above invalidate the track;
+            // changing timeline bounds must still reach publication below.
             if !watch.cache.is_current(&watch.revision) {
                 std::thread::park_timeout(Duration::from_millis(350));
                 continue;
@@ -790,23 +842,13 @@ fn worker(
                 generation = generation.wrapping_add(1);
                 snapshot.generation = generation;
                 previous_key = snapshot.key.clone();
-                let request = (
-                    generation,
-                    snapshot.title.clone(),
-                    snapshot.artist.clone(),
-                    snapshot.album.clone(),
-                    snapshot.timeline.as_ref().map_or(0.0, |t| t.duration),
-                    Some(s.clone()),
-                );
-                snapshot.loading = true;
-                // Clear old text before potentially slow artwork retrieval.
-                if let Ok(mut out) = output.lock() {
-                    *out = snapshot.clone();
-                }
-                requests.replace(request);
             }
-            if let Ok(mut out) = output.lock() {
-                publish_snapshot(&mut out, snapshot, changed);
+            if let Ok(mut out) = output.lock()
+                && let Some(mut request) =
+                    publish_media_snapshot(&mut out, snapshot, changed, &mut requested_duration)
+            {
+                request.5 = changed.then(|| s.clone());
+                requests.replace(request);
             }
         } else if session.is_none() {
             // A session that disappeared is the only reason to clear the
@@ -836,6 +878,74 @@ fn worker(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn first_known_duration_retries_a_miss_once_without_changing_track_generation() {
+        let mut output = MediaSnapshot::default();
+        let mut requested_duration = 0.0;
+        let track = MediaSnapshot {
+            key: "track".into(),
+            title: "Title".into(),
+            generation: 7,
+            ..Default::default()
+        };
+        let first =
+            publish_media_snapshot(&mut output, track.clone(), true, &mut requested_duration)
+                .expect("new tracks must start a lyric lookup");
+        assert_eq!(first.4, 0.0);
+        let mut known = track.clone();
+        known.timeline = authoritative_timeline(2.0, 120.0, true, 1.0, 0.0);
+        assert!(
+            publish_media_snapshot(&mut output, known.clone(), false, &mut requested_duration)
+                .is_none(),
+            "an in-flight lookup must finish before its duration retry"
+        );
+        assert_eq!(output.timeline.as_ref().unwrap().duration, 120.0);
+        apply_lyrics(&mut output, 7, None);
+        let retry =
+            publish_media_snapshot(&mut output, known.clone(), false, &mut requested_duration)
+                .expect("a completed duration-free miss must retry with available bounds");
+        assert_eq!(retry.0, 7, "duration retries must retain track identity");
+        assert_eq!(retry.4, 120.0);
+        assert!(output.loading);
+        apply_lyrics(&mut output, 7, None);
+        for duration in [120.0, 121.0, 150.0, 300.0] {
+            known.timeline.as_mut().unwrap().duration = duration;
+            assert!(
+                publish_media_snapshot(&mut output, known.clone(), false, &mut requested_duration)
+                    .is_none(),
+                "growing duration must not start additional lookups"
+            );
+            assert_eq!(output.timeline.as_ref().unwrap().duration, duration);
+            assert_eq!(output.generation, 7);
+        }
+    }
+
+    #[test]
+    fn known_duration_preserves_successful_or_manually_selected_lyrics_and_artwork() {
+        for manual in [false, true] {
+            let lyrics = Arc::new(crate::lyrics::parse_lrc("[00:01]Selected words").unwrap());
+            let artwork = Arc::new(image::RgbaImage::new(1, 1));
+            let mut output = MediaSnapshot {
+                key: "track".into(),
+                generation: 7,
+                lyrics: Some(lyrics.clone()),
+                manual_lyrics: manual,
+                artwork: Some(artwork.clone()),
+                ..Default::default()
+            };
+            let next = MediaSnapshot {
+                key: "track".into(),
+                generation: 7,
+                timeline: authoritative_timeline(2.0, 120.0, true, 1.0, 0.0),
+                ..Default::default()
+            };
+            assert!(publish_media_snapshot(&mut output, next, false, &mut 0.0).is_none());
+            assert!(Arc::ptr_eq(output.lyrics.as_ref().unwrap(), &lyrics));
+            assert!(Arc::ptr_eq(output.artwork.as_ref().unwrap(), &artwork));
+            assert_eq!(output.manual_lyrics, manual);
+        }
+    }
+
     #[test]
     fn automatic_source_selection_prefers_spotify_over_current_session() {
         assert_eq!(
@@ -1008,6 +1118,94 @@ mod tests {
             output.lyrics.is_some(),
             "new generation accepts automatic lyrics"
         );
+    }
+
+    #[test]
+    fn manual_lyrics_selected_before_artwork_loading_keep_the_cover() {
+        let worker = MediaWorker::test_worker();
+        *worker.state.lock().unwrap() = MediaSnapshot {
+            key: "track".into(),
+            generation: 3,
+            loading: true,
+            ..Default::default()
+        };
+        let lyrics = Arc::new(crate::lyrics::parse_lrc("[00:01]Chosen words").unwrap());
+        assert!(worker.use_lyrics("track", 3, lyrics.clone()));
+        let image = Arc::new(image::RgbaImage::new(1, 1));
+
+        load_artwork(&worker.state, 3, &worker.stop, || Some(image.clone()));
+
+        let snapshot = worker.snapshot();
+        assert!(
+            snapshot
+                .artwork
+                .as_ref()
+                .is_some_and(|art| Arc::ptr_eq(art, &image)),
+            "manual lyrics must not cancel pending artwork for the same generation"
+        );
+        assert!(Arc::ptr_eq(snapshot.lyrics.as_ref().unwrap(), &lyrics));
+        assert!(snapshot.manual_lyrics);
+        assert!(!snapshot.loading);
+    }
+
+    #[test]
+    fn manual_lyrics_selected_during_artwork_loading_keep_the_cover() {
+        let worker = MediaWorker::test_worker();
+        *worker.state.lock().unwrap() = MediaSnapshot {
+            key: "track".into(),
+            generation: 3,
+            loading: true,
+            ..Default::default()
+        };
+        let lyrics = Arc::new(crate::lyrics::parse_lrc("[00:01]Chosen words").unwrap());
+        let image = Arc::new(image::RgbaImage::new(1, 1));
+
+        load_artwork(&worker.state, 3, &worker.stop, || {
+            assert!(worker.use_lyrics("track", 3, lyrics.clone()));
+            Some(image.clone())
+        });
+
+        let snapshot = worker.snapshot();
+        assert!(
+            snapshot
+                .artwork
+                .as_ref()
+                .is_some_and(|art| Arc::ptr_eq(art, &image)),
+            "manual lyrics chosen during a slow artwork fetch must retain its result"
+        );
+        assert!(Arc::ptr_eq(snapshot.lyrics.as_ref().unwrap(), &lyrics));
+        assert!(snapshot.manual_lyrics);
+        assert!(!snapshot.loading);
+    }
+
+    #[test]
+    fn cancelled_artwork_loads_neither_start_nor_publish() {
+        for generation in [3, 4] {
+            for stopped in [false, true] {
+                if generation == 3 && !stopped {
+                    continue;
+                }
+                let output = Mutex::new(MediaSnapshot {
+                    generation,
+                    ..Default::default()
+                });
+                let stop = AtomicBool::new(stopped);
+                load_artwork(&output, 3, &stop, || panic!("obsolete work must not start"));
+                assert!(output.lock().unwrap().artwork.is_none());
+
+                output.lock().unwrap().generation = 3;
+                stop.store(false, Ordering::Release);
+                load_artwork(&output, 3, &stop, || {
+                    output.lock().unwrap().generation = generation;
+                    stop.store(stopped, Ordering::Release);
+                    Some(Arc::new(image::RgbaImage::new(1, 1)))
+                });
+                assert!(
+                    output.lock().unwrap().artwork.is_none(),
+                    "a generation change or shutdown during loading must discard artwork"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1388,5 +1586,20 @@ mod tests {
     fn slow_playback_accounts_for_source_age_beyond_track_duration() {
         let timeline = authoritative_timeline(10.0, 200.0, true, 0.5, 300.0).unwrap();
         assert_eq!(timeline.position, 160.0);
+    }
+
+    #[test]
+    fn invalid_timestamp_ages_keep_the_reported_position() {
+        for age in [-1.0, 86_401.0, 13_000_000_000.0] {
+            let timeline = authoritative_timeline(10.0, 200.0, true, 1.0, age).unwrap();
+            assert_eq!(timeline.position, 10.0, "invalid timestamp age: {age}");
+        }
+        assert_eq!(
+            authoritative_timeline(10.0, 200.0, true, 1.0, 20.0)
+                .unwrap()
+                .position,
+            30.0,
+            "valid timestamps must still advance playback"
+        );
     }
 }

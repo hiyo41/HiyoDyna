@@ -1,6 +1,5 @@
 import {
-  DEFAULT_SETTINGS,
-  resetSettings,
+  PLAYGROUND_DEFAULT_SETTINGS,
   type Accent,
   type Bounce,
   type Dock,
@@ -50,7 +49,8 @@ export function initPlayground(): void {
   const island = getIsland('playground');
   if (!form || !island) return;
 
-  let current: IslandSettings = { ...DEFAULT_SETTINGS };
+  let current: IslandSettings = { ...PLAYGROUND_DEFAULT_SETTINGS };
+  island.setSettings(current);
   const note = document.querySelector<HTMLElement>('[data-reduced-note]');
   if (note && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
     note.hidden = false;
@@ -94,7 +94,7 @@ export function initPlayground(): void {
 
   document.querySelector<HTMLButtonElement>('[data-reset]')?.addEventListener('click', () => {
     form.reset();
-    current = resetSettings();
+    current = { ...PLAYGROUND_DEFAULT_SETTINGS };
     island.setSettings(current);
   });
 

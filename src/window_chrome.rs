@@ -53,7 +53,7 @@ mod native {
     use crate::canvas::{Canvas, Painter, Rect, WHITE};
     use crate::i18n::tr;
     use crate::native_ui::{self, ButtonStyle};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ptr::{null, null_mut};
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -67,6 +67,7 @@ mod native {
     pub(crate) const CLOSE: i32 = 0x7f12;
     const SUBCLASS: usize = 0x4844;
     const MOTION: usize = 0x4953;
+    const SET_ACCENT: u32 = WM_APP + 46;
 
     struct Transition {
         animation: crate::animation::Animation,
@@ -84,6 +85,7 @@ mod native {
     struct Chrome {
         resizable: bool,
         minimize: bool,
+        accent: Cell<[u8; 3]>,
         painter: RefCell<Painter>,
         motion: RefCell<Motion>,
         tuning: crate::animation::SpringTuning,
@@ -101,17 +103,19 @@ mod native {
     pub(crate) unsafe fn install(
         hwnd: HWND,
         resizable: bool,
-        _minimize: bool,
+        minimize: bool,
     ) -> Result<(), String> {
         unsafe {
             let scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+            let settings = crate::settings::Settings::load();
             let chrome = Box::new(Chrome {
                 resizable,
-                minimize: false,
+                minimize,
+                accent: Cell::new(settings.accent_bgra()),
                 painter: RefCell::new(Painter::new(scale)?),
                 motion: RefCell::new(Motion::default()),
                 // Loaded once here; toggles must not read settings.ini again.
-                tuning: crate::settings::Settings::load().tuning(),
+                tuning: settings.tuning(),
                 return_focus: windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus(),
             });
             let ptr = Box::into_raw(chrome);
@@ -127,12 +131,13 @@ mod native {
                 ((ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW) as i32,
             );
             let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-            SetWindowLongW(
-                hwnd,
-                GWL_STYLE,
-                ((style & !(WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) | WS_POPUP) as i32,
-            );
-            for (id, enabled) in [(MAXIMIZE, resizable), (CLOSE, true)] {
+            let mut style = (style & !(WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) | WS_POPUP;
+            // Keep the box style for real minimize support, including the
+            // system menu and Win+Down, not only the custom title button.
+            style |= if minimize { WS_MINIMIZEBOX } else { 0 };
+            style |= if resizable { WS_MAXIMIZEBOX } else { 0 };
+            SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+            for (id, enabled) in [(MINIMIZE, minimize), (MAXIMIZE, resizable), (CLOSE, true)] {
                 if !enabled {
                     continue;
                 }
@@ -166,6 +171,19 @@ mod native {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
             Ok(())
+        }
+    }
+
+    pub(crate) unsafe fn set_accent(hwnd: HWND, accent: [u8; 3]) {
+        // SAFETY: the dialog's subclass receives this synchronously on its UI
+        // thread. Avoid GetWindowSubclass, absent from older common controls.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                SET_ACCENT,
+                u32::from_le_bytes([accent[0], accent[1], accent[2], 0]) as usize,
+                0,
+            );
         }
     }
 
@@ -251,8 +269,38 @@ mod native {
         data: usize,
     ) -> LRESULT {
         unsafe {
+            if message == WM_NCDESTROY {
+                // Own the allocation before the final default processing and
+                // free it only after every field has been copied out.
+                let chrome = Box::from_raw(data as *mut Chrome);
+                let owner = GetWindow(hwnd, GW_OWNER);
+                let restore_focus = GetForegroundWindow() == hwnd
+                    && !owner.is_null()
+                    && IsWindow(owner) != 0
+                    && IsWindowVisible(owner) != 0
+                    && GetWindowLongW(owner, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0;
+                let focus = chrome.return_focus;
+                KillTimer(hwnd, MOTION);
+                RemovePropW(hwnd, wide("HiyoDynaExpanded").as_ptr());
+                RemoveWindowSubclass(hwnd, Some(frame_proc), SUBCLASS);
+                drop(chrome);
+                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                if restore_focus {
+                    SetForegroundWindow(owner);
+                    if IsWindow(focus) != 0 && (focus == owner || IsChild(owner, focus) != 0) {
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(focus);
+                    }
+                }
+                return result;
+            }
             let chrome = &*(data as *const Chrome);
             match message {
+                SET_ACCENT => {
+                    let color = (wparam as u32).to_le_bytes();
+                    chrome.accent.set([color[0], color[1], color[2]]);
+                    refresh(hwnd);
+                    0
+                }
                 WM_NCCALCSIZE => {
                     if IsZoomed(hwnd) != 0 && lparam != 0 {
                         let rect = if wparam != 0 {
@@ -350,6 +398,7 @@ mod native {
                                 focused: item.itemState & ODS_FOCUS != 0,
                                 pressed: item.itemState & ODS_SELECTED != 0,
                                 hovered,
+                                accent: chrome.accent.get(),
                                 ..Default::default()
                             },
                         );
@@ -398,6 +447,9 @@ mod native {
                     advance(hwnd, chrome);
                     0
                 }
+                WM_SYSCOMMAND if (wparam as u32 & 0xfff0) == SC_RESTORE && IsIconic(hwnd) != 0 => {
+                    DefSubclassProc(hwnd, message, wparam, lparam)
+                }
                 WM_SYSCOMMAND
                     if (wparam as u32 & 0xfff0) == SC_MAXIMIZE
                         || (wparam as u32 & 0xfff0) == SC_RESTORE =>
@@ -405,7 +457,7 @@ mod native {
                     toggle(hwnd, chrome);
                     0
                 }
-                WM_SYSCOMMAND if (wparam as u32 & 0xfff0) == SC_MINIMIZE => 0,
+                WM_SYSCOMMAND if (wparam as u32 & 0xfff0) == SC_MINIMIZE && !chrome.minimize => 0,
                 WM_DPICHANGED => {
                     let scale = (wparam & 0xffff).max(96) as f32 / 96.0;
                     if let Ok(painter) = Painter::new(scale) {
@@ -433,27 +485,6 @@ mod native {
                         };
                         bounds.ptMinTrackSize.x = bounds.ptMinTrackSize.x.min(bounds.ptMaxSize.x);
                         bounds.ptMinTrackSize.y = bounds.ptMinTrackSize.y.min(bounds.ptMaxSize.y);
-                    }
-                    result
-                }
-                WM_NCDESTROY => {
-                    let owner = GetWindow(hwnd, GW_OWNER);
-                    let restore_focus = GetForegroundWindow() == hwnd
-                        && !owner.is_null()
-                        && IsWindow(owner) != 0
-                        && IsWindowVisible(owner) != 0
-                        && GetWindowLongW(owner, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0;
-                    let focus = chrome.return_focus;
-                    KillTimer(hwnd, MOTION);
-                    RemovePropW(hwnd, wide("HiyoDynaExpanded").as_ptr());
-                    RemoveWindowSubclass(hwnd, Some(frame_proc), SUBCLASS);
-                    drop(Box::from_raw(data as *mut Chrome));
-                    let result = DefSubclassProc(hwnd, message, wparam, lparam);
-                    if restore_focus {
-                        SetForegroundWindow(owner);
-                        if IsWindow(focus) != 0 && (focus == owner || IsChild(owner, focus) != 0) {
-                            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(focus);
-                        }
                     }
                     result
                 }
@@ -583,15 +614,61 @@ mod native {
 }
 
 #[cfg(windows)]
-pub(crate) use native::{CLOSE, MAXIMIZE, MINIMIZE, install, is_button, refresh};
+pub(crate) use native::{CLOSE, MAXIMIZE, MINIMIZE, install, is_button, refresh, set_accent};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn system_restore_unminimizes_without_expanding_the_tool_window() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        struct Window(windows_sys::Win32::Foundation::HWND);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                // SAFETY: the fixture owns this window and all its children.
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+        // SAFETY: the fixture stays offscreen and is shown without activation.
+        unsafe {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let window = Window(CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                null(),
+                WS_OVERLAPPEDWINDOW,
+                -32000,
+                -32000,
+                500,
+                400,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            ));
+            assert!(!window.0.is_null());
+            install(window.0, true, true).unwrap();
+            ShowWindow(window.0, SW_SHOWMINNOACTIVE);
+            assert_ne!(IsIconic(window.0), 0, "the fixture must be minimized");
+            SendMessageW(window.0, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+            assert_eq!(
+                IsIconic(window.0),
+                0,
+                "Restore must unminimize the tool window"
+            );
+            let property: Vec<u16> = "HiyoDynaExpanded\0".encode_utf16().collect();
+            assert!(
+                GetPropW(window.0, property.as_ptr()).is_null(),
+                "restoring from minimize must retain the normal size"
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "Creates native tool hosts and checks real child controls; run serially"]
-    fn island_surface_keeps_native_edit_without_taskbar_or_minimize() {
+    fn utility_frame_keeps_native_edit_and_requested_minimize() {
         use std::ptr::{null, null_mut};
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         unsafe {
@@ -648,7 +725,8 @@ mod tests {
             );
             assert_ne!(ex & WS_EX_TOOLWINDOW, 0);
             assert_eq!(GetWindow(host, GW_OWNER), owner);
-            assert!(GetDlgItem(host, MINIMIZE).is_null());
+            assert!(!GetDlgItem(host, MINIMIZE).is_null());
+            assert_ne!(GetWindowLongW(host, GWL_STYLE) as u32 & WS_MINIMIZEBOX, 0);
             SendMessageW(host, WM_COMMAND, MAXIMIZE as usize, 0);
             for _ in 0..160 {
                 SendMessageW(host, WM_TIMER, 0x4953, 0);
