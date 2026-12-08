@@ -257,26 +257,63 @@ impl Settings {
 
     pub fn load() -> Self {
         let default_update = default_update_channel();
-        config_path()
-            .and_then(|path| fs::read_to_string(path).ok())
-            .map(|text| Self::parse_with_default(&text, default_update))
-            .unwrap_or_else(|| Self {
+        match config_path() {
+            Some(path) => Self::load_from(&path, default_update),
+            None => Self {
                 update: default_update,
                 ..Self::default()
-            })
+            },
+        }
+    }
+
+    fn load_from(path: &std::path::Path, default_update: UpdateChannel) -> Self {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::parse_with_default(&text, default_update),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self {
+                update: default_update,
+                ..Self::default()
+            },
+            Err(error) => {
+                // An unreadable or undecodable file is preserved: the next save
+                // would otherwise replace the user's settings with defaults.
+                eprintln!("HiyoDyna could not read {}: {error}", path.display());
+                let backup = path.with_extension("ini.bak");
+                if fs::rename(path, &backup).is_ok() {
+                    eprintln!(
+                        "HiyoDyna kept the previous settings in {}",
+                        backup.display()
+                    );
+                }
+                Self {
+                    update: default_update,
+                    ..Self::default()
+                }
+            }
+        }
     }
 
     pub fn save(&self) {
-        let Some(path) = config_path() else {
+        if let Some(path) = config_path() {
+            self.save_to(&path);
+        }
+    }
+
+    fn save_to(&self, path: &std::path::Path) {
+        if let Some(parent) = path.parent()
+            && let Err(error) = fs::create_dir_all(parent)
+        {
+            eprintln!("HiyoDyna could not create {}: {error}", parent.display());
             return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
         }
         // Write through a temp file and rename, so a concurrent load on the
         // update thread can never read a half-written settings file.
         let temp = path.with_extension("ini.tmp");
-        if fs::write(&temp, self.serialize()).is_ok() && fs::rename(&temp, &path).is_err() {
+        if let Err(error) = fs::write(&temp, self.serialize()) {
+            eprintln!("HiyoDyna could not write {}: {error}", temp.display());
+            return;
+        }
+        if let Err(error) = fs::rename(&temp, path) {
+            eprintln!("HiyoDyna could not replace {}: {error}", path.display());
             let _ = fs::remove_file(&temp);
         }
     }
@@ -411,6 +448,39 @@ pub(crate) fn config_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("hiyodyna-settings-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn settings_round_trip_through_a_file() {
+        let path = temp_dir("round-trip").join("settings.ini");
+        let settings = super::Settings::parse("compact_lyrics=off\nlanguage=vi\nshow_seconds=on\n");
+        settings.save_to(&path);
+        let loaded = super::Settings::load_from(&path, super::UpdateChannel::Build);
+        assert_eq!(loaded.serialize(), settings.serialize());
+    }
+
+    #[test]
+    fn unreadable_settings_are_kept_as_a_backup() {
+        let dir = temp_dir("backup");
+        let path = dir.join("settings.ini");
+        // UTF-16 LE is what Notepad's "Unicode" encoding writes.
+        std::fs::write(&path, [0xFF, 0xFE, b'a', 0]).unwrap();
+        let loaded = super::Settings::load_from(&path, super::UpdateChannel::Build);
+        assert_eq!(loaded.serialize(), super::Settings::default().serialize());
+        assert!(!path.exists(), "the unreadable file must be moved aside");
+        assert!(
+            dir.join("settings.ini.bak").exists(),
+            "the previous content must be preserved"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn new_ui_preferences_default_and_survive_serialization() {
         let defaults = super::Settings::default().serialize();

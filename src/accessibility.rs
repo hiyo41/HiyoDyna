@@ -636,7 +636,8 @@ mod tests {
 
     #[test]
     fn com_apartment_guard_initializes_and_releases() {
-        let apartment = super::ComApartment::initialize().expect("COM initializes on the test thread");
+        let apartment =
+            super::ComApartment::initialize().expect("COM initializes on the test thread");
         drop(apartment);
         // The release must let a later initialization succeed on this thread.
         let again = super::ComApartment::initialize().expect("COM initializes again after release");

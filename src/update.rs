@@ -491,10 +491,14 @@ fn parse_latest_json(text: &str) -> Result<Release, String> {
     })
 }
 
+#[cfg(test)]
 fn select_from_atom(entries: &[Release], channel: UpdateChannel) -> Option<Release> {
-    candidate_releases(channel, None, entries).into_iter().next()
+    candidate_releases(channel, None, entries)
+        .into_iter()
+        .next()
 }
 
+#[cfg(test)]
 fn stable_candidate(latest: Option<Release>, atom: &[Release]) -> Option<Release> {
     candidate_releases(UpdateChannel::Stable, latest, atom)
         .into_iter()
@@ -2290,11 +2294,7 @@ mod tests {
             ["v0.0.1-3", "pre-2", "pre-1"]
         );
         assert_eq!(
-            tags(super::candidate_releases(
-                UpdateChannel::Build,
-                None,
-                &atom
-            )),
+            tags(super::candidate_releases(UpdateChannel::Build, None, &atom)),
             ["pre-2", "pre-1"]
         );
     }

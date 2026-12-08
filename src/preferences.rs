@@ -2520,11 +2520,25 @@ unsafe extern "system" fn proc(
                 );
                 let pixels = match state.background.take() {
                     Some(background) if background.key == key => background.pixels,
-                    _ => {
+                    cached => {
                         let content_size = size;
                         let [b, g, r] = crate::theme::BG;
-                        let mut pixels = [b, g, r, 255]
-                            .repeat(content_size.0 as usize * content_size.1 as usize);
+                        let mut pixels = match cached {
+                            // A scroll or height change keeps the window size:
+                            // reuse the buffer instead of discarding it.
+                            Some(background)
+                                if background.pixels.len()
+                                    == content_size.0 as usize * content_size.1 as usize * 4 =>
+                            {
+                                let mut pixels = background.pixels;
+                                for pixel in pixels.as_chunks_mut::<4>().0 {
+                                    *pixel = [b, g, r, 255];
+                                }
+                                pixels
+                            }
+                            _ => [b, g, r, 255]
+                                .repeat(content_size.0 as usize * content_size.1 as usize),
+                        };
                         if !state.about {
                             copy_scrolled_content(state, &mut pixels, content_size);
                         }

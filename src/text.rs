@@ -1245,6 +1245,7 @@ fn blend_mask_scaled(
     };
 
     if (mask_scale - 1.0).abs() < 0.001 {
+        let rounded = crate::geometry::RoundedRectDistance::new(state);
         let base_x = x.round() as i32;
         let base_y = y.round() as i32;
         for row in 0..mask.height as i32 {
@@ -1252,6 +1253,7 @@ fn blend_mask_scaled(
             if py < 0 || py >= canvas_height {
                 continue;
             }
+            let row_axis = rounded.row(py as f32 + 0.5, center.1);
             for column in 0..mask.width as i32 {
                 let px = base_x + column;
                 if px < 0 || px >= canvas_width {
@@ -1262,7 +1264,7 @@ fn blend_mask_scaled(
                     continue;
                 }
                 let distance =
-                    rounded_rect_distance(px as f32 + 0.5, py as f32 + 0.5, state, center);
+                    rounded.distance(rounded.column(px as f32 + 0.5, center.0), row_axis);
                 let alpha = (coverage as f32 / 255.0) * opacity * (0.5 - distance).clamp(0.0, 1.0);
                 if alpha > 0.0 {
                     blend_pixel_at(pixels, size, px, py, color_bgra, alpha);
@@ -1289,7 +1291,9 @@ fn blend_mask_scaled(
     let destination_left = x + mask.width as f32 * 0.5 - destination_width * 0.5;
     let destination_top = y + mask.height as f32 * 0.5 - destination_height * 0.5;
 
+    let rounded = crate::geometry::RoundedRectDistance::new(state);
     for py in top..bottom {
+        let row_axis = rounded.row(py as f32 + 0.5, center.1);
         for px in left..right {
             let u = (px as f32 + 0.5 - destination_left) / mask_scale - 0.5;
             let v = (py as f32 + 0.5 - destination_top) / mask_scale - 0.5;
@@ -1304,7 +1308,7 @@ fn blend_mask_scaled(
                 + sample(mask, x0 + 1, y0) as f32 * tx * (1.0 - ty)
                 + sample(mask, x0, y0 + 1) as f32 * (1.0 - tx) * ty
                 + sample(mask, x0 + 1, y0 + 1) as f32 * tx * ty;
-            let distance = rounded_rect_distance(px as f32 + 0.5, py as f32 + 0.5, state, center);
+            let distance = rounded.distance(rounded.column(px as f32 + 0.5, center.0), row_axis);
             let alpha = (coverage / 255.0) * opacity * (0.5 - distance).clamp(0.0, 1.0);
             if alpha > 0.0 {
                 blend_pixel_at(pixels, size, px, py, color_bgra, alpha);

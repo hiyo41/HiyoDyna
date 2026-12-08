@@ -881,7 +881,7 @@ impl Player {
         {
             let layout_key = (
                 std::sync::Arc::as_ptr(lyrics) as usize,
-                width.to_bits(),
+                layout_width_key(width),
                 c.painter.scale.to_bits(),
             );
             let layout_changed = self.layout_key != layout_key
@@ -1534,36 +1534,68 @@ fn time(seconds: f64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 fn wrap(text: &str, c: &mut Canvas<'_>, width: f32, size: f32) -> Vec<String> {
+    wrap_with(text, width, |candidate| {
+        c.painter.width(candidate, size, true)
+    })
+}
+
+/// Quantizes the animated panel width for the lyric layout cache. The width
+/// spring sweeps every frame, and rebuilding the layout for each float would
+/// re-wrap every line dozens of times per expand; an 8 px bucket keeps the
+/// wrap accurate within a fraction of a character while the panel moves.
+fn layout_width_key(width: f32) -> u32 {
+    (width.max(0.0) / 8.0).round() as u32
+}
+
+fn wrap_with(text: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<String> {
+    let boundaries: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(Some(text.len()))
+        .collect();
+    let last = boundaries.len() - 1;
     let mut lines = Vec::new();
-    let mut remainder = text;
-    while !remainder.is_empty() {
-        let boundaries: Vec<_> = remainder
-            .char_indices()
-            .map(|(i, _)| i)
-            .chain(Some(remainder.len()))
-            .collect();
-        let mut low = 1;
-        let mut high = boundaries.len() - 1;
-        while low < high {
-            let mid = (low + high).div_ceil(2);
-            if c.painter.width(&remainder[..boundaries[mid]], size, true) <= width {
-                low = mid;
+    let mut base = 0;
+    while base < last {
+        let start = boundaries[base];
+        // Probe geometrically from the row start: each row then measures
+        // O(row length), not the whole remaining text.
+        let mut fit = base;
+        let mut probe = base + 1;
+        loop {
+            let index = probe.min(last);
+            if measure(&text[start..boundaries[index]]) <= width {
+                fit = index;
+                if index == last {
+                    break;
+                }
+                probe = base + (index - base) * 2;
             } else {
-                high = mid - 1;
+                break;
             }
         }
-        let mut end = boundaries[low];
-        if end < remainder.len()
-            && let Some((i, ch)) = remainder[..end]
+        let mut low = fit;
+        let mut high = probe.min(last);
+        while low + 1 < high {
+            let mid = (low + high) / 2;
+            if measure(&text[start..boundaries[mid]]) <= width {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        let mut end = boundaries[low.max(base + 1)];
+        if end < text.len()
+            && let Some((i, ch)) = text[start..end]
                 .char_indices()
                 .rev()
                 .find(|(_, ch)| ch.is_whitespace())
             && i > 0
         {
-            end = i + ch.len_utf8();
+            end = start + i + ch.len_utf8();
         }
-        lines.push(remainder[..end].to_owned());
-        remainder = &remainder[end..];
+        lines.push(text[start..end].to_owned());
+        base = boundaries.partition_point(|&boundary| boundary < end);
     }
     lines
 }
@@ -2971,6 +3003,37 @@ mod tests {
         let lines = wrap(text, &mut c, 90.0, 21.0);
         assert!(lines.len() > 1);
         assert_eq!(lines.concat(), text);
+    }
+
+    #[test]
+    fn layout_key_is_stable_across_subpixel_width_changes() {
+        assert_eq!(
+            super::layout_width_key(200.1),
+            super::layout_width_key(200.2),
+            "subpixel spring widths must not rebuild the layout"
+        );
+        assert_ne!(
+            super::layout_width_key(200.0),
+            super::layout_width_key(216.0),
+            "a real width change must rebuild the layout"
+        );
+    }
+
+    #[test]
+    fn wrap_does_not_rescan_the_remaining_text_for_each_row() {
+        let text = "word ".repeat(20_000);
+        let mut measured = 0usize;
+        let lines = super::wrap_with(&text, 400.0, |candidate| {
+            measured += candidate.chars().count();
+            candidate.chars().count() as f32 * 7.0
+        });
+        assert!(lines.len() > 1);
+        assert_eq!(lines.concat(), text, "wrapping must preserve the text");
+        assert!(
+            measured <= text.len() * 64,
+            "wrap measured {measured} chars for {} input chars; it must not rescan the remaining text per row",
+            text.len()
+        );
     }
 
     #[test]
