@@ -238,14 +238,26 @@ impl<'a> Canvas<'a> {
             self.text(text, rect, size, bold, color);
             return;
         }
-        let mut text = text.to_owned();
-        while !text.is_empty() {
-            text.pop();
-            if self.painter.width(&format!("{text}…"), size, bold) <= rect.w {
-                break;
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let boundaries: Vec<_> = text
+            .grapheme_indices(true)
+            .map(|(index, _)| index)
+            .chain(Some(text.len()))
+            .collect();
+        let mut low = 0;
+        let mut high = boundaries.len().saturating_sub(2);
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            let candidate = format!("{}…", &text[..boundaries[mid]]);
+            if self.painter.width(&candidate, size, bold) <= rect.w {
+                low = mid;
+            } else {
+                high = mid - 1;
             }
         }
-        self.text(&format!("{text}…"), rect, size, bold, color);
+        let truncated = format!("{}…", &text[..boundaries[low]]);
+        self.text(&truncated, rect, size, bold, color);
     }
     pub fn gear(&mut self, rect: Rect, color: [u8; 3]) {
         let cx = rect.x + rect.w * 0.5;
@@ -508,6 +520,55 @@ mod tests {
         assert!(
             long_time < short_time * 4 + Duration::from_micros(50),
             "hidden mask pixels must not be scanned: short {short_time:?}, long {long_time:?}"
+        );
+    }
+
+    #[test]
+    fn ellipsis_never_splits_nfd_or_zwj_graphemes() {
+        let graphemes = [
+            "e\u{301}",
+            "a\u{302}\u{301}",
+            "1\u{fe0f}\u{20e3}",
+            "👍🏽",
+            "👩\u{200d}💻",
+            "👨\u{200d}👩\u{200d}👧\u{200d}👦",
+            "👩\u{200d}❤️\u{200d}💋\u{200d}👩",
+            "🇻🇳",
+            "\r\n",
+        ];
+        let mut painter = Painter::new(1.0).unwrap();
+        let mut exposed_splits = 0;
+        for grapheme in graphemes {
+            let whole = format!("{grapheme}…");
+            let whole_width = painter.width(&whole, 20.0, true);
+            for (split, _) in grapheme.char_indices().skip(1) {
+                let broken = format!("{}…", &grapheme[..split]);
+                let broken_width = painter.width(&broken, 20.0, true);
+                if broken_width >= whole_width {
+                    continue;
+                }
+                exposed_splits += 1;
+                let width = (broken_width + whole_width) * 0.5;
+                let text = format!("{grapheme}WW");
+                painter.masks.clear();
+                let mut pixels = vec![0; 400 * 40 * 4];
+                Canvas::new(&mut pixels, (400, 40), &mut painter).ellipsis(
+                    &text,
+                    Rect::new(0.0, 0.0, width, 40.0),
+                    20.0,
+                    true,
+                    crate::theme::TEXT,
+                );
+                let rendered = &painter.masks.keys().next().expect("a text mask").0;
+                assert!(
+                    rendered == "…" || rendered == &text,
+                    "split {grapheme:?} into {rendered:?} at truncation width {width}"
+                );
+            }
+        }
+        assert!(
+            exposed_splits > 0,
+            "the font fixture must expose scalar splits"
         );
     }
 

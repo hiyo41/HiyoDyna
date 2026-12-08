@@ -34,6 +34,7 @@ class Island implements IslandController {
   private control: HTMLButtonElement;
   private settings: IslandSettings;
   private reducedMotion: boolean;
+  private motionQuery?: MediaQueryList;
   private forceMotion = false;
   private spring: ShapeSpring;
   private target: ShapeState = COMPACT;
@@ -56,7 +57,11 @@ class Island implements IslandController {
     if (!control) throw new Error('Island is missing its button');
     this.control = control;
     this.settings = options.settings;
-    this.reducedMotion = options.reducedMotion ?? prefersReducedMotion();
+    this.motionQuery = typeof window !== 'undefined' && window.matchMedia
+      ? window.matchMedia('(prefers-reduced-motion: reduce)')
+      : undefined;
+    this.reducedMotion = options.reducedMotion ?? this.motionQuery?.matches ?? false;
+    this.motionQuery?.addEventListener('change', this.onMotionChange);
     this.spring = new ShapeSpring(COMPACT, tuningFor(this.settings.motion, this.settings.bounce));
 
     this.root.dataset.expanded = 'false';
@@ -119,6 +124,7 @@ class Island implements IslandController {
     window.clearInterval(this.clockTimer);
     window.clearTimeout(this.closeTimer);
     this.resizeObserver?.disconnect();
+    this.motionQuery?.removeEventListener('change', this.onMotionChange);
     if (this.resizeListener) {
       // The ResizeObserver fallback must not keep writing CSS vars after the
       // island is gone.
@@ -258,6 +264,29 @@ class Island implements IslandController {
       window.addEventListener('resize', resize);
     }
   }
+
+  private onMotionChange = (event: MediaQueryListEvent): void => {
+    if (this.destroyed) return;
+    this.reducedMotion = event.matches;
+    this.forceMotion = false;
+    this.root.classList.remove('is-previewing');
+
+    if (this.reducedMotion) {
+      this.display = { ...this.target };
+      this.progress = this.target === EXPANDED ? 1 : 0;
+      this.spring = new ShapeSpring(this.target, tuningFor(this.settings.motion, this.settings.bounce));
+      this.spring.setTarget(this.target);
+      this.dirty = true;
+      this.render();
+      this.dirty = false;
+      return;
+    }
+
+    this.spring = new ShapeSpring(this.display, tuningFor(this.settings.motion, this.settings.bounce));
+    this.spring.setTarget(this.target);
+    this.dirty = true;
+    startLoop();
+  };
 
   private onPointerEnter = (): void => {
     this.pointerInside = true;

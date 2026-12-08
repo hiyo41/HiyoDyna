@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
@@ -16,11 +16,26 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
+  ci:
+    name: CI
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build release
+    needs: ci
     runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      needs_build: ${{ steps.metadata.outputs.needs_build }}
+      update_only: ${{ steps.metadata.outputs.update_only }}
+      tag: ${{ steps.metadata.outputs.tag }}
+      title: ${{ steps.metadata.outputs.title }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           fetch-tags: true
@@ -107,11 +122,11 @@ jobs:
 
       - name: Install Rust
         if: env.RELEASE_NEEDS_BUILD == 'true'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Cache Rust artifacts
         if: env.RELEASE_NEEDS_BUILD == 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Test
         if: env.RELEASE_NEEDS_BUILD == 'true'
@@ -136,46 +151,97 @@ jobs:
           Compress-Archive -Path dist/package/* -DestinationPath $zip -Force
           $hash = (Get-FileHash -LiteralPath dist/package/HiyoDyna.exe -Algorithm SHA256).Hash
           $hash | Set-Content -LiteralPath dist/HiyoDyna.exe.sha256 -Encoding ASCII
-          Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_ASSET=$zip"
 
       - name: Prepare release notes
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $releases = @(gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json)
-          $lastOfficial = $releases | Where-Object { $_ -and -not $_.prerelease } | Select-Object -First 1
           if ($env:RELEASE_OFFICIAL -eq "true") {
-            $fromTag = if ($lastOfficial) { $lastOfficial.tag_name } else { "" }
+            .\scripts\changelog.ps1 -FromLatestOfficial -ToTag HEAD -CompareTag $env:RELEASE_COMPARE_REF -Output release-notes.md
           } else {
-            $fromTag = $env:RELEASE_PREVIOUS_TAG
+            .\scripts\changelog.ps1 -FromTag $env:RELEASE_PREVIOUS_TAG -ToTag HEAD -CompareTag $env:RELEASE_COMPARE_REF -Output release-notes.md
           }
-          .\scripts\changelog.ps1 -FromTag $fromTag -ToTag HEAD -CompareTag $env:RELEASE_COMPARE_REF -Output release-notes.md
           if ($env:RELEASE_OFFICIAL -eq "true") {
             Add-Content -Path release-notes.md -Value ""
             Add-Content -Path release-notes.md -Value "This changelog covers every commit since the previous official release, including changes shipped in pre-release builds."
           }
 
-      - name: Publish pre-release
-        if: github.event_name == 'push' && env.RELEASE_NEEDS_BUILD == 'true'
+      - name: Export release metadata
+        id: metadata
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:RELEASE_TAG $env:RELEASE_ASSET dist/package/HiyoDyna.exe dist/HiyoDyna.exe.sha256 --target $env:GITHUB_SHA --title $env:RELEASE_TITLE --notes-file release-notes.md --prerelease
+          Add-Content -Path $env:GITHUB_OUTPUT -Value @(
+            "needs_build=$env:RELEASE_NEEDS_BUILD",
+            "update_only=$env:RELEASE_UPDATE_ONLY",
+            "tag=$env:RELEASE_TAG",
+            "title=$env:RELEASE_TITLE"
+          )
+
+      - name: Upload release notes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-notes.md
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload release assets
+        if: env.RELEASE_NEEDS_BUILD == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.build.outputs.tag }}
+      RELEASE_TITLE: ${{ needs.build.outputs.title }}
+      RELEASE_ASSET: dist/HiyoDyna-${{ needs.build.outputs.tag }}-windows-x64.zip
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-notes
+
+      - name: Download release assets
+        if: needs.build.outputs.needs_build == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist
+
+      - name: Publish pre-release
+        if: github.event_name == 'push' && needs.build.outputs.needs_build == 'true'
+        shell: pwsh
+        run: |
+          gh release create $env:RELEASE_TAG $env:RELEASE_ASSET dist/package/HiyoDyna.exe dist/HiyoDyna.exe.sha256 --target $env:GITHUB_SHA --title $env:RELEASE_TITLE --notes-file release-notes/release-notes.md --prerelease
 
       - name: Update pre-release changelog
-        if: github.event_name == 'push' && env.RELEASE_UPDATE_ONLY == 'true'
+        if: github.event_name == 'push' && needs.build.outputs.update_only == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release edit $env:RELEASE_TAG --notes-file release-notes.md
+          gh release edit $env:RELEASE_TAG --notes-file release-notes/release-notes.md
 
       - name: Publish official release
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && needs.build.outputs.needs_build == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:RELEASE_TAG $env:RELEASE_ASSET dist/package/HiyoDyna.exe dist/HiyoDyna.exe.sha256 --target $env:GITHUB_SHA --title $env:RELEASE_TITLE --notes-file release-notes.md --latest
+          gh release create $env:RELEASE_TAG $env:RELEASE_ASSET dist/package/HiyoDyna.exe dist/HiyoDyna.exe.sha256 --target $env:GITHUB_SHA --title $env:RELEASE_TITLE --notes-file release-notes/release-notes.md --latest

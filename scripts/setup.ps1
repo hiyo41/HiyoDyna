@@ -135,9 +135,6 @@ function Get-CargoPath {
 }
 
 Write-Host "Preparing HiyoDyna from $RepoPath"
-Stop-LegacyWatcher
-Stop-Apps
-Remove-LegacyWatcher
 
 $cargo = Get-CargoPath
 Push-Location -LiteralPath $RepoPath
@@ -152,6 +149,10 @@ try {
 if (-not (Test-Path -LiteralPath $BuiltExe)) {
     throw "release executable was not produced at $BuiltExe"
 }
+
+Stop-LegacyWatcher
+Stop-Apps
+Remove-LegacyWatcher
 
 $versionLine = Select-String -Path (Join-Path $RepoPath "Cargo.toml") `
     -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1

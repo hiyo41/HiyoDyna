@@ -55,12 +55,23 @@ impl CoverGlow {
         }
     }
 
+    #[cfg(test)]
     pub fn draw(&self, pixels: &mut [u8], size: (u32, u32), params: RenderParams) {
+        self.draw_with_compact_mix(pixels, size, params, 1.0);
+    }
+
+    pub fn draw_with_compact_mix(
+        &self,
+        pixels: &mut [u8],
+        size: (u32, u32),
+        params: RenderParams,
+        compact_mix: f32,
+    ) {
         let logical = ShapeState {
             height: params.state.height / params.scale,
             ..COMPACT
         };
-        let opacity = logical.compact_content_alpha();
+        let opacity = logical.compact_content_alpha() * compact_mix.clamp(0.0, 1.0);
         if opacity <= 0.0
             || self.palette.iter().all(|color| color[3] == 0.0)
             || pixels.len() != size.0 as usize * size.1 as usize * 4
@@ -228,6 +239,58 @@ mod tests {
                 .zip(moved.as_chunks::<4>().0.iter())
                 .all(|(a, b)| a[3] == b[3])
         );
+    }
+
+    #[test]
+    fn compact_mix_scales_cover_glow_independently_of_shape_opacity() {
+        let artwork = Arc::new(image::RgbaImage::from_pixel(
+            32,
+            32,
+            image::Rgba([230, 70, 30, 255]),
+        ));
+        let mut glow = CoverGlow::default();
+        glow.update(Some(&artwork));
+        let size = (440, 70);
+        let params = RenderParams {
+            state: ShapeState {
+                width: 360.0,
+                height: 40.0,
+                radius: 20.0,
+            },
+            top_margin: 0.0,
+            attached: true,
+            scale: 1.0,
+            shadow_opacity: 0.0,
+            hover: 0.0,
+            accent: crate::theme::ICE,
+        };
+        let mut base = vec![0; (size.0 * size.1 * 4) as usize];
+        render_frame_with_margin(&mut base, size, params);
+        let render = |mix| {
+            let mut pixels = base.clone();
+            glow.draw_with_compact_mix(&mut pixels, size, params, mix);
+            pixels
+        };
+        let full = render(1.0);
+        let halfway = render(0.5);
+        assert_eq!(render(0.0), base);
+        for ((before, half), full) in base
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(halfway.as_chunks::<4>().0)
+            .zip(full.as_chunks::<4>().0)
+        {
+            for channel in 0..3 {
+                let expected = f32::from(before[channel])
+                    + (f32::from(full[channel]) - f32::from(before[channel])) * 0.5;
+                assert!(
+                    (f32::from(half[channel]) - expected).abs() <= 1.0,
+                    "compact_mix=0.5 must halve the glow contribution"
+                );
+            }
+            assert_eq!(half[3], before[3]);
+        }
     }
 
     #[test]

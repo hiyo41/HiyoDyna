@@ -25,6 +25,7 @@ pub(crate) struct LyricWord {
 
 const MAX_BYTES: usize = 2_000_000;
 const MAX_LINES: usize = 3000;
+const MAX_EXPANDED_BYTES: usize = 8 * 1024 * 1024;
 
 impl LyricLine {
     pub fn text(&self) -> String {
@@ -140,7 +141,11 @@ fn timestamp(value: &str) -> Option<f64> {
 
 fn auxiliary(node: roxmltree::Node<'_, '_>) -> bool {
     node.attributes().any(|a| {
-        a.name() == "role" && matches!(a.value(), "x-translation" | "x-roman" | "x-romanization")
+        a.name() == "role"
+            && matches!(
+                a.value(),
+                "x-translation" | "x-roman" | "x-romanization" | "x-bg"
+            )
     })
 }
 
@@ -321,6 +326,7 @@ pub(crate) fn parse_lrc(text: &str) -> Option<Lyrics> {
         .unwrap_or(0.0)
         / 1000.0;
     let mut result = Lyrics::default();
+    let mut expanded_bytes = 0_usize;
     for line in text.lines() {
         let mut remainder = line.trim();
         let mut times = Vec::new();
@@ -335,9 +341,21 @@ pub(crate) fn parse_lrc(text: &str) -> Option<Lyrics> {
             }
             remainder = after;
         }
+        if times.len() > MAX_LINES.saturating_sub(result.lines.len()) {
+            return None;
+        }
         // Enhanced LRC (A2) lines carry inline `<mm:ss.xx>` word markers; turn
         // them into real word timing instead of leaking them into the text.
         let enhanced = enhanced_words(remainder.trim(), offset);
+        let line_bytes = enhanced.as_ref().map_or_else(
+            || remainder.trim().len(),
+            |segments| segments.iter().map(|(text, _)| text.len()).sum(),
+        );
+        let additional_bytes = line_bytes.checked_mul(times.len())?;
+        expanded_bytes = expanded_bytes.checked_add(additional_bytes)?;
+        if expanded_bytes > MAX_EXPANDED_BYTES {
+            return None;
+        }
         for start in times {
             if let Some(segments) = &enhanced {
                 let mut words: Vec<LyricWord> = segments
@@ -636,6 +654,13 @@ mod tests {
     }
 
     #[test]
+    fn ttml_skips_background_vocals() {
+        let lyrics = parse_ttml(r#"<tt xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><p begin="1" end="4"><span begin="1" end="2">Lead </span><span ttm:role="x-bg" begin="1" end="2">background</span><span begin="2" end="4">vocals</span></p></tt>"#).unwrap();
+        assert_eq!(lyrics.lines[0].text(), "Lead vocals");
+        assert_eq!(lyrics.lines[0].words.len(), 2);
+    }
+
+    #[test]
     fn lrc_supports_repeated_timestamps_and_signed_offset() {
         let lyrics =
             parse_lrc("[offset:-500]\n[00:01.00][00:03.00]One line\n[00:05.00]Next").unwrap();
@@ -645,6 +670,22 @@ mod tests {
             vec![0.5, 2.5, 4.5]
         );
         assert!(!lyrics.lines[0].word_sync);
+    }
+
+    #[test]
+    fn lrc_rejects_timestamp_line_bursts_before_empty_lines_are_dropped() {
+        let text = format!("{}\n[00:02.00]kept", "[00:01.00]".repeat(MAX_LINES + 1));
+        assert!(
+            parse_lrc(&text).is_none(),
+            "the expanded input line count must be bounded before final filtering"
+        );
+    }
+
+    #[test]
+    fn lrc_rejects_expanded_text_over_eight_mib() {
+        // 3,000 clones of 2,797 bytes total 8,391,000 bytes, just over 8 MiB.
+        let text = format!("{}{}", "[00:01.00]".repeat(3000), "x".repeat(2797));
+        assert!(parse_lrc(&text).is_none());
     }
 
     #[test]

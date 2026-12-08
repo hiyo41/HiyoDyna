@@ -214,7 +214,7 @@ fn countdown_width(painter: &mut Painter, line: &LyricLine, at: f64) -> f32 {
     if remaining > 2.8 {
         // Reserve for the longest value so second ticks never resize the capsule.
         let reserved = painter
-            .width(&countdown_label(line.start), SIZE, true)
+            .width(&countdown_label(remaining), SIZE, true)
             .ceil()
             + 16.0;
         let t = ((remaining - 2.8) / 0.2).clamp(0.0, 1.0) as f32;
@@ -556,6 +556,29 @@ mod tests {
         );
         assert!(!presentation.moving(halfway + Duration::from_millis(200)));
     }
+    #[test]
+    fn countdown_reserves_the_remaining_label_width() {
+        let line = crate::lyrics::LyricLine {
+            start: 6000.0,
+            end: 6010.0,
+            word_sync: false,
+            words: vec![crate::lyrics::LyricWord {
+                text: "Later".into(),
+                start: 6000.0,
+                end: 6010.0,
+            }],
+        };
+        let mut painter = crate::canvas::Painter::new(1.0).unwrap();
+        let at = 1.0;
+        let expected = painter.width("99:59", super::SIZE, true).ceil() + 16.0;
+        assert_eq!(super::countdown_width(&mut painter, &line, at), expected);
+        assert!(
+            super::countdown_width(&mut painter, &line, at)
+                < painter.width("100:00", super::SIZE, true).ceil() + 16.0,
+            "the absolute line start must not inflate the remaining-time reservation"
+        );
+    }
+
     #[test]
     fn upcoming_countdown_rounds_up_to_the_next_second() {
         assert_eq!(super::countdown_label(4.01), "0:05");

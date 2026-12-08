@@ -44,6 +44,297 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 const TRANSPORT_TIMEOUT: Duration = Duration::from_secs(5);
 const MANAGER_TIMEOUT: Duration = Duration::from_secs(15);
 const ASYNC_POLL: Duration = Duration::from_millis(25);
+const MANAGER_RETRY: Duration = Duration::from_millis(350);
+
+type PendingWorkers = Arc<(Mutex<Vec<std::thread::JoinHandle<()>>>, Condvar)>;
+
+struct WorkerReaper {
+    pending: PendingWorkers,
+}
+
+static WORKER_REAPER: std::sync::OnceLock<std::io::Result<WorkerReaper>> =
+    std::sync::OnceLock::new();
+
+fn worker_reaper() -> std::io::Result<&'static WorkerReaper> {
+    WORKER_REAPER
+        .get_or_init(|| {
+            let pending = PendingWorkers::default();
+            let worker_pending = pending.clone();
+            std::thread::Builder::new()
+                .name("worker-reaper".into())
+                .spawn(move || reap_workers(worker_pending))?;
+            Ok(WorkerReaper { pending })
+        })
+        .as_ref()
+        .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))
+}
+
+impl WorkerReaper {
+    fn retain(&self, worker: std::thread::JoinHandle<()>) {
+        let (pending, wake) = &*self.pending;
+        pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(worker);
+        wake.notify_one();
+    }
+}
+
+fn reap_workers(pending: PendingWorkers) {
+    let (pending, wake) = &*pending;
+    let mut retained = Vec::new();
+    loop {
+        {
+            let mut queued = pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if queued.is_empty() && retained.is_empty() {
+                queued = wake
+                    .wait(queued)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            } else if !retained.is_empty() {
+                queued = wake
+                    .wait_timeout(queued, Duration::from_millis(50))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0;
+            }
+            retained.extend(queued.drain(..));
+        }
+        // Never wait for arbitrary worker code here: one stuck worker must not
+        // prevent other retained handles from being joined as they finish.
+        for worker in std::mem::take(&mut retained) {
+            if worker.is_finished() {
+                let _ = worker.join();
+            } else {
+                retained.push(worker);
+            }
+        }
+    }
+}
+
+/// Owns at most one worker. Completed threads are reaped before a replacement
+/// starts; dropping an unfinished handle transfers it to the background reaper.
+#[derive(Default)]
+pub(crate) struct WorkerHandle {
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WorkerHandle {
+    pub(crate) fn spawn(
+        &mut self,
+        name: &str,
+        work: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<bool> {
+        worker_reaper()?;
+        self.reap();
+        if self.thread.is_some() {
+            return Ok(false);
+        }
+        self.thread = Some(std::thread::Builder::new().name(name.into()).spawn(work)?);
+        Ok(true)
+    }
+
+    pub(crate) fn reap(&mut self) {
+        if self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.is_finished())
+        {
+            self.join();
+        }
+    }
+
+    pub(crate) fn available(&mut self) -> bool {
+        self.reap();
+        self.thread.is_none()
+    }
+
+    pub(crate) fn unpark(&self) {
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
+    }
+
+    pub(crate) fn join(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    fn retire(&mut self) {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        if thread.is_finished() {
+            let _ = thread.join();
+            return;
+        }
+        let reaper = WORKER_REAPER
+            .get()
+            .and_then(|result| result.as_ref().ok())
+            .expect("worker reaper starts before every owned worker");
+        reaper.retain(thread);
+    }
+}
+
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+/// Keeps apartment uninitialization outside the body that owns COM values, so
+/// every value created by `run` is dropped before `uninitialize`.
+fn run_in_apartment(
+    initialize: impl FnOnce() -> bool,
+    uninitialize: impl FnOnce(),
+    run: impl FnOnce(),
+) {
+    struct Apartment<F: FnOnce()> {
+        uninitialize: Option<F>,
+    }
+    impl<F: FnOnce()> Drop for Apartment<F> {
+        fn drop(&mut self) {
+            if let Some(uninitialize) = self.uninitialize.take() {
+                uninitialize();
+            }
+        }
+    }
+
+    let _apartment = Apartment {
+        uninitialize: initialize().then_some(uninitialize),
+    };
+    run();
+}
+
+fn acquire_manager<T, E>(
+    stop: &AtomicBool,
+    mut request: impl FnMut() -> Result<T, E>,
+    mut backoff: impl FnMut(),
+) -> Option<T> {
+    while !stop.load(Ordering::Acquire) {
+        if let Ok(manager) = request() {
+            return Some(manager);
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        backoff();
+    }
+    None
+}
+
+enum TransportDispatch<T, E> {
+    Completed(Result<T, E>),
+    UncertainStart(E),
+    TimedOut,
+    Blocked,
+    Stopped,
+}
+
+enum TransportWait<E> {
+    Timeout,
+    Failed(E),
+}
+
+struct PendingTransport<S, O> {
+    session: S,
+    // Starting the async operation can fail before there is an operation to
+    // poll. That is still uncertain and needs terminal-free resynchronization.
+    operation: Option<O>,
+}
+
+/// A timeout or start failure may still reach the player. Keep uncertainty per
+/// session so an old or unreadable session cannot block unrelated sessions.
+struct TransportGate<S, O> {
+    pending: Vec<PendingTransport<S, O>>,
+}
+
+impl<S, O> Default for TransportGate<S, O> {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+}
+
+impl<S: PartialEq, O> TransportGate<S, O> {
+    fn dispatch<T, E>(
+        &mut self,
+        session: S,
+        stop: &AtomicBool,
+        start: impl FnOnce() -> Result<O, E>,
+        wait: impl FnOnce(&O) -> Result<T, TransportWait<E>>,
+    ) -> TransportDispatch<T, E> {
+        if stop.load(Ordering::Acquire) {
+            return TransportDispatch::Stopped;
+        }
+        if self
+            .pending
+            .iter()
+            .any(|pending| pending.session == session)
+        {
+            return TransportDispatch::Blocked;
+        }
+        let operation = match start() {
+            Ok(operation) => operation,
+            Err(error) => {
+                self.pending.push(PendingTransport {
+                    session,
+                    operation: None,
+                });
+                return TransportDispatch::UncertainStart(error);
+            }
+        };
+        match wait(&operation) {
+            Ok(result) => TransportDispatch::Completed(Ok(result)),
+            Err(TransportWait::Failed(error)) => TransportDispatch::Completed(Err(error)),
+            Err(TransportWait::Timeout) => {
+                self.pending.push(PendingTransport {
+                    session,
+                    operation: Some(operation),
+                });
+                TransportDispatch::TimedOut
+            }
+        }
+    }
+
+    fn remove_terminal_missing(
+        &mut self,
+        mut terminal: impl FnMut(&O) -> bool,
+        mut exists: impl FnMut(&S) -> bool,
+    ) -> Vec<S> {
+        let mut removed = Vec::new();
+        let mut index = 0;
+        while index < self.pending.len() {
+            let pending = &self.pending[index];
+            let terminal = pending.operation.as_ref().is_none_or(&mut terminal);
+            if terminal && !exists(&pending.session) {
+                removed.push(self.pending.remove(index).session);
+            } else {
+                index += 1;
+            }
+        }
+        removed
+    }
+
+    fn resynchronize(
+        &mut self,
+        mut terminal: impl FnMut(&O) -> bool,
+        mut resynchronize: impl FnMut(&S) -> bool,
+    ) -> Option<S> {
+        let mut index = 0;
+        while index < self.pending.len() {
+            let pending = &self.pending[index];
+            let terminal = pending.operation.as_ref().is_none_or(&mut terminal);
+            if terminal && resynchronize(&pending.session) {
+                return Some(self.pending.remove(index).session);
+            }
+            index += 1;
+        }
+        None
+    }
+}
 
 /// Like [`IAsyncOperation::join`] but with a deadline.
 fn wait<T: windows_core::RuntimeType>(
@@ -65,12 +356,37 @@ fn wait<T: windows_core::RuntimeType>(
         if std::time::Instant::now() >= deadline {
             let _ = operation.Cancel();
             // ERROR_TIMEOUT (1460) reads clearly in the auto-update-style logs.
-            return Err(windows_core::Error::from_hresult(
-                windows_core::HRESULT::from_win32(1460),
-            ));
+            return Err(windows_core::WIN32_ERROR(1460).into());
         }
         std::thread::sleep(ASYNC_POLL);
     }
+}
+
+type WinTransportGate = TransportGate<Session, IAsyncOperation<bool>>;
+
+fn dispatch_transport(
+    gate: &mut WinTransportGate,
+    session: &Session,
+    stop: &AtomicBool,
+    start: impl FnOnce() -> windows::core::Result<IAsyncOperation<bool>>,
+) -> TransportDispatch<bool, windows::core::Error> {
+    gate.dispatch(session.clone(), stop, start, |operation| {
+        wait(operation, TRANSPORT_TIMEOUT).map_err(|error| {
+            let timeout: windows::core::Error = windows_core::WIN32_ERROR(1460).into();
+            if error.code() == timeout.code() {
+                TransportWait::Timeout
+            } else {
+                TransportWait::Failed(error)
+            }
+        })
+    })
+}
+
+fn transport_terminal(operation: &IAsyncOperation<bool>) -> bool {
+    matches!(
+        operation.Status(),
+        Ok(AsyncStatus::Completed | AsyncStatus::Error | AsyncStatus::Canceled)
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -112,6 +428,7 @@ fn apply_lyrics(snapshot: &mut MediaSnapshot, generation: u64, lyrics: Option<Ar
     }
 }
 
+#[cfg(test)]
 fn load_artwork(
     output: &Mutex<MediaSnapshot>,
     generation: u64,
@@ -188,7 +505,17 @@ pub(crate) struct MediaWorker {
     commands: Arc<Mutex<CommandQueue>>,
     state: Arc<Mutex<MediaSnapshot>>,
     stop: Arc<AtomicBool>,
-    thread: std::thread::Thread,
+    thread: WorkerHandle,
+}
+
+pub(crate) struct MediaShutdown {
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl MediaShutdown {
+    pub(crate) fn join(self) {
+        let _ = self.thread.join();
+    }
 }
 
 struct QueuedCommand {
@@ -254,31 +581,74 @@ impl CommandQueue {
 }
 
 type LyricRequest = (u64, String, String, String, f64, Option<Session>);
-#[derive(Default)]
 struct LyricMailbox {
+    stop: Arc<AtomicBool>,
     request: Mutex<Option<LyricRequest>>,
     wake: Condvar,
 }
 impl LyricMailbox {
+    fn new(stop: Arc<AtomicBool>) -> Self {
+        Self {
+            stop,
+            request: Mutex::new(None),
+            wake: Condvar::new(),
+        }
+    }
+
     fn replace(&self, request: LyricRequest) {
+        if self.stop.load(Ordering::Acquire) {
+            return;
+        }
         if let Ok(mut slot) = self.request.lock() {
             *slot = Some(request);
             self.wake.notify_one();
         }
     }
-    fn take(&self, stop: &AtomicBool) -> Option<LyricRequest> {
+
+    fn take(&self) -> Option<LyricRequest> {
         let mut slot = self.request.lock().ok()?;
-        while slot.is_none() && !stop.load(Ordering::Acquire) {
-            slot = self
-                .wake
-                .wait_timeout(slot, Duration::from_millis(350))
-                .ok()?
-                .0;
+        while slot.is_none() && !self.stop.load(Ordering::Acquire) {
+            slot = self.wake.wait(slot).ok()?;
         }
-        if stop.load(Ordering::Acquire) {
+        if self.stop.load(Ordering::Acquire) {
             None
         } else {
             slot.take()
+        }
+    }
+
+    fn close(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.wake.notify_all();
+    }
+}
+
+struct LyricWorker {
+    requests: Arc<LyricMailbox>,
+    worker: WorkerHandle,
+}
+
+impl LyricWorker {
+    fn new(stop: Arc<AtomicBool>, run: impl FnOnce(Arc<LyricMailbox>) + Send + 'static) -> Self {
+        let requests = Arc::new(LyricMailbox::new(stop));
+        let worker_requests = requests.clone();
+        let mut worker = WorkerHandle::default();
+        worker
+            .spawn("media-lyrics", move || run(worker_requests))
+            .expect("could not start media lyric worker");
+        Self { requests, worker }
+    }
+}
+
+impl Drop for LyricWorker {
+    fn drop(&mut self) {
+        self.requests.close();
+        self.worker.unpark();
+        self.worker.join();
+        // A request left in the mailbox can contain an SMTC session. Drop it
+        // while the owning media worker's apartment is still initialized.
+        if let Ok(mut request) = self.requests.request.lock() {
+            request.take();
         }
     }
 }
@@ -290,7 +660,7 @@ impl MediaWorker {
             commands: Arc::new(Mutex::new(CommandQueue::default())),
             state: Arc::new(Mutex::new(MediaSnapshot::default())),
             stop: Arc::new(AtomicBool::new(false)),
-            thread: std::thread::current(),
+            thread: WorkerHandle::default(),
         }
     }
     #[cfg(test)]
@@ -304,22 +674,49 @@ impl MediaWorker {
     pub(crate) fn set_test_snapshot(&self, snapshot: MediaSnapshot) {
         *self.state.lock().unwrap() = snapshot;
     }
-    pub fn start() -> Self {
+    fn spawn_worker(
+        run: impl FnOnce(Arc<Mutex<CommandQueue>>, Arc<Mutex<MediaSnapshot>>, Arc<AtomicBool>)
+        + Send
+        + 'static,
+    ) -> Self {
         let commands = Arc::new(Mutex::new(CommandQueue::default()));
         let state = Arc::new(Mutex::new(MediaSnapshot::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let output = state.clone();
         let stopped = stop.clone();
         let input = commands.clone();
-        let thread = std::thread::spawn(move || worker(input, output, stopped))
-            .thread()
-            .clone();
+        let mut thread = WorkerHandle::default();
+        thread
+            .spawn("media", move || run(input, output, stopped))
+            .expect("could not start media worker");
         Self {
             commands,
             state,
             stop,
             thread,
         }
+    }
+
+    #[cfg(test)]
+    fn spawn_with(run: impl FnOnce(Arc<AtomicBool>) + Send + 'static) -> Self {
+        Self::spawn_worker(move |_, _, stop| run(stop))
+    }
+
+    /// Starts coordinated teardown without joining on the caller. The returned
+    /// completion owns a dedicated thread that joins the media worker.
+    pub(crate) fn shutdown(&mut self) -> MediaShutdown {
+        self.stop.store(true, Ordering::Release);
+        self.thread.unpark();
+        let mut thread = std::mem::take(&mut self.thread);
+        let thread = std::thread::Builder::new()
+            .name("media-shutdown".into())
+            .spawn(move || thread.join())
+            .expect("could not start media shutdown");
+        MediaShutdown { thread }
+    }
+
+    pub fn start() -> Self {
+        Self::spawn_worker(worker)
     }
     pub fn command(&self, command: MediaCommand, snapshot: &MediaSnapshot) {
         if let Ok(mut queue) = self.commands.lock() {
@@ -356,6 +753,8 @@ impl Drop for MediaWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.thread.unpark();
+        // The owned handle moves to the background reaper as this value drops;
+        // the media thread still joins its lyric worker before leaving COM.
     }
 }
 
@@ -404,10 +803,10 @@ fn read_session(session: &Session, sources: Vec<String>) -> windows::core::Resul
     let p = session
         .TryGetMediaPropertiesAsync()
         .and_then(|op| wait(&op, METADATA_TIMEOUT))?;
-    let source = session.SourceAppUserModelId()?.to_string();
-    let title = p.Title()?.to_string();
-    let artist = p.Artist()?.to_string();
-    let album = p.AlbumTitle()?.to_string();
+    let source = session.SourceAppUserModelId()?.to_string_lossy();
+    let title = p.Title()?.to_string_lossy();
+    let artist = p.Artist()?.to_string_lossy();
+    let album = p.AlbumTitle()?.to_string_lossy();
     let mut snapshot = MediaSnapshot {
         key: format!("{source}\n{title}\n{artist}\n{album}"),
         title,
@@ -531,8 +930,8 @@ fn refresh_playback(session: &Session, snapshot: &mut MediaSnapshot) -> windows:
 
 fn read_timeline(session: &Session, playing: bool, rate: f64) -> Option<Timeline> {
     session.GetTimelineProperties().ok().and_then(|t| {
-        let start = t.StartTime().ok()?.Duration as f64 / 10_000_000.0;
-        let duration = t.EndTime().ok()?.Duration as f64 / 10_000_000.0 - start;
+        let start = t.StartTime().ok()?.ticks() as f64 / 10_000_000.0;
+        let duration = t.EndTime().ok()?.ticks() as f64 / 10_000_000.0 - start;
         let ticks = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
@@ -541,12 +940,12 @@ fn read_timeline(session: &Session, playing: bool, rate: f64) -> Option<Timeline
         // A zero UniversalTime means the session never supplied an update
         // time. Treating it as the 1601 epoch would extrapolate the position
         // past the end of the track, so only a real timestamp adds age.
-        let age = match t.LastUpdatedTime().ok().map(|time| time.UniversalTime) {
+        let age = match t.LastUpdatedTime().ok().map(|time| time.ticks()) {
             Some(updated) if updated > 0 => (ticks - updated as f64 / 10_000_000.0).max(0.0),
             _ => 0.0,
         };
         authoritative_timeline(
-            t.Position().ok()?.Duration as f64 / 10_000_000.0 - start,
+            t.Position().ok()?.ticks() as f64 / 10_000_000.0 - start,
             duration,
             playing,
             rate,
@@ -588,73 +987,100 @@ fn authoritative_timeline(
     })
 }
 
-fn worker(
-    commands: Arc<Mutex<CommandQueue>>,
-    output: Arc<Mutex<MediaSnapshot>>,
-    stop: Arc<AtomicBool>,
-) {
-    let initialized = unsafe {
+fn initialize_apartment() -> bool {
+    unsafe {
         windows::Win32::System::WinRT::RoInitialize(
             windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
         )
     }
-    .is_ok();
-    let manager = Manager::RequestAsync().and_then(|op| wait(&op, MANAGER_TIMEOUT));
-    let Ok(manager) = manager else {
-        if let Ok(mut s) = output.lock() {
-            s.unavailable = true;
-        }
-        if initialized {
-            unsafe {
-                windows::Win32::System::WinRT::RoUninitialize();
-            }
-        }
-        return;
-    };
-    let requests = Arc::new(LyricMailbox::default());
-    let lyric_requests = requests.clone();
-    let lyric_output = output.clone();
-    let lyric_stop = stop.clone();
-    std::thread::spawn(move || {
-        let initialized = unsafe {
-            windows::Win32::System::WinRT::RoInitialize(
-                windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
-            )
-        }
-        .is_ok();
-        while let Some((generation, title, artist, album, duration, session)) =
-            lyric_requests.take(&lyric_stop)
-        {
-            // Artwork can await WinRT and decode images; keep it off the transport worker.
-            if let Some(session) = session {
-                load_artwork(&lyric_output, generation, &lyric_stop, || artwork(&session));
-            }
+    .is_ok()
+}
+
+fn uninitialize_apartment() {
+    unsafe { windows::Win32::System::WinRT::RoUninitialize() }
+}
+
+fn run_lyric_worker(
+    requests: Arc<LyricMailbox>,
+    output: Arc<Mutex<MediaSnapshot>>,
+    stop: Arc<AtomicBool>,
+) {
+    run_in_apartment(initialize_apartment, uninitialize_apartment, move || {
+        while let Some((generation, title, artist, album, duration, session)) = requests.take() {
             let current = || {
-                !lyric_stop.load(Ordering::Acquire)
-                    && lyric_output
+                !stop.load(Ordering::Acquire)
+                    && output
                         .lock()
                         .is_ok_and(|s| s.generation == generation && !s.manual_lyrics)
             };
             if !current() {
                 continue;
             }
+            // Artwork can await WinRT and decode images; keep it off the transport worker.
+            let image = session.as_ref().and_then(artwork);
+            if !current() {
+                continue;
+            }
+            if let Ok(mut s) = output.lock()
+                && s.generation == generation
+            {
+                s.artwork = image;
+            }
             let lyrics = crate::lyric_provider::resolve(&title, &artist, &album, duration, current)
                 .map(Arc::new);
-            if let Ok(mut s) = lyric_output.lock() {
+            if let Ok(mut s) = output.lock() {
                 apply_lyrics(&mut s, generation, lyrics);
             }
         }
-        if initialized {
-            unsafe {
-                windows::Win32::System::WinRT::RoUninitialize();
-            }
-        }
     });
+}
+
+fn worker(
+    commands: Arc<Mutex<CommandQueue>>,
+    output: Arc<Mutex<MediaSnapshot>>,
+    stop: Arc<AtomicBool>,
+) {
+    run_in_apartment(initialize_apartment, uninitialize_apartment, move || {
+        worker_body(commands, output, stop);
+    });
+}
+
+fn worker_body(
+    commands: Arc<Mutex<CommandQueue>>,
+    output: Arc<Mutex<MediaSnapshot>>,
+    stop: Arc<AtomicBool>,
+) {
+    let manager = acquire_manager(
+        &stop,
+        || {
+            let result = Manager::RequestAsync().and_then(|op| wait(&op, MANAGER_TIMEOUT));
+            if result.is_err()
+                && let Ok(mut state) = output.lock()
+            {
+                state.unavailable = true;
+            }
+            result
+        },
+        || std::thread::park_timeout(MANAGER_RETRY),
+    );
+    let Some(manager) = manager else {
+        return;
+    };
+    if let Ok(mut state) = output.lock() {
+        state.unavailable = false;
+    }
+    let lyric_output = output.clone();
+    let lyric_stop = stop.clone();
+    let lyric_worker = LyricWorker::new(stop.clone(), move |requests| {
+        run_lyric_worker(requests, lyric_output, lyric_stop);
+    });
+    let requests = lyric_worker.requests.clone();
     let mut selected: Option<String> = None;
     let mut previous_key = String::new();
     let mut requested_duration = 0.0;
     let mut generation = 0_u64;
     let mut watched: Option<SessionWatch> = None;
+    let mut transport = WinTransportGate::default();
     while !stop.load(Ordering::Acquire) {
         // Every iteration ends in a 350 ms park (or is woken early by an event
         // or a queued command). The `continue` paths below park too, so a
@@ -664,7 +1090,7 @@ fn worker(
             .as_ref()
             .map(|s| {
                 s.into_iter()
-                    .filter_map(|s| s.SourceAppUserModelId().ok().map(|s| s.to_string()))
+                    .filter_map(|s| s.SourceAppUserModelId().ok().map(|s| s.to_string_lossy()))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
@@ -683,7 +1109,7 @@ fn worker(
         let current_source = current_session
             .as_ref()
             .and_then(|session| session.SourceAppUserModelId().ok())
-            .map(|source| source.to_string());
+            .map(|source| source.to_string_lossy());
         let preferred =
             preferred_source_id(&sources, current_source.as_deref(), selected.as_deref());
         let mut session = preferred.as_ref().and_then(|id| {
@@ -691,11 +1117,34 @@ fn worker(
                 session
                     .SourceAppUserModelId()
                     .ok()
-                    .is_some_and(|source| source.to_string().eq_ignore_ascii_case(id))
+                    .is_some_and(|source| source.to_string_lossy().eq_ignore_ascii_case(id))
             })
         });
         if session.is_none() && selected.is_none() {
             session = current_session;
+        }
+        if !stop.load(Ordering::Acquire) {
+            let mut resolved = transport.remove_terminal_missing(transport_terminal, |pending| {
+                // A failed session enumeration is not evidence that the
+                // session disappeared; only a successful list proves that.
+                sessions
+                    .as_ref()
+                    .is_none_or(|sessions| sessions.into_iter().any(|session| session == *pending))
+            });
+            if let Some(resynchronized) = transport.resynchronize(transport_terminal, |pending| {
+                read_session(pending, Vec::new()).is_ok()
+            }) {
+                resolved.push(resynchronized);
+            }
+            for resynchronized in resolved {
+                if session.as_ref() == Some(&resynchronized) {
+                    // Rebuild state after the uncertain command is terminal,
+                    // or after its terminal session has disappeared.
+                    generation = generation.wrapping_add(1);
+                    previous_key.clear();
+                    watched = None;
+                }
+            }
         }
         let pending = commands.lock().map(|mut q| q.take()).unwrap_or_default();
         for queued in pending {
@@ -703,8 +1152,9 @@ fn worker(
                 MediaCommand::Source(id) => {
                     session = sessions.as_ref().and_then(|sessions| {
                         sessions.into_iter().find(|s| {
-                            s.SourceAppUserModelId()
-                                .is_ok_and(|source| source.to_string().eq_ignore_ascii_case(id))
+                            s.SourceAppUserModelId().is_ok_and(|source| {
+                                source.to_string_lossy().eq_ignore_ascii_case(id)
+                            })
                         })
                     });
                     selected = Some(id.clone());
@@ -728,29 +1178,33 @@ fn worker(
                         if matched {
                             match command {
                                 MediaCommand::Toggle if current.can_toggle => {
-                                    let _ = s
-                                        .TryTogglePlayPauseAsync()
-                                        .and_then(|op| wait(&op, TRANSPORT_TIMEOUT));
+                                    let _ = dispatch_transport(&mut transport, s, &stop, || {
+                                        s.TryTogglePlayPauseAsync()
+                                    });
                                 }
-                                MediaCommand::Previous
-                                    if current.can_previous
-                                        && s.TrySkipPreviousAsync()
-                                            .and_then(|op| wait(&op, TRANSPORT_TIMEOUT))
-                                            .unwrap_or(false) =>
-                                {
-                                    generation = generation.wrapping_add(1);
-                                    previous_key.clear();
-                                    watched = None;
+                                MediaCommand::Previous if current.can_previous => {
+                                    if matches!(
+                                        dispatch_transport(&mut transport, s, &stop, || {
+                                            s.TrySkipPreviousAsync()
+                                        }),
+                                        TransportDispatch::Completed(Ok(true))
+                                    ) {
+                                        generation = generation.wrapping_add(1);
+                                        previous_key.clear();
+                                        watched = None;
+                                    }
                                 }
-                                MediaCommand::Next
-                                    if current.can_next
-                                        && s.TrySkipNextAsync()
-                                            .and_then(|op| wait(&op, TRANSPORT_TIMEOUT))
-                                            .unwrap_or(false) =>
-                                {
-                                    generation = generation.wrapping_add(1);
-                                    previous_key.clear();
-                                    watched = None;
+                                MediaCommand::Next if current.can_next => {
+                                    if matches!(
+                                        dispatch_transport(&mut transport, s, &stop, || {
+                                            s.TrySkipNextAsync()
+                                        }),
+                                        TransportDispatch::Completed(Ok(true))
+                                    ) {
+                                        generation = generation.wrapping_add(1);
+                                        previous_key.clear();
+                                        watched = None;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -812,7 +1266,7 @@ fn worker(
                             .GetCurrentSession()
                             .ok()
                             .and_then(|current| current.SourceAppUserModelId().ok())
-                            .map(|id| id.to_string())
+                            .map(|id| id.to_string_lossy())
                             .as_deref(),
                         None,
                     )
@@ -820,14 +1274,16 @@ fn worker(
                         == Some(snapshot.source.as_str()))
             {
                 let position = start
-                    .Duration
+                    .ticks()
                     .saturating_add((seconds.clamp(0.0, timeline.duration) * 10_000_000.0) as i64);
-                let _ = s.TryChangePlaybackPositionAsync(position).and_then(|op| {
-                    // A seek must not wait longer than the worker's cadence.
-                    wait(&op, TRANSPORT_TIMEOUT)
+                let outcome = dispatch_transport(&mut transport, s, &stop, || {
+                    s.TryChangePlaybackPositionAsync(position)
                 });
-                // Playback may pause or change rate while the seek is awaited.
-                if refresh_playback(s, &mut snapshot).is_err() {
+                // A timeout leaves the seek outcome unresolved; terminal and
+                // resynchronized state is required before another transport.
+                if matches!(outcome, TransportDispatch::Completed(Ok(_)))
+                    && refresh_playback(s, &mut snapshot).is_err()
+                {
                     snapshot.timeline = None;
                     snapshot.can_seek = false;
                 }
@@ -869,11 +1325,7 @@ fn worker(
         std::thread::park_timeout(Duration::from_millis(350));
     }
     drop(watched);
-    if initialized {
-        unsafe {
-            windows::Win32::System::WinRT::RoUninitialize();
-        }
-    }
+    drop(lyric_worker);
 }
 
 #[cfg(test)]
@@ -1004,12 +1456,17 @@ mod tests {
         let sources = sessions
             .clone()
             .into_iter()
-            .filter_map(|session| session.SourceAppUserModelId().ok().map(|id| id.to_string()))
+            .filter_map(|session| {
+                session
+                    .SourceAppUserModelId()
+                    .ok()
+                    .map(|id| id.to_string_lossy())
+            })
             .collect::<Vec<_>>();
         let current_id = current
             .as_ref()
             .and_then(|session| session.SourceAppUserModelId().ok())
-            .map(|id| id.to_string());
+            .map(|id| id.to_string_lossy());
         println!(
             "automatic preferred source: {:?}",
             preferred_source_id(&sources, current_id.as_deref(), None)
@@ -1022,15 +1479,18 @@ mod tests {
             let properties = session.TryGetMediaPropertiesAsync()?.join()?;
             println!(
                 "session {index}: source={} title={} artist={} current={}",
-                session.SourceAppUserModelId()?,
-                properties.Title()?,
-                properties.Artist()?,
+                session.SourceAppUserModelId()?.to_string_lossy(),
+                properties.Title()?.to_string_lossy(),
+                properties.Artist()?.to_string_lossy(),
                 current.as_ref() == Some(&session)
             );
             let result = (|| -> windows::core::Result<Vec<u8>> {
                 let stream = properties.Thumbnail()?.OpenReadAsync()?.join()?;
                 let length = stream.Size()?;
-                println!("thumbnail: size={length}, type={}", stream.ContentType()?);
+                println!(
+                    "thumbnail: size={length}, type={}",
+                    stream.ContentType()?.to_string_lossy()
+                );
                 assert!(length <= 4_000_000);
                 let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
                 let loaded = reader.LoadAsync(length as u32)?.join()?;
@@ -1522,13 +1982,13 @@ mod tests {
 
     #[test]
     fn lyric_mailbox_replaces_obsolete_requests_before_resolution() {
-        let mailbox = LyricMailbox::default();
-        let stop = AtomicBool::new(false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mailbox = LyricMailbox::new(stop.clone());
         mailbox.replace((1, "B".into(), String::new(), String::new(), 0.0, None));
         mailbox.replace((2, "C".into(), String::new(), String::new(), 0.0, None));
-        assert_eq!(mailbox.take(&stop).unwrap().1, "C");
+        assert_eq!(mailbox.take().unwrap().1, "C");
         stop.store(true, Ordering::Release);
-        assert!(mailbox.take(&stop).is_none());
+        assert!(mailbox.take().is_none());
     }
 
     #[test]
@@ -1600,6 +2060,379 @@ mod tests {
                 .position,
             30.0,
             "valid timestamps must still advance playback"
+        );
+    }
+
+    #[test]
+    fn media_worker_drop_stops_unparks_and_releases_to_reaper() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let exited = Arc::new(AtomicBool::new(false));
+        let worker_exited = exited.clone();
+        let worker = MediaWorker::spawn_with(move |stop| {
+            started_tx.send(()).unwrap();
+            while !stop.load(Ordering::Acquire) {
+                std::thread::park();
+            }
+            worker_exited.store(true, Ordering::Release);
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        drop(worker);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !exited.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "media worker did not stop");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn coordinated_shutdown_returns_before_gated_work_and_joins_completion() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (returned_tx, returned_rx) = std::sync::mpsc::channel();
+        let returned_before_release = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let worker_exited = exited.clone();
+        let mut worker = MediaWorker::spawn_with(move |stop| {
+            started_tx.send(()).unwrap();
+            while !stop.load(Ordering::Acquire) {
+                std::thread::park();
+            }
+            release_rx.recv().unwrap();
+            worker_exited.store(true, Ordering::Release);
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let releaser_returned = returned_before_release.clone();
+        let releaser = std::thread::spawn(move || {
+            let returned = returned_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            releaser_returned.store(returned, Ordering::Release);
+            release_tx.send(()).unwrap();
+        });
+        let shutdown = worker.shutdown();
+        let _ = returned_tx.send(());
+        shutdown.join();
+        releaser.join().unwrap();
+
+        assert!(
+            returned_before_release.load(Ordering::Acquire),
+            "coordinated shutdown initiation waited for the gated worker"
+        );
+        assert!(
+            exited.load(Ordering::Acquire),
+            "coordinated teardown completed before the media worker exited"
+        );
+    }
+
+    #[test]
+    fn apartment_uninitializes_after_com_values_drop() {
+        struct ComValue(Arc<Mutex<Vec<&'static str>>>);
+        impl Drop for ComValue {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().push("COM dropped");
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let uninitialize_events = events.clone();
+        let run_events = events.clone();
+        run_in_apartment(
+            || true,
+            move || uninitialize_events.lock().unwrap().push("uninitialized"),
+            move || {
+                let _com_value = ComValue(run_events);
+            },
+        );
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            ["COM dropped", "uninitialized"]
+        );
+    }
+
+    #[test]
+    fn manager_acquisition_retries_and_backoff_honors_stop() {
+        let stop = AtomicBool::new(false);
+        let attempts = std::cell::Cell::new(0);
+        let backoffs = std::cell::Cell::new(0);
+        let manager = acquire_manager(
+            &stop,
+            || {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() < 3 { Err(()) } else { Ok(41) }
+            },
+            || backoffs.set(backoffs.get() + 1),
+        );
+        assert_eq!(manager, Some(41));
+        assert_eq!(attempts.get(), 3);
+        assert_eq!(backoffs.get(), 2);
+
+        let attempts = std::cell::Cell::new(0);
+        let manager = acquire_manager(
+            &stop,
+            || {
+                attempts.set(attempts.get() + 1);
+                Err::<(), _>(())
+            },
+            || stop.store(true, Ordering::Release),
+        );
+        assert_eq!(manager, None);
+        assert_eq!(
+            attempts.get(),
+            1,
+            "no request may follow stop-aware backoff"
+        );
+    }
+
+    #[test]
+    fn stopped_transport_is_not_dispatched() {
+        let mut gate = TransportGate::<String, bool>::default();
+        let stop = AtomicBool::new(true);
+        let starts = std::cell::Cell::new(0);
+        let outcome = gate.dispatch(
+            "session".into(),
+            &stop,
+            || {
+                starts.set(starts.get() + 1);
+                Ok::<_, ()>(true)
+            },
+            |_| Ok(true),
+        );
+        assert!(matches!(outcome, TransportDispatch::Stopped));
+        assert_eq!(starts.get(), 0);
+    }
+
+    #[test]
+    fn uncertain_transport_blocks_until_terminal_and_resynchronized() {
+        #[derive(Default)]
+        struct FakeOperation {
+            terminal: bool,
+        }
+
+        let mut gate = TransportGate::<String, FakeOperation>::default();
+        let stop = AtomicBool::new(false);
+        let starts = std::cell::Cell::new(0);
+        let outcome = gate.dispatch(
+            "session".into(),
+            &stop,
+            || {
+                starts.set(starts.get() + 1);
+                Ok::<_, ()>(FakeOperation::default())
+            },
+            |_| Err::<bool, _>(TransportWait::Timeout),
+        );
+        assert!(matches!(outcome, TransportDispatch::TimedOut));
+
+        let blocked = gate.dispatch(
+            "session".into(),
+            &stop,
+            || {
+                starts.set(starts.get() + 1);
+                Ok::<_, ()>(FakeOperation::default())
+            },
+            |_| Ok(true),
+        );
+        assert!(matches!(blocked, TransportDispatch::Blocked));
+        assert_eq!(starts.get(), 1);
+
+        let resyncs = std::cell::Cell::new(0);
+        assert_eq!(
+            gate.resynchronize(
+                |operation| operation.terminal,
+                |_| {
+                    resyncs.set(resyncs.get() + 1);
+                    true
+                },
+            ),
+            None
+        );
+        assert_eq!(resyncs.get(), 0);
+        assert_eq!(
+            gate.resynchronize(
+                |_| true,
+                |_| {
+                    resyncs.set(resyncs.get() + 1);
+                    true
+                },
+            ),
+            Some("session".into())
+        );
+        assert_eq!(resyncs.get(), 1);
+
+        let completed = gate.dispatch(
+            "session".into(),
+            &stop,
+            || {
+                starts.set(starts.get() + 1);
+                Ok::<_, ()>(FakeOperation::default())
+            },
+            |_| Ok(true),
+        );
+        assert!(matches!(completed, TransportDispatch::Completed(Ok(true))));
+        assert_eq!(starts.get(), 2);
+    }
+
+    #[test]
+    fn transport_timeout_does_not_block_another_session() {
+        #[derive(Default)]
+        struct FakeOperation;
+
+        let mut gate = TransportGate::<String, FakeOperation>::default();
+        let stop = AtomicBool::new(false);
+        let first = gate.dispatch(
+            "old session".into(),
+            &stop,
+            || Ok::<_, ()>(FakeOperation),
+            |_| Err::<bool, _>(TransportWait::Timeout),
+        );
+        assert!(matches!(first, TransportDispatch::TimedOut));
+
+        let other = gate.dispatch(
+            "other session".into(),
+            &stop,
+            || Ok::<_, ()>(FakeOperation),
+            |_| Ok(true),
+        );
+        assert!(
+            matches!(other, TransportDispatch::Completed(Ok(true))),
+            "an unresolved old session must not block unrelated transport"
+        );
+    }
+
+    #[test]
+    fn terminal_missing_session_releases_its_transport_gate() {
+        struct FakeOperation;
+
+        let mut gate = TransportGate::<String, FakeOperation>::default();
+        let stop = AtomicBool::new(false);
+        let first = gate.dispatch(
+            "missing session".into(),
+            &stop,
+            || Ok::<_, ()>(FakeOperation),
+            |_| Err::<bool, _>(TransportWait::Timeout),
+        );
+        assert!(matches!(first, TransportDispatch::TimedOut));
+        assert!(
+            gate.remove_terminal_missing(|_| false, |_| false)
+                .is_empty(),
+            "a nonterminal operation remains uncertain even if its session vanishes"
+        );
+        assert_eq!(
+            gate.remove_terminal_missing(|_| true, |_| false),
+            vec![String::from("missing session")]
+        );
+        let retry = gate.dispatch(
+            "missing session".into(),
+            &stop,
+            || Ok::<_, ()>(FakeOperation),
+            |_| Ok(true),
+        );
+        assert!(matches!(retry, TransportDispatch::Completed(Ok(true))));
+    }
+
+    #[test]
+    fn transport_start_failure_is_uncertain_until_resynchronized() {
+        struct FakeOperation;
+
+        let mut gate = TransportGate::<String, FakeOperation>::default();
+        let stop = AtomicBool::new(false);
+        let outcome = gate.dispatch(
+            "session".into(),
+            &stop,
+            || Err::<FakeOperation, _>("start failed"),
+            |_| Ok(true),
+        );
+        assert!(
+            !matches!(outcome, TransportDispatch::Completed(_)),
+            "a start error must not be treated as proof of no dispatch"
+        );
+        let blocked = gate.dispatch(
+            "session".into(),
+            &stop,
+            || Ok::<_, &str>(FakeOperation),
+            |_| Ok(true),
+        );
+        assert!(matches!(blocked, TransportDispatch::Blocked));
+        assert_eq!(
+            gate.resynchronize(|_| true, |_| true),
+            Some("session".into())
+        );
+    }
+
+    #[test]
+    fn lyric_mailbox_close_wakes_a_waiting_thread() {
+        let mailbox = Arc::new(LyricMailbox::new(Arc::new(AtomicBool::new(false))));
+        let worker_mailbox = mailbox.clone();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut slot = worker_mailbox.request.lock().unwrap();
+            waiting_tx.send(()).unwrap();
+            while slot.is_none() && !worker_mailbox.stop.load(Ordering::Acquire) {
+                slot = worker_mailbox.wake.wait(slot).unwrap();
+            }
+            done_tx.send(()).unwrap();
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        // Taking the mutex after the worker's handshake proves it has entered
+        // the condition-variable wait and released the mutex.
+        let slot = mailbox.request.lock().unwrap();
+        mailbox.close();
+        drop(slot);
+        done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn lyric_worker_drop_stops_and_joins() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let exited = Arc::new(AtomicBool::new(false));
+        let worker_exited = exited.clone();
+        let worker = LyricWorker::new(stop, move |mailbox| {
+            started_tx.send(()).unwrap();
+            while !mailbox.stop.load(Ordering::Acquire) {
+                std::thread::park();
+            }
+            worker_exited.store(true, Ordering::Release);
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        drop(worker);
+        assert!(exited.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn worker_drop_is_nonblocking_and_worker_finishes_in_background() {
+        let release = Arc::new(AtomicBool::new(false));
+        let released_after_drop = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        let worker_release = release.clone();
+        let mut worker = WorkerHandle::default();
+        worker
+            .spawn("gated-worker", move || {
+                started_tx.send(()).unwrap();
+                while !worker_release.load(Ordering::Acquire) {
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                finished_tx.send(()).unwrap();
+            })
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let watchdog_release = release.clone();
+        let watchdog_after_drop = released_after_drop.clone();
+        let watchdog = std::thread::spawn(move || {
+            let after_drop = dropped_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            watchdog_after_drop.store(after_drop, Ordering::Release);
+            watchdog_release.store(true, Ordering::Release);
+        });
+        drop(worker);
+        let _ = dropped_tx.send(());
+        finished_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        watchdog.join().unwrap();
+        assert!(
+            released_after_drop.load(Ordering::Acquire),
+            "dropping the handle waited for the gated worker instead of a background reaper"
         );
     }
 }

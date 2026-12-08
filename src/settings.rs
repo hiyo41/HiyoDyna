@@ -292,30 +292,29 @@ impl Settings {
         }
     }
 
-    pub fn save(&self) {
-        if let Some(path) = config_path() {
-            self.save_to(&path);
-        }
+    pub fn save(&self) -> std::io::Result<()> {
+        let Some(path) = config_path() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "APPDATA is unavailable; cannot locate the settings file",
+            ));
+        };
+        self.save_to(&path)
     }
 
-    fn save_to(&self, path: &std::path::Path) {
-        if let Some(parent) = path.parent()
-            && let Err(error) = fs::create_dir_all(parent)
-        {
-            eprintln!("HiyoDyna could not create {}: {error}", parent.display());
-            return;
+    fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
         }
         // Write through a temp file and rename, so a concurrent load on the
         // update thread can never read a half-written settings file.
         let temp = path.with_extension("ini.tmp");
-        if let Err(error) = fs::write(&temp, self.serialize()) {
-            eprintln!("HiyoDyna could not write {}: {error}", temp.display());
-            return;
-        }
+        fs::write(&temp, self.serialize())?;
         if let Err(error) = fs::rename(&temp, path) {
-            eprintln!("HiyoDyna could not replace {}: {error}", path.display());
             let _ = fs::remove_file(&temp);
+            return Err(error);
         }
+        Ok(())
     }
 }
 
@@ -460,7 +459,7 @@ mod tests {
     fn settings_round_trip_through_a_file() {
         let path = temp_dir("round-trip").join("settings.ini");
         let settings = super::Settings::parse("compact_lyrics=off\nlanguage=vi\nshow_seconds=on\n");
-        settings.save_to(&path);
+        settings.save_to(&path).unwrap();
         let loaded = super::Settings::load_from(&path, super::UpdateChannel::Build);
         assert_eq!(loaded.serialize(), settings.serialize());
     }
@@ -555,6 +554,24 @@ mod tests {
     }
     use super::{AccentPreset, BouncePreset, MotionPreset, Settings, UpdateChannel};
     use crate::clock::ClockFormat;
+
+    static APP_DATA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct RestoreAppData(Option<std::ffi::OsString>);
+    impl Drop for RestoreAppData {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => unsafe { std::env::set_var("APPDATA", value) },
+                None => unsafe { std::env::remove_var("APPDATA") },
+            }
+        }
+    }
+
+    fn lock_app_data() -> std::sync::MutexGuard<'static, ()> {
+        APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     #[test]
     fn defaults_are_normal_medium_soft_flush_and_24_hour() {
@@ -723,6 +740,64 @@ mod tests {
             super::default_update_channel_from(false),
             UpdateChannel::Stable
         );
+    }
+
+    #[test]
+    fn save_failures_are_reported_and_preserve_previous_settings() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _lock = lock_app_data();
+        let root = std::env::temp_dir().join(format!("hiyodyna-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _restore = RestoreAppData(std::env::var_os("APPDATA"));
+
+        let temp_app_data = root.join("temp-write");
+        let temp_settings = temp_app_data.join("HiyoDyna");
+        std::fs::create_dir_all(temp_settings.join("settings.ini.tmp")).unwrap();
+        std::fs::write(temp_settings.join("settings.ini"), b"clock=12\n").unwrap();
+        unsafe { std::env::set_var("APPDATA", &temp_app_data) };
+        let temp_result = Settings::default().save();
+
+        let rename_app_data = root.join("rename");
+        let rename_settings = rename_app_data.join("HiyoDyna");
+        std::fs::create_dir_all(&rename_settings).unwrap();
+        let settings_path = rename_settings.join("settings.ini");
+        std::fs::write(&settings_path, b"clock=12\n").unwrap();
+        // Sharing reads but not deletion reliably blocks replacement on Windows.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&settings_path)
+            .unwrap();
+        unsafe { std::env::set_var("APPDATA", &rename_app_data) };
+        let rename_result = Settings::default().save();
+
+        assert!(
+            temp_result.is_err() && rename_result.is_err(),
+            "temp write: {temp_result:?}; rename: {rename_result:?}"
+        );
+        assert_eq!(
+            std::fs::read(temp_settings.join("settings.ini")).unwrap(),
+            b"clock=12\n"
+        );
+        assert_eq!(std::fs::read(&settings_path).unwrap(), b"clock=12\n");
+        assert!(!rename_settings.join("settings.ini.tmp").exists());
+        drop(lock);
+        drop(_restore);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn save_without_a_configuration_location_is_an_error() {
+        let _lock = lock_app_data();
+        let _restore = RestoreAppData(std::env::var_os("APPDATA"));
+        unsafe { std::env::remove_var("APPDATA") };
+
+        let error = Settings::default()
+            .save()
+            .expect_err("a missing configuration location must not report success");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("APPDATA"), "{error}");
     }
 
     #[test]

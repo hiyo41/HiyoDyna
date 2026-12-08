@@ -11,17 +11,19 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 roxmltree = "0.21"
+unicode-normalization = "0.1"
+unicode-segmentation = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-core = "0.62"
-windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Media_Control", "Storage_Streams", "Win32_System_WinRT", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }
+windows-core = { version = "0.101.0", git = "https://github.com/microsoft/windows-rs", rev = "8e8f5cb9ad851aaa33c988c00a6c025e93f5fc39" }
+windows = { version = "0.101.0", git = "https://github.com/microsoft/windows-rs", rev = "8e8f5cb9ad851aaa33c988c00a6c025e93f5fc39", features = ["Foundation", "Foundation_Collections", "Media_Control", "Storage_Streams", "Win32_System_WinRT", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }
 # Media async operations are awaited with a deadline, which needs the
 # IAsyncOperation/AsyncStatus surface from this crate (already in the tree
 # through the windows dependency; the version stays locked in Cargo.lock).
-windows-future = "0.3.2"
-windows-sys = { version = "0.61.2", features = [
+windows-future = { version = "0.101.0", git = "https://github.com/microsoft/windows-rs", rev = "8e8f5cb9ad851aaa33c988c00a6c025e93f5fc39" }
+windows-sys = { version = "0.101.0", git = "https://github.com/microsoft/windows-rs", rev = "8e8f5cb9ad851aaa33c988c00a6c025e93f5fc39", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",

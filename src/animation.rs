@@ -1,7 +1,6 @@
 use std::f32::consts::PI;
 #[cfg(not(test))]
 use std::sync::OnceLock;
-#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const EXPAND_DAMPING: f32 = 0.55;
@@ -16,7 +15,7 @@ const MAX_FRAME_DELTA_SECONDS: f32 = 0.1;
 const MAX_SUBSTEP_SECONDS: f32 = 1.0 / 240.0;
 
 #[cfg(not(test))]
-static REDUCED_MOTION: OnceLock<bool> = OnceLock::new();
+static REDUCED_MOTION: OnceLock<AtomicBool> = OnceLock::new();
 
 #[cfg(test)]
 thread_local! {
@@ -29,6 +28,22 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn force_reduced_motion(enabled: bool) {
     REDUCED_MOTION_OVERRIDE.with(|flag| flag.store(enabled, Ordering::Release));
+}
+
+fn system_reduced_motion() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut enabled = 0_i32;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        )
+    };
+    ok != 0 && enabled == 0
 }
 
 /// The Windows "Show animations" accessibility preference
@@ -45,22 +60,22 @@ pub(crate) fn reduced_motion() -> bool {
     }
     #[cfg(not(test))]
     {
-        *REDUCED_MOTION.get_or_init(|| {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
-            };
-            let mut enabled = 0_i32;
-            let ok = unsafe {
-                SystemParametersInfoW(
-                    SPI_GETCLIENTAREAANIMATION,
-                    0,
-                    (&mut enabled as *mut i32).cast(),
-                    0,
-                )
-            };
-            ok != 0 && enabled == 0
-        })
+        REDUCED_MOTION
+            .get_or_init(|| AtomicBool::new(system_reduced_motion()))
+            .load(Ordering::Acquire)
     }
+}
+
+/// Re-reads the OS preference after WM_SETTINGCHANGE instead of retaining the
+/// process-lifetime value from startup.
+pub(crate) fn refresh_reduced_motion() {
+    let reduced = system_reduced_motion();
+    #[cfg(not(test))]
+    REDUCED_MOTION
+        .get_or_init(|| AtomicBool::new(reduced))
+        .store(reduced, Ordering::Release);
+    #[cfg(test)]
+    force_reduced_motion(reduced);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

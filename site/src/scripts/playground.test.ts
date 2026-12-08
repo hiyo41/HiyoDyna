@@ -4,6 +4,40 @@ import { DEFAULT_SETTINGS } from '../lib/settings';
 import { getIsland } from './island';
 import { applySetting, initPlayground } from './playground';
 
+type MotionListener = (event: MediaQueryListEvent) => void;
+
+function mockMotionPreference() {
+  let matches = false;
+  const listeners = new Set<MotionListener>();
+  const query = {
+    get matches() { return matches; },
+    media: '(prefers-reduced-motion: reduce)',
+    addEventListener: (_type: string, listener: MotionListener) => listeners.add(listener),
+    removeEventListener: (_type: string, listener: MotionListener) => listeners.delete(listener),
+    addListener: (listener: MotionListener) => listeners.add(listener),
+    removeListener: (listener: MotionListener) => listeners.delete(listener),
+  } as unknown as MediaQueryList;
+  vi.spyOn(window, 'matchMedia').mockReturnValue(query);
+  return {
+    set(value: boolean) {
+      matches = value;
+      const event = { matches, media: query.media } as MediaQueryListEvent;
+      listeners.forEach((listener) => listener(event));
+    },
+  };
+}
+
+afterEach(() => {
+  getIsland('playground')?.destroy();
+  vi.restoreAllMocks();
+  document.body.innerHTML = '';
+});
+  afterEach(() => {
+    getIsland('playground')?.destroy();
+    vi.restoreAllMocks();
+    document.body.innerHTML = '';
+  });
+
 describe('applySetting', () => {
   it('applies every control', () => {
     let settings = applySetting(DEFAULT_SETTINGS, 'motion', 'fast');
@@ -102,5 +136,22 @@ describe('playground clock controls', () => {
     expect(root.dataset.compactLyrics).toBe('false');
     expect(root.querySelector('[data-time-compact]')?.textContent).toBe('13:04');
     expect(DEFAULT_SETTINGS.compactLyrics).toBe(true);
+  });
+});
+
+describe('reduced-motion preference', () => {
+  it('updates the playground note when the media query changes', () => {
+    const motion = mockMotionPreference();
+    document.body.innerHTML = `
+      <div data-island="playground"><button class="island__button" type="button"></button></div>
+      <form data-settings-form></form>
+      <p data-reduced-note hidden>Reduced motion is enabled.</p>`;
+    initPlayground();
+    const note = document.querySelector<HTMLParagraphElement>('[data-reduced-note]')!;
+    expect(note.hidden).toBe(true);
+
+    motion.set(true);
+
+    expect(note.hidden).toBe(false);
   });
 });
