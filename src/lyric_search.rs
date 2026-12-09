@@ -1904,6 +1904,24 @@ mod native {
                     })
                     .unwrap_or(null_mut()) as isize
                 }
+                WM_CTLCOLORBTN => {
+                    let dc = wparam as HDC;
+                    // Owner-drawn buttons supply their own pixels; the default
+                    // light button brush would otherwise show through until
+                    // WM_DRAWITEM paints (visible after the window changes).
+                    let search = GetDlgCtrlID(lparam as HWND) == SEARCH;
+                    let color = if search { SURFACE } else { BACKGROUND };
+                    SetBkColor(dc, crate::theme::colorref(color));
+                    SetTextColor(dc, crate::theme::colorref(crate::theme::TEXT));
+                    access(hwnd, |state| {
+                        if search {
+                            state.field_brush
+                        } else {
+                            state.brush
+                        }
+                    })
+                    .unwrap_or(null_mut()) as isize
+                }
                 WM_PAINT => {
                     let mut ps = PAINTSTRUCT::default();
                     let dc = BeginPaint(hwnd, &mut ps);
@@ -2594,6 +2612,7 @@ mod native {
                     (WM_CTLCOLOREDIT, theme::TEXT, theme::SURFACE),
                     (WM_CTLCOLORSTATIC, theme::MUTED, theme::BG),
                     (WM_CTLCOLORLISTBOX, theme::MUTED, theme::BG),
+                    (WM_CTLCOLORBTN, theme::TEXT, theme::BG),
                 ] {
                     // Color messages only need a memory DC; no search window or media target is opened.
                     proc(null_mut(), message, raster.dc as usize, 0);
