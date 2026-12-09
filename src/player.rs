@@ -281,10 +281,15 @@ impl Player {
     /// so the wheel that opened Music can always close it again.
     pub fn wheel_at(&mut self, down: bool, control: bool) {
         if self.music && !self.source_picker {
-            let moved = self.browse_lines(down);
-            if !moved && !down && !control {
+            // A plain up notch leaves the lyrics immediately. Walking back to
+            // the first line one notch at a time made returning to the clock
+            // take as many notches as the user had scrolled. Ctrl+wheel stays
+            // explicit line-by-line browsing.
+            if !down && !control {
                 self.select_page(false);
+                return;
             }
+            self.browse_lines(down);
         } else {
             self.wheel(down, control);
         }
@@ -2038,21 +2043,16 @@ mod tests {
             "the last lyric line clamps instead of leaving Music"
         );
         assert_eq!(player.browse, Some(1));
-        player.wheel_at(false, false);
-        assert!(
-            player.music,
-            "browsing back inside the lyrics must stay on Music"
-        );
-        assert_eq!(player.browse, Some(0));
         player.wheel_at(false, true);
         assert!(
             player.music,
             "Ctrl+wheel is explicit browsing and must not switch pages"
         );
+        assert_eq!(player.browse, Some(0));
         player.wheel_at(false, false);
         assert!(
             !player.music,
-            "an up notch above the first line must scroll back to the Clock page"
+            "a plain up notch returns to the Clock page immediately"
         );
     }
 
