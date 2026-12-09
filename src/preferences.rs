@@ -481,9 +481,11 @@ struct ButtonRaster {
 }
 
 fn button_raster(state: &mut State, item: &DRAWITEMSTRUCT, enabled: bool) -> std::sync::Arc<[u8]> {
-    let control = state
-        .controls
-        .get((item.CtlID as usize).saturating_sub(100));
+    // Only real setting controls live at CtlID >= 100; the footer buttons use
+    // low ids and must not borrow the first control's flags.
+    let control = (item.CtlID as usize)
+        .checked_sub(100)
+        .and_then(|index| state.controls.get(index));
     let (label, selected) = match item.CtlID {
         1 => (
             tr(if state.about {
@@ -2506,6 +2508,15 @@ unsafe extern "system" fn proc(
                     },
                 );
                 0
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                let dc = wparam as HDC;
+                // Child controls would otherwise erase with the default light
+                // system brushes before their dark owner-draw content arrives.
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetBkColor(dc, crate::theme::colorref(crate::theme::BG));
+                SetTextColor(dc, crate::theme::colorref(crate::theme::TEXT));
+                GetStockObject(NULL_BRUSH) as isize
             }
             WM_ERASEBKGND => 1,
             WM_PAINT => {
