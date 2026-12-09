@@ -1316,6 +1316,7 @@ pub(crate) fn show(
                     SW_SHOW
                 },
             );
+            crate::window_chrome::maximize(existing);
             SetForegroundWindow(existing);
             return Ok(());
         }
@@ -1477,6 +1478,9 @@ pub(crate) fn show(
             UnregisterClassW(class_name.as_ptr(), instance);
             return Err(error);
         }
+        // Settings opens maximized; the restore target is the popup rectangle
+        // placed next to the cursor above.
+        crate::window_chrome::maximize(hwnd);
         refresh_local(hwnd, state);
         ShowWindow(hwnd, SW_SHOW);
         SetTimer(hwnd, UPDATE_POLL, 100, None);
@@ -5255,6 +5259,9 @@ pub(crate) mod tests {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Popup;
             let state = &(*ptr).state;
             let scale = state.borrow().scale;
+            // Settings opens maximized; restore it so the interactive
+            // expand/restore checks start from the popup rectangle.
+            SendMessageW(hwnd, WM_COMMAND, crate::window_chrome::MAXIMIZE as usize, 0);
             SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -5281,9 +5288,6 @@ pub(crate) mod tests {
             assert_eq!(hit(2.0, 2.0), HTTOPLEFT as isize);
             assert_eq!(hit(420.0 - 28.0, 28.0), HTCLIENT as isize);
             SendMessageW(hwnd, WM_SYSCOMMAND, SC_MAXIMIZE as usize, 0);
-            for _ in 0..160 {
-                SendMessageW(hwnd, WM_TIMER, 0x4953, 0);
-            }
             assert_eq!(IsZoomed(hwnd), 0, "Island expansion is work-area bounded");
             assert!(!GetDlgItem(hwnd, crate::window_chrome::MINIMIZE).is_null());
             assert_eq!(
@@ -5322,9 +5326,6 @@ pub(crate) mod tests {
                 monitor.rcWork.bottom
             );
             SendMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
-            for _ in 0..160 {
-                SendMessageW(hwnd, WM_TIMER, 0x4953, 0);
-            }
             assert_eq!(IsZoomed(hwnd), 0);
             SendMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
             assert_ne!(IsIconic(hwnd), 0, "Settings must support minimizing");
@@ -5344,18 +5345,12 @@ pub(crate) mod tests {
                 assert_eq!(GetFocus(), focus);
                 assert_eq!(state.borrow().scroll, scroll);
                 SendMessageW(hwnd, WM_COMMAND, crate::window_chrome::MAXIMIZE as usize, 0);
-                for _ in 0..160 {
-                    SendMessageW(hwnd, WM_TIMER, 0x4953, 0);
-                }
                 assert_eq!(GetFocus(), focus);
                 save_settings_surface(
                     hwnd,
                     &dir.join(format!("settings-island-wide-{}.png", language.as_str())),
                 );
                 SendMessageW(hwnd, WM_COMMAND, crate::window_chrome::MAXIMIZE as usize, 0);
-                for _ in 0..160 {
-                    SendMessageW(hwnd, WM_TIMER, 0x4953, 0);
-                }
                 let mut title = [0; 128];
                 let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
                 assert_eq!(

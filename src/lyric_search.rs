@@ -2644,9 +2644,6 @@ mod native {
                 );
                 for _ in 0..2 {
                     SendMessageW(hwnd, WM_COMMAND, crate::window_chrome::MAXIMIZE as usize, 0);
-                    for _ in 0..160 {
-                        SendMessageW(hwnd, WM_TIMER, 0x4953, 0);
-                    }
                     assert_eq!(GetDlgItem(hwnd, TITLE), edit);
                     let mut text = [0u16; 128];
                     let len = GetWindowTextW(edit, text.as_mut_ptr(), text.len() as i32);
