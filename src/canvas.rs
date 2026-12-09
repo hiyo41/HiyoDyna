@@ -217,6 +217,8 @@ impl<'a> Canvas<'a> {
             return;
         }
         let width = (right - left) as usize;
+        // One division per call instead of one per covered pixel.
+        let alpha_scale = self.opacity / 255.0;
         for y in top..bottom {
             let source = ((y - start_y) as u32 * mask.width + (left - start_x) as u32) as usize;
             let destination = (y as usize * self.size.0 as usize + left as usize) * 4;
@@ -228,7 +230,7 @@ impl<'a> Canvas<'a> {
                 .zip(&mask.coverage[source..source + width])
             {
                 if coverage != 0 {
-                    blend_pixel(pixel, color, coverage as f32 / 255.0 * self.opacity);
+                    blend_pixel(pixel, color, coverage as f32 * alpha_scale);
                 }
             }
         }
