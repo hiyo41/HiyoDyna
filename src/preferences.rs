@@ -2523,9 +2523,6 @@ unsafe extern "system" fn proc(
                 GetStockObject(NULL_BRUSH) as isize
             }
             WM_ERASEBKGND => 1,
-            // The whole frame is client area; discard the native non-client
-            // paint that would otherwise draw a light edge while inactive.
-            WM_NCPAINT => 0,
             WM_PAINT => {
                 let started = trace_start();
                 let mut ps = PAINTSTRUCT::default();

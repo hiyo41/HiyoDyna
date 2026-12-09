@@ -444,9 +444,16 @@ mod native {
                 }
                 // The frame is fully custom: never let the native non-client
                 // paint run, or an inactive window shows a white edge on
-                // Windows 10 despite WM_NCCALCSIZE returning zero.
-                WM_NCACTIVATE => 1,
-                WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => 0,
+                // Windows 10 despite WM_NCCALCSIZE returning zero. While
+                // minimized the message still goes to the default proc.
+                WM_NCACTIVATE => {
+                    if IsIconic(hwnd) != 0 {
+                        DefSubclassProc(hwnd, message, wparam, lparam)
+                    } else {
+                        1
+                    }
+                }
+                WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => 0,
                 WM_SYSCOMMAND if (wparam as u32 & 0xfff0) == SC_RESTORE && IsIconic(hwnd) != 0 => {
                     DefSubclassProc(hwnd, message, wparam, lparam)
                 }
