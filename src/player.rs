@@ -131,6 +131,9 @@ impl Player {
     pub fn in_lyrics(&self, y: f32) -> bool {
         y >= self.lyrics_top() && y < self.height - 49.0
     }
+    pub fn lyrics_hit(&self, x: f32, y: f32, left: f32, width: f32) -> bool {
+        self.music && self.lyric_viewport(left, width).contains(x, y)
+    }
     fn search_rect(&self, left: f32, width: f32) -> Rect {
         Rect::new(left + width - 128.0, self.height - 37.0, 100.0, 24.0)
     }
@@ -275,18 +278,19 @@ impl Player {
                 .saturating_sub(self.source_capacity()),
         );
     }
-    /// Routes a pointer wheel over the expanded music page to lyric browsing.
-    /// The whole page scrolls lyrics; only the source picker keeps its own
-    /// scrolling. An exhausted lyric viewport stays put: scrolling past the
-    /// first line must not replace the lyrics with the Clock page. Only an
-    /// empty Music page still falls back to Clock on an up notch.
-    pub fn wheel_at(&mut self, down: bool, control: bool) {
-        if self.music && !self.source_picker {
-            let browsed = self.browse_lines(down);
-            let lines = self.snapshot.lyrics.as_ref().map_or(0, |l| l.lines.len());
-            if !browsed && !down && !control && lines == 0 {
-                self.select_page(false);
-            }
+    /// Routes a pointer wheel over the expanded music page. Inside the lyric
+    /// viewport it browses lines and clamps at either end; outside it keeps
+    /// normal page navigation, so an up notch over the card, transport or
+    /// margins returns to the Clock page. Ctrl+wheel is explicit browsing from
+    /// anywhere. An empty Music page never swallows the way back to Clock.
+    pub fn wheel_at(&mut self, down: bool, control: bool, over_lyrics: bool) {
+        let has_lines = self
+            .snapshot
+            .lyrics
+            .as_ref()
+            .is_some_and(|l| !l.lines.is_empty());
+        if self.music && !self.source_picker && (over_lyrics || control) && has_lines {
+            self.browse_lines(down);
         } else {
             self.wheel(down, control);
         }
@@ -2031,22 +2035,22 @@ mod tests {
         let mut player = player_at_gap(1.5);
         player.music = true;
         draw_test_player(&mut player, 500.0);
-        player.wheel_at(true, false);
+        player.wheel_at(true, false, true);
         assert!(player.music);
         assert_eq!(player.browse, Some(1));
-        player.wheel_at(true, false);
+        player.wheel_at(true, false, true);
         assert!(
             player.music,
             "the last lyric line clamps instead of leaving Music"
         );
         assert_eq!(player.browse, Some(1));
-        player.wheel_at(false, true);
+        player.wheel_at(false, true, true);
         assert!(
             player.music,
             "Ctrl+wheel is explicit browsing and must not switch pages"
         );
         assert_eq!(player.browse, Some(0));
-        player.wheel_at(false, false);
+        player.wheel_at(false, false, true);
         assert!(
             player.music,
             "an exhausted lyric viewport must not replace the lyrics with Clock"
@@ -2059,7 +2063,7 @@ mod tests {
         let mut player = player_at_gap(1.5);
         player.music = true;
         player.snapshot.lyrics = None;
-        player.wheel_at(false, false);
+        player.wheel_at(false, false, true);
         assert!(
             !player.music,
             "an empty music page must not swallow the way back to Clock"
@@ -2067,37 +2071,38 @@ mod tests {
     }
 
     #[test]
-    fn pointer_wheel_anywhere_on_the_music_page_browses_lyrics() {
-        // A notch that lands on the card, a margin, the progress bar, or the
-        // footer must scroll the lyrics instead of replacing the player with
-        // the clock. The old viewport-only routing made scrolling depend on a
-        // few pixels of pointer position and on the spring's current width.
-        for (x, y) in [
-            (23.0, 330.0),
-            (396.0, 330.0),
-            (100.0, 100.0),
-            (100.0, 451.0),
-        ] {
-            let mut player = player_at_gap(1.5);
-            player.music = true;
-            draw_test_player(&mut player, 500.0);
-            player.wheel_at(true, false);
-            assert!(player.music, "wheel at ({x}, {y}) must keep Music");
-            assert!(player.browse.is_some());
-        }
+    fn pointer_wheel_routes_by_lyric_viewport_instead_of_the_whole_page() {
+        let mut player = player_at_gap(1.5);
+        player.music = true;
+        draw_test_player(&mut player, 500.0);
+        let viewport = player.lyric_viewport(0.0, 420.0);
+        let (x, y) = (viewport.x + viewport.w * 0.5, viewport.y + viewport.h * 0.5);
+        assert!(player.lyrics_hit(x, y, 0.0, 420.0));
+        player.wheel_at(true, false, true);
+        assert!(player.music, "a notch inside the lyrics must keep Music");
+        assert!(player.browse.is_some());
+        // Outside the viewport (track card, transport, margins) the wheel is
+        // page navigation again, so an up notch returns to Clock.
+        let outside_y = viewport.y - 8.0;
+        assert!(!player.lyrics_hit(x, outside_y, 0.0, 420.0));
+        player.wheel_at(false, false, false);
+        assert!(
+            !player.music,
+            "the wheel outside the lyrics must reach the pages"
+        );
     }
 
     #[test]
     fn pointer_wheel_keeps_control_and_source_picker_routing() {
         let mut player = player_at_gap(1.5);
         player.music = true;
-        player.wheel_at(true, true);
+        player.wheel_at(true, true, false);
         assert_eq!(player.browse, Some(1));
         player.source_picker = true;
         player.snapshot.sources = (0..30).map(|i| format!("Source {i}")).collect();
-        player.wheel_at(true, false);
+        player.wheel_at(true, false, true);
         assert_eq!(player.source_scroll, 1);
-        player.wheel_at(true, true);
+        player.wheel_at(true, true, true);
         assert_eq!(player.source_scroll, 1);
         assert!(player.music);
         assert_eq!(player.browse, Some(1));
@@ -2146,7 +2151,7 @@ mod tests {
         player.worker.set_test_snapshot(MediaSnapshot::default());
         player.refresh();
         player.update_selection(Instant::now(), 0);
-        player.wheel_at(false, false);
+        player.wheel_at(false, false, true);
         assert!(
             !player.music,
             "the empty music page must return to Clock on wheel-up"

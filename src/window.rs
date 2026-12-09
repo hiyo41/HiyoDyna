@@ -286,6 +286,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
     let mut last_hover_poll = Instant::now();
     let mut pending_wheel: i32 = 0;
     let mut pending_wheel_control = false;
+    let mut pending_wheel_over_lyrics = false;
     let mut pending_wheel_since = Instant::now();
     let mut animation_timer = AnimationTimer::new(hwnd);
     animation_timer.set_unlimited(settings.unlimited_fps)?;
@@ -638,17 +639,20 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     continue;
                 }
                 let control = message.wParam & 0x0008 != 0;
+                let over_lyrics =
+                    wheel_over_lyrics(hwnd, surface, &animation, scale, message.lParam);
                 let layout_ready = animation.current.progress() > 0.9
                     && (!surface.player.music
                         || animation.current.height >= 400.0_f32.min(animation.target.height));
                 if layout_ready {
                     for _ in 0..steps {
-                        surface.player.wheel_at(down, control);
+                        surface.player.wheel_at(down, control, over_lyrics);
                     }
                     // These notches are applied now; buffered ones must not be
                     // replayed later as a second, delayed scroll.
                     pending_wheel = 0;
                     pending_wheel_control = false;
+                    pending_wheel_over_lyrics = false;
                     animation.target = if surface.player.music {
                         player_shape(hwnd, scale)
                     } else {
@@ -665,6 +669,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     pending_wheel =
                         (pending_wheel + if down { notches } else { -notches }).clamp(-10, 10);
                     pending_wheel_control |= control;
+                    pending_wheel_over_lyrics |= over_lyrics;
                     pending_wheel_since = Instant::now();
                     animation.target = if surface.player.music {
                         player_shape(hwnd, scale)
@@ -1006,6 +1011,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                 {
                     pending_wheel = 0;
                     pending_wheel_control = false;
+                    pending_wheel_over_lyrics = false;
                 }
                 let wheel_ready = pending_wheel != 0
                     && animation.current.progress() > 0.9
@@ -1015,10 +1021,15 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     let down = pending_wheel > 0;
                     let steps = pending_wheel.unsigned_abs().min(10);
                     for _ in 0..steps {
-                        surface.player.wheel_at(down, pending_wheel_control);
+                        surface.player.wheel_at(
+                            down,
+                            pending_wheel_control,
+                            pending_wheel_over_lyrics,
+                        );
                     }
                     pending_wheel = 0;
                     pending_wheel_control = false;
+                    pending_wheel_over_lyrics = false;
                     animation.target = if surface.player.music {
                         player_shape(hwnd, scale)
                     } else {
@@ -2321,6 +2332,31 @@ fn mouse_position(lparam: LPARAM) -> (f32, f32) {
     let x = (packed as u16 as i16) as f32;
     let y = ((packed >> 16) as u16 as i16) as f32;
     (x, y)
+}
+
+/// WM_MOUSEWHEEL carries screen coordinates; the lyric viewport is client
+/// space, so decode and convert before hit-testing.
+fn wheel_over_lyrics(
+    hwnd: HWND,
+    surface: &Surface,
+    animation: &Animation,
+    scale: f32,
+    lparam: LPARAM,
+) -> bool {
+    let (x, y) = mouse_position(lparam);
+    let mut point = POINT {
+        x: x as i32,
+        y: y as i32,
+    };
+    // SAFETY: hwnd is the live window that received the wheel message.
+    unsafe { ScreenToClient(hwnd, &mut point) };
+    let left = (surface.logical_width() - animation.current.width) * 0.5;
+    surface.player.lyrics_hit(
+        point.x as f32 / scale,
+        point.y as f32 / scale,
+        left,
+        animation.current.width,
+    )
 }
 
 fn page_hit_any(x: f32, y: f32, left: f32, width: f32, animation: &Animation) -> Option<bool> {
@@ -4112,7 +4148,7 @@ mod tests {
                 true
             ));
             surface.player.music = true;
-            surface.player.wheel_at(true, false);
+            surface.player.wheel_at(true, false, true);
             assert!(surface.player.music && surface.player.browse.is_some());
         }
     }
