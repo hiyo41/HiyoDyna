@@ -66,6 +66,9 @@ mod native {
     pub(crate) const CLOSE: i32 = 0x7f12;
     const SUBCLASS: usize = 0x4844;
     const SET_ACCENT: u32 = WM_APP + 46;
+    // Undocumented messages UxTheme sends to paint the native caption/frame.
+    const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+    const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
 
     #[derive(Default)]
     struct Motion {
@@ -439,6 +442,11 @@ mod native {
                     arrange(hwnd, chrome);
                     DefSubclassProc(hwnd, message, wparam, lparam)
                 }
+                // The frame is fully custom: never let the native non-client
+                // paint run, or an inactive window shows a white edge on
+                // Windows 10 despite WM_NCCALCSIZE returning zero.
+                WM_NCACTIVATE => 1,
+                WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => 0,
                 WM_SYSCOMMAND if (wparam as u32 & 0xfff0) == SC_RESTORE && IsIconic(hwnd) != 0 => {
                     DefSubclassProc(hwnd, message, wparam, lparam)
                 }
@@ -601,6 +609,11 @@ mod tests {
                 IsIconic(window.0),
                 0,
                 "Restore must unminimize the tool window"
+            );
+            assert_eq!(
+                SendMessageW(window.0, WM_NCACTIVATE, 0, 0),
+                1,
+                "deactivation must not repaint a native non-client frame"
             );
             let property: Vec<u16> = "HiyoDynaExpanded\0".encode_utf16().collect();
             assert!(
