@@ -207,6 +207,10 @@ mod native {
                 if !button.is_null() {
                     SetWindowTextW(button, wide(tr(name)).as_ptr());
                     InvalidateRect(button, null(), 0);
+                    // Owner-draw buttons paint through the parent's WM_DRAWITEM;
+                    // posted paint messages are starved by frame messages, so
+                    // the button would otherwise stay at its default light face.
+                    UpdateWindow(button);
                 }
             }
         }
