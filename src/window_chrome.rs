@@ -237,7 +237,9 @@ mod native {
             }
             let mut window = RECT::default();
             GetWindowRect(hwnd, &mut window);
-            let region = if IsZoomed(hwnd) != 0 {
+            // An expanded window fills the work area; clipping it with a
+            // rounded region would cut the screen corners, so it goes without.
+            let region = if expanded(hwnd) {
                 null_mut()
             } else {
                 CreateRoundRectRgn(
@@ -341,7 +343,7 @@ mod native {
                         rect.right as f32 / scale,
                         rect.bottom as f32 / scale,
                         chrome.resizable,
-                        IsZoomed(hwnd) != 0,
+                        expanded(hwnd),
                         !child.is_null() && child != hwnd,
                     ) {
                         Hit::Client => HTCLIENT,
@@ -508,7 +510,6 @@ mod native {
             let mut current = RECT::default();
             GetWindowRect(hwnd, &mut current);
             let work = crate::island_surface::work_area(current);
-            let scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
             let to = {
                 let mut motion = chrome.motion.borrow_mut();
                 if motion.expanded {
@@ -531,19 +532,9 @@ mod native {
                         wide("HiyoDynaExpanded").as_ptr(),
                         std::ptr::dangling_mut(),
                     );
-                    let width = (920.0 * scale).round() as i32;
-                    let height = (760.0 * scale).round() as i32;
-                    let left = current.left + (current.right - current.left - width) / 2;
-                    let top = current.top;
-                    crate::island_surface::fit_rect(
-                        RECT {
-                            left,
-                            top,
-                            right: left + width,
-                            bottom: top + height,
-                        },
-                        work,
-                    )
+                    // Expanded means the full work area, matching a maximized
+                    // native window on the destination monitor.
+                    work
                 }
             };
             SetWindowPos(
