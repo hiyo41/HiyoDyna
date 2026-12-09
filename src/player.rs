@@ -277,19 +277,16 @@ impl Player {
     }
     /// Routes a pointer wheel over the expanded music page to lyric browsing.
     /// The whole page scrolls lyrics; only the source picker keeps its own
-    /// scrolling. Scrolling up above the first line returns to the Clock page,
-    /// so the wheel that opened Music can always close it again.
+    /// scrolling. An exhausted lyric viewport stays put: scrolling past the
+    /// first line must not replace the lyrics with the Clock page. Only an
+    /// empty Music page still falls back to Clock on an up notch.
     pub fn wheel_at(&mut self, down: bool, control: bool) {
         if self.music && !self.source_picker {
-            // A plain up notch leaves the lyrics immediately. Walking back to
-            // the first line one notch at a time made returning to the clock
-            // take as many notches as the user had scrolled. Ctrl+wheel stays
-            // explicit line-by-line browsing.
-            if !down && !control {
+            let browsed = self.browse_lines(down);
+            let lines = self.snapshot.lyrics.as_ref().map_or(0, |l| l.lines.len());
+            if !browsed && !down && !control && lines == 0 {
                 self.select_page(false);
-                return;
             }
-            self.browse_lines(down);
         } else {
             self.wheel(down, control);
         }
@@ -2030,7 +2027,7 @@ mod tests {
     }
 
     #[test]
-    fn pointer_wheel_clamps_at_the_last_line_and_returns_up_to_the_clock() {
+    fn pointer_wheel_clamps_at_the_last_line_and_stays_on_the_exhausted_scroll() {
         let mut player = player_at_gap(1.5);
         player.music = true;
         draw_test_player(&mut player, 500.0);
@@ -2051,9 +2048,10 @@ mod tests {
         assert_eq!(player.browse, Some(0));
         player.wheel_at(false, false);
         assert!(
-            !player.music,
-            "a plain up notch returns to the Clock page immediately"
+            player.music,
+            "an exhausted lyric viewport must not replace the lyrics with Clock"
         );
+        assert_eq!(player.browse, Some(0));
     }
 
     #[test]
