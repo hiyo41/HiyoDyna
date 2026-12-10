@@ -14,45 +14,30 @@ Include the Windows version, steps to reproduce, expected and actual behavior, a
 
 ## Development
 
-Requirements and build commands are in the [README](README.md). Run `.\scripts\check.ps1` before committing; it runs formatting, Clippy, tests, and a locked build. CI runs the same Rust checks on Windows plus the site tests, type check, and build on Ubuntu.
+Requirements and build commands are in the [README](README.md). Run `.\scripts\check.ps1` before committing; it runs formatting, Clippy, tests, and a locked build. CI runs the Rust checks and workflow policy check on Windows, plus the site checks in [site/README.md](site/README.md) on Ubuntu.
 
-The app is Windows-only: Win32 + GDI, with no webview or JavaScript. Keep changes native and avoid new dependencies unless they are clearly justified.
+The app is Windows-only: native Win32 and Windows APIs with software rendering and GDI, no webview or JavaScript. It also uses Windows media sessions, HTTP for lyrics and updates, and UI Automation. Keep changes native and avoid new dependencies unless they are clearly justified.
 
 ## Website
 
-The landing page lives in `site/` and is built with Astro for GitHub Pages.
+The landing page lives in `site/` and is built with Astro for GitHub Pages. Development, tests, type check, and the deployed build are documented in [site/README.md](site/README.md); CI runs them on Ubuntu with `PAGES_BASE=/HiyoDyna`. The repository must have Pages enabled with Source = GitHub Actions before the first deploy.
 
-```powershell
-cd site
-npm ci
-npm run dev
-npm test
-npm run check
-$env:PAGES_BASE="/HiyoDyna"; npm run build
-node tests/check-build.mjs
-```
-
-Set `PAGES_BASE` to `/HiyoDyna` for the deployed build; omit it for local development. The repository must have Pages enabled with Source = GitHub Actions before the first deploy.
-
-Design context lives in `PRODUCT.md` and `DESIGN.md`. Run `npx impeccable install` locally for the design skill; the installer stays out of the repository.
+Design context lives in `PRODUCT.md` and `DESIGN.md`. Run `npx impeccable install` locally for the design tooling; only `.impeccable/config.json` is tracked, and runtime files are ignored.
 
 ## Code map
 
-| Path | Responsibility |
-| --- | --- |
-| `src/main.rs` | Module wiring and fatal-error dialog |
-| `src/window.rs` | Window creation, message loop, placement, animation timer, hover plumbing |
-| `src/animation.rs` | Spring animation, hover spring, and staged reveal |
-| `src/geometry.rs` | Continuous-corner rounded-rectangle geometry |
-| `src/render.rs` | Software rendering, shadow, background, hover glow |
-| `src/text.rs` | Bundled Inter loading, supersampled text masks, blending |
-| `src/clock.rs` | Local time snapshot and formatting |
-| `src/hover.rs` | Pointer checks and hover timing |
-| `src/settings.rs` | INI settings, accent, seconds, and presets |
-| `src/tray.rs` | Tray icon and context menus |
-| `src/tray_icon.rs` | Custom tray icon pixels and HICON lifecycle |
-| `src/autostart.rs` | HKCU Run-key autostart |
-| `scripts/` | Per-user setup and uninstaller |
+| Area | Modules | Responsibility |
+| --- | --- | --- |
+| Entry | `src/main.rs` | Module wiring, update-helper dispatch, and fatal-error dialog |
+| Island shell | `src/window.rs`, `src/animation.rs`, `src/geometry.rs`, `src/island_surface.rs` | Layered window and message loop, placement, spring states, continuous-corner geometry, work-area anchoring |
+| Island drawing | `src/canvas.rs`, `src/render.rs`, `src/text.rs`, `src/theme.rs`, `src/compact.rs`, `src/compact_glow.rs` | Software canvas, shadow/background/halo, Inter masks, palette, compact lyrics, and cover glow |
+| Clock and interaction | `src/clock.rs`, `src/hover.rs`, `src/presentation.rs`, `src/display.rs`, `src/fullscreen.rs`, `src/quick_menu.rs` | Time formatting, hover timing, page auto-selection, refresh pacing, fullscreen retract, and popup menus |
+| Player | `src/player.rs`, `src/media.rs` | Player drawing/input and Windows media sessions, artwork, seek, and transport |
+| Lyrics | `src/lyrics.rs`, `src/lyric_provider.rs`, `src/lyric_search.rs` | Timed lyric model and parsing, AMLL/LRCLIB/NetEase fetch and cache, and the Find lyrics window |
+| Settings | `src/settings.rs`, `src/preferences.rs`, `src/i18n.rs`, `src/hotkey.rs`, `src/autostart.rs` | INI model and presets, Settings window, EN/VI catalog, global shortcut, and Run-key autostart |
+| Native windows | `src/native_ui.rs`, `src/window_chrome.rs`, `src/dark_scrollbar.rs` | DIB surfaces and frame pumping, custom frame hit testing, and dark scrollbars |
+| System integration | `src/tray.rs`, `src/tray_icon.rs`, `src/accessibility.rs`, `src/update.rs`, `src/sha256.rs`, `src/net.rs` | Tray menu and icon, UI Automation, staged updater and helper, SHA-256, and bounded HTTP |
+| Scripts | `scripts/` | Per-user setup, uninstaller, and checks |
 
 ## Pull requests
 
@@ -64,7 +49,7 @@ Design context lives in `PRODUCT.md` and `DESIGN.md`. Run `npx impeccable instal
 ## For AI agents
 
 - Read [AGENTS.md](AGENTS.md) before changing code.
-- Run `.\scripts\check.ps1`; do not report success without its output.
+- Run `.\scripts\check.ps1` for Rust changes, or the checks in [site/README.md](site/README.md) for site changes; do not report success without their output.
 - Keep diffs minimal and preserve existing behavior unless the task asks otherwise.
 - Verify UI changes on Windows; never commit build output, local settings, or private notes.
 

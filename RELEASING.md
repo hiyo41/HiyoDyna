@@ -12,6 +12,8 @@ gh workflow run Release
 3. The workflow reads the version from `Cargo.toml`, builds the Windows x64 zip plus raw `HiyoDyna.exe` and `HiyoDyna.exe.sha256`, creates an official `v<version>-<run>` tag, and publishes an official release.
 4. Verify the release, its raw assets, and its changelog on the Releases page.
 
+Before the first official release, remove the pre-release caveats from `PRODUCT.md`, `README.md`, and `README_vn.md`, including the Stable fallback and the "Current downloads are pre-releases" line; Stable then follows official releases only.
+
 Every release runs the reusable CI workflow at the exact commit being built. Publication is skipped when those checks fail, and only the publish job has repository write permission.
 
 Pre-release notes list only the commits since the previous pre-release. Official notes list every commit since the previous official release, including changes already shipped in pre-release builds.

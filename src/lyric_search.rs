@@ -174,7 +174,7 @@ mod native {
     };
     use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     pub(crate) const MESSAGE: u32 = WM_APP + 43;
@@ -217,13 +217,13 @@ mod native {
         loading_since: Option<Instant>,
         loading_elapsed: f32,
         results_placement: Option<ResultsPlacement>,
-        results_surface: Option<native_ui::WindowSurface>,
         results_name: Option<ResultsName>,
         background: Option<((u32, u32), Vec<u8>)>,
         track: (String, String, String),
         status: String,
         status_source: String,
         status_count: Option<usize>,
+        status_error: Option<String>,
         brush: HBRUSH,
         field_brush: HBRUSH,
         accent: [u8; 3],
@@ -506,6 +506,7 @@ mod native {
             let Some((offset, previous)) = access(hwnd, |state| {
                 state.results_scroll.clamp(max);
                 if !state.results_scroll.moving() {
+                    state.frame_pump.set_scrolling(false);
                     if state.loading_since.is_none() {
                         state.frame_pump.stop();
                     }
@@ -539,36 +540,6 @@ mod native {
                 access(hwnd, |state| state.results_syncing = false);
                 native_ui::trace_ui("lyric_search", "reposition", started);
                 return;
-            }
-            let pending = GetUpdateRect(list, null_mut(), 0) != 0;
-            let delta = offset - previous.map_or(offset, |old| old.offset);
-            let mut reuse = moved && !geometry_changed && !pending && delta.abs() < height;
-            if reuse {
-                let dc = GetDC(list);
-                reuse = access(hwnd, |state| {
-                    let Some(surface) = state.results_surface.as_mut() else {
-                        return false;
-                    };
-                    if surface.resize(placement.width as u32, height as u32) {
-                        let top = previous
-                            .expect("geometry_changed is false, so a previous placement exists")
-                            .offset
-                            % row;
-                        surface.copy_from(
-                            dc,
-                            RECT {
-                                left: 0,
-                                top,
-                                right: placement.width,
-                                bottom: top + height,
-                            },
-                        )
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-                ReleaseDC(list, dc);
             }
             // Keep the native scrollbar for its standard accessibility provider,
             // but clip its nonclient strip beyond the viewport's right edge.
@@ -615,75 +586,29 @@ mod native {
                 state.results_placement = Some(placement);
             });
             if moved {
-                let visible = RECT {
-                    left: 0,
-                    top: remainder,
-                    right: placement.width,
-                    bottom: height + remainder,
-                };
-                if !reuse {
-                    InvalidateRect(list, &visible, 0);
-                    UpdateWindow(list);
-                } else {
-                    // Native LB_SETTOPINDEX can dirty the entire list. Preserve
-                    // the already drawn viewport and repaint only new pixels.
-                    ValidateRect(list, null());
-                    let dc = GetDC(list);
-                    let restored = access(hwnd, |state| {
-                        state.results_surface.as_ref().is_some_and(|surface| {
-                            surface.copy_to(
-                                dc,
-                                RECT {
-                                    left: 0,
-                                    top: delta.max(0),
-                                    right: placement.width,
-                                    bottom: height + delta.min(0),
-                                },
-                                0,
-                                remainder + (-delta).max(0),
-                            )
-                        })
-                    })
-                    .unwrap_or(false);
-                    ReleaseDC(list, dc);
-                    if !restored {
-                        InvalidateRect(list, &visible, 0);
-                        UpdateWindow(list);
-                        return;
-                    }
-                    if let Some(dirty) = exposed_scroll_strip(visible, delta) {
-                        InvalidateRect(list, &dirty, 0);
-                        UpdateWindow(list);
-                    }
-                }
+                // Repaint the scrolled rows natively. Reusing pixels captured
+                // from the list's window DC raced the listbox's own scroll and
+                // could leave stale rows or a blank band.
+                InvalidateRect(
+                    list,
+                    &RECT {
+                        left: 0,
+                        top: remainder,
+                        right: placement.width,
+                        bottom: height + remainder,
+                    },
+                    0,
+                );
+                UpdateWindow(list);
             }
         }
         native_ui::trace_ui("lyric_search", "reposition", started);
     }
 
-    fn exposed_scroll_strip(visible: RECT, delta: i32) -> Option<RECT> {
-        let height = (visible.bottom - visible.top).max(0);
-        if delta == 0 || height == 0 {
-            None
-        } else if delta >= height || delta <= -height {
-            Some(visible)
-        } else if delta > 0 {
-            Some(RECT {
-                top: visible.bottom - delta,
-                ..visible
-            })
-        } else {
-            Some(RECT {
-                bottom: visible.top - delta,
-                ..visible
-            })
-        }
-    }
-
     unsafe fn stop_results_timer(hwnd: HWND) {
-        native_ui::set_scroll_animating(false);
         unsafe {
             access(hwnd, |state| {
+                state.frame_pump.set_scrolling(false);
                 if state.loading_since.is_none() {
                     state.frame_pump.stop();
                 }
@@ -713,6 +638,7 @@ mod native {
                 }
             }
             if access(hwnd, |state| !state.results_scroll.moving()).unwrap_or(true) {
+                position_results(hwnd);
                 stop_results_timer(hwnd);
             }
         }
@@ -737,10 +663,11 @@ mod native {
             }
             let (changed, moving) = access(hwnd, |state| {
                 let changed = state.results_scroll.tick(now);
-                (changed, state.results_scroll.moving())
+                let moving = state.results_scroll.moving();
+                state.frame_pump.set_scrolling(moving);
+                (changed, moving)
             })
             .unwrap_or((false, false));
-            native_ui::set_scroll_animating(moving);
             // Wheel retargeting can already advance and settle SmoothScroll.
             // Apply its final offset before stopping, even if this tick is idle.
             if changed || !moving {
@@ -933,6 +860,10 @@ mod native {
         unsafe {
             let owner = owner as HWND;
             match message {
+                WM_NCDESTROY => {
+                    RemoveWindowSubclass(hwnd, Some(results_proc), 3);
+                    return DefSubclassProc(hwnd, message, wparam, lparam);
+                }
                 WM_PRINT => {
                     // This native scrollbar is clipped out of the live viewport.
                     // Printing its nonclient area resets the inherited DC clip
@@ -1067,15 +998,41 @@ mod native {
     }
 
     unsafe fn status(hwnd: HWND, source: &str, count: Option<usize>) {
-        let label = count.map_or_else(
-            || tr(source).to_owned(),
-            |count| crate::i18n::search_result_count(count, source.contains("providers could not")),
-        );
+        // SAFETY: the caller owns this dialog on its UI thread.
+        unsafe { status_with_error(hwnd, source, count, None, crate::i18n::resolved_language()) };
+    }
+
+    unsafe fn status_with_error(
+        hwnd: HWND,
+        source: &str,
+        count: Option<usize>,
+        error: Option<&str>,
+        language: crate::i18n::Language,
+    ) {
+        let label = if let Some(error) = error {
+            crate::i18n::format_copy_in(
+                language,
+                source,
+                &[("error", &crate::i18n::provider_error_in(language, error))],
+            )
+        } else {
+            count.map_or_else(
+                || crate::i18n::tr_in(language, source).to_owned(),
+                |count| {
+                    crate::i18n::search_result_count_in(
+                        language,
+                        count,
+                        source.contains("providers could not"),
+                    )
+                },
+            )
+        };
         unsafe {
             access(hwnd, |state| {
                 state.status = label.clone();
                 state.status_source = source.into();
                 state.status_count = count;
+                state.status_error = error.map(str::to_owned);
                 let busy = source.starts_with("Searching") || source.starts_with("Fetching");
                 if busy {
                     if state.loading_since.is_none() {
@@ -1187,9 +1144,24 @@ mod native {
         unsafe {
             let has_target =
                 access(hwnd, |state| !state.session.target.key.is_empty()).unwrap_or(false);
+            let apply = GetDlgItem(hwnd, APPLY);
+            let enabled = enabled && has_target;
+            if !enabled && GetFocus() == apply {
+                // Disabled controls cannot retain focus. Move it to the result
+                // list (or the title field) instead of leaving the dialog dead.
+                let list = results(hwnd);
+                let next = if SendMessageW(list, LB_GETCOUNT, 0, 0) > 0 {
+                    list
+                } else {
+                    GetDlgItem(hwnd, TITLE)
+                };
+                if !next.is_null() {
+                    SetFocus(next);
+                }
+            }
             windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
-                GetDlgItem(hwnd, APPLY),
-                i32::from(enabled && has_target),
+                apply,
+                i32::from(enabled),
             );
         }
     }
@@ -1381,11 +1353,15 @@ mod native {
     }
 
     fn candidate_label(result: &SearchResult) -> String {
+        candidate_label_in(result, crate::i18n::resolved_language())
+    }
+
+    fn candidate_label_in(result: &SearchResult, language: crate::i18n::Language) -> String {
         let duration = if result.duration.is_finite() && result.duration > 0.0 {
             let seconds = result.duration.round() as u64;
             format!("{}:{:02}", seconds / 60, seconds % 60)
         } else {
-            tr("unknown duration").into()
+            crate::i18n::tr_in(language, "unknown duration").into()
         };
         let album = if result.album.trim().is_empty() {
             String::new()
@@ -1399,7 +1375,7 @@ mod native {
             result.artist,
             album,
             result.source,
-            tr(&result.timing),
+            crate::i18n::tr_in(language, &result.timing),
             duration
         )
         .replace(['\r', '\n', '\t'], " ")
@@ -1471,23 +1447,30 @@ mod native {
                         eprintln!("Lyrics request failed: {error}");
                         // The specific reason (provider outage, no synchronized
                         // lyrics, cancelled query) tells the user what to try next.
-                        text(
+                        status_with_error(
                             hwnd,
-                            STATUS,
-                            &crate::i18n::format_copy(
-                                "Lyrics request failed: {error}",
-                                &[("error", &error)],
-                            ),
+                            "Lyrics request failed: {error}",
+                            None,
+                            Some(&error),
+                            crate::i18n::resolved_language(),
                         );
                     }
                     Event::Warning(warning) => {
                         let count = access(hwnd, |state| state.session.results.len()).unwrap_or(0);
                         eprintln!("Lyrics search incomplete: {warning}");
-                        status(
-                            hwnd,
-                            "{count} result(s); some providers could not be reached.",
-                            Some(count),
-                        );
+                        if count == 0 {
+                            text(
+                                hwnd,
+                                STATUS,
+                                "No synchronized lyrics found; search incomplete. Some providers are unavailable. Try again.",
+                            );
+                        } else {
+                            status(
+                                hwnd,
+                                "{count} result(s); some providers could not be reached.",
+                                Some(count),
+                            );
+                        }
                     }
                     Event::Selected(target, lyrics) => {
                         let owner = access(hwnd, |state| state.owner).unwrap_or(null_mut());
@@ -1550,7 +1533,7 @@ mod native {
             Self {
                 header: Rect::new(24.0, 0.0, content_width, 64.0),
                 // The metadata line overlaps the title buttons' vertical band.
-                track: Rect::new(24.0, 36.0, (content_width - 72.0).max(0.0), 22.0),
+                track: Rect::new(24.0, 36.0, (content_width - 104.0).max(0.0), 22.0),
                 search_card: Rect::new(24.0, 64.0, content_width, search_height),
                 results: Rect::new(
                     24.0,
@@ -1797,6 +1780,8 @@ mod native {
 
     unsafe fn set_font_scaled(hwnd: HWND, dpi_scale: f64) {
         unsafe {
+            let list = results(hwnd);
+            let old_row = SendMessageW(list, LB_GETITEMHEIGHT, 0, 0).max(1) as f32;
             let font = CreateFontW(
                 (-13.0 * dpi_scale) as i32,
                 0,
@@ -1842,11 +1827,12 @@ mod native {
                 DeleteObject(old);
             }
             SendMessageW(
-                results(hwnd),
+                list,
                 LB_SETITEMHEIGHT,
                 0,
                 (f64::from(ROW_HEIGHT) * dpi_scale).round() as isize,
             );
+            let row = SendMessageW(list, LB_GETITEMHEIGHT, 0, 0).max(1) as f32;
             let s = dpi_scale as f32;
             access(hwnd, |state| {
                 if let Ok(painter) = Painter::new(s) {
@@ -1854,11 +1840,11 @@ mod native {
                 }
                 state.background = None;
                 state.row_cache.clear();
-                let offset = state.results_scroll.offset();
+                let offset = state.results_scroll.offset() * row / old_row;
                 state.results_scroll.jump(offset);
             });
+            // Defer positioning until layout has resized the destination viewport.
             stop_results_timer(hwnd);
-            position_results(hwnd);
         }
     }
 
@@ -1911,6 +1897,24 @@ mod native {
                     );
                     access(hwnd, |state| {
                         if on_card {
+                            state.field_brush
+                        } else {
+                            state.brush
+                        }
+                    })
+                    .unwrap_or(null_mut()) as isize
+                }
+                WM_CTLCOLORBTN => {
+                    let dc = wparam as HDC;
+                    // Owner-drawn buttons supply their own pixels; the default
+                    // light button brush would otherwise show through until
+                    // WM_DRAWITEM paints (visible after the window changes).
+                    let search = GetDlgCtrlID(lparam as HWND) == SEARCH;
+                    let color = if search { SURFACE } else { BACKGROUND };
+                    SetBkColor(dc, crate::theme::colorref(color));
+                    SetTextColor(dc, crate::theme::colorref(crate::theme::TEXT));
+                    access(hwnd, |state| {
+                        if search {
                             state.field_brush
                         } else {
                             state.brush
@@ -2034,7 +2038,11 @@ mod native {
                             text(
                                 hwnd,
                                 STATUS,
-                                "Choose Use selected lyrics to apply this match.",
+                                if selected {
+                                    "Choose Use selected lyrics to apply this match."
+                                } else {
+                                    "Select a match, then Use selected lyrics."
+                                },
                             );
                         }
                         _ => {}
@@ -2111,7 +2119,6 @@ mod native {
                 }
                 WM_NCDESTROY => {
                     KillTimer(hwnd, POLL);
-                    native_ui::set_scroll_animating(false);
                     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<State>;
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     WINDOW.with(|window| {
@@ -2228,7 +2235,6 @@ mod native {
                 loading_since: None,
                 loading_elapsed: 0.0,
                 results_placement: None,
-                results_surface: native_ui::WindowSurface::new(),
                 results_name: None,
                 background: None,
                 track: (
@@ -2239,6 +2245,7 @@ mod native {
                 status: String::new(),
                 status_source: String::new(),
                 status_count: None,
+                status_error: None,
                 brush: CreateSolidBrush(crate::theme::colorref(BACKGROUND)),
                 field_brush: CreateSolidBrush(crate::theme::colorref(SURFACE)),
                 accent: crate::settings::Settings::load().accent_bgra(),
@@ -2396,30 +2403,38 @@ mod native {
 
     /// Relabel the existing HWNDs. Typed edits, list selection/top index and focus survive.
     pub(crate) fn refresh_language() {
+        refresh_language_in(crate::i18n::resolved_language());
+    }
+
+    fn refresh_language_in(language: crate::i18n::Language) {
         unsafe {
             let hwnd = WINDOW.with(Cell::get);
             if hwnd.is_null() || IsWindow(hwnd) == 0 {
                 return;
             }
-            let Some((source, count, labels, scroll)) = access(hwnd, |state| {
+            let Some((source, count, error, labels, scroll)) = access(hwnd, |state| {
                 state.background = None;
                 state.row_cache.clear();
                 state.results_syncing = true;
                 (
                     state.status_source.clone(),
                     state.status_count,
+                    state.status_error.clone(),
                     state
                         .session
                         .results
                         .iter()
-                        .map(candidate_label)
+                        .map(|result| candidate_label_in(result, language))
                         .collect::<Vec<_>>(),
                     std::mem::take(&mut state.results_scroll),
                 )
             }) else {
                 return;
             };
-            SetWindowTextW(hwnd, wide(tr("Search lyrics - HiyoDyna")).as_ptr());
+            SetWindowTextW(
+                hwnd,
+                wide(crate::i18n::tr_in(language, "Search lyrics - HiyoDyna")).as_ptr(),
+            );
             for (id, key) in [
                 (TITLE_LABEL, "&Title"),
                 (ARTIST_LABEL, "&Artist"),
@@ -2427,13 +2442,16 @@ mod native {
                 (APPLY, "&Use selected lyrics"),
                 (CANCEL, "Cancel"),
             ] {
-                SetWindowTextW(GetDlgItem(hwnd, id), wide(tr(key)).as_ptr());
+                SetWindowTextW(
+                    GetDlgItem(hwnd, id),
+                    wide(crate::i18n::tr_in(language, key)).as_ptr(),
+                );
                 InvalidateRect(GetDlgItem(hwnd, id), null(), 0);
             }
             // Native EDIT accessible names come from the preceding translated STATIC;
             // WM_SETTEXT on those edits would replace the user's current search query.
             let list = results(hwnd);
-            name_results(hwnd, tr("Search results"));
+            name_results(hwnd, crate::i18n::tr_in(language, "Search results"));
             let selected = SendMessageW(list, LB_GETCURSEL, 0, 0);
             let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0);
             SendMessageW(list, WM_SETREDRAW, 0, 0);
@@ -2453,10 +2471,37 @@ mod native {
                 state.results_scroll = scroll;
             });
             position_results(hwnd);
-            status(hwnd, &source, count);
+            status_with_error(hwnd, &source, count, error.as_deref(), language);
             crate::window_chrome::refresh(hwnd);
             InvalidateRect(list, null(), 0);
             InvalidateRect(hwnd, null(), 0);
+        }
+    }
+
+    /// Apply a live accent change without rebuilding the dialog.
+    pub(crate) fn refresh_accent(accent: [u8; 3]) {
+        unsafe {
+            let hwnd = WINDOW.with(Cell::get);
+            if hwnd.is_null() || IsWindow(hwnd) == 0 {
+                return;
+            }
+            let changed = access(hwnd, |state| {
+                if state.accent == accent {
+                    return false;
+                }
+                state.accent = accent;
+                state.row_cache.clear();
+                true
+            })
+            .unwrap_or(false);
+            if changed {
+                crate::window_chrome::set_accent(hwnd, accent);
+                InvalidateRect(results(hwnd), null(), 0);
+                for id in [SEARCH, APPLY, STATUS] {
+                    InvalidateRect(GetDlgItem(hwnd, id), null(), 0);
+                }
+                InvalidateRect(hwnd, null(), 0);
+            }
         }
     }
 
@@ -2536,6 +2581,16 @@ mod native {
                     )
                 }
             }
+
+            fn pixel(&mut self, x: u32, y: u32) -> [u8; 4] {
+                // Compare retained DIB bytes without GetPixel's device-dependent readback.
+                assert!(
+                    x < self.size.0 && y < self.size.1,
+                    "pixel must be inside the fixture"
+                );
+                let i = ((y * self.size.0 + x) * 4) as usize;
+                self.pixels()[i..i + 4].try_into().unwrap()
+            }
         }
 
         impl Drop for NativeRaster {
@@ -2557,6 +2612,7 @@ mod native {
                     (WM_CTLCOLOREDIT, theme::TEXT, theme::SURFACE),
                     (WM_CTLCOLORSTATIC, theme::MUTED, theme::BG),
                     (WM_CTLCOLORLISTBOX, theme::MUTED, theme::BG),
+                    (WM_CTLCOLORBTN, theme::TEXT, theme::BG),
                 ] {
                     // Color messages only need a memory DC; no search window or media target is opened.
                     proc(null_mut(), message, raster.dc as usize, 0);
@@ -2592,7 +2648,11 @@ mod native {
                 assert_eq!(ex & WS_EX_APPWINDOW, 0);
                 assert_ne!(ex & WS_EX_TOOLWINDOW, 0);
                 assert_eq!(GetWindow(hwnd, GW_OWNER), owner);
-                assert!(GetDlgItem(hwnd, crate::window_chrome::MINIMIZE).is_null());
+                assert!(!GetDlgItem(hwnd, crate::window_chrome::MINIMIZE).is_null());
+                SendMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+                assert_ne!(IsIconic(hwnd), 0);
+                SendMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+                assert_eq!(IsIconic(hwnd), 0);
                 let mut placement = RECT::default();
                 GetWindowRect(hwnd, &mut placement);
                 let gap = (8.0 * scale(hwnd)).round() as i32;
@@ -2603,9 +2663,6 @@ mod native {
                 );
                 for _ in 0..2 {
                     SendMessageW(hwnd, WM_COMMAND, crate::window_chrome::MAXIMIZE as usize, 0);
-                    for _ in 0..160 {
-                        SendMessageW(hwnd, WM_TIMER, 0x4953, 0);
-                    }
                     assert_eq!(GetDlgItem(hwnd, TITLE), edit);
                     let mut text = [0u16; 128];
                     let len = GetWindowTextW(edit, text.as_mut_ptr(), text.len() as i32);
@@ -2625,7 +2682,7 @@ mod native {
                 let layout = SearchLayout::new(width, height);
                 assert_eq!(layout.header.h, 64.0);
                 assert!(
-                    layout.track.x + layout.track.w <= width - 84.0,
+                    layout.track.x + layout.track.w <= width - 108.0,
                     "track metadata must clear the native title buttons"
                 );
                 assert_eq!(layout.footer.h, 64.0);
@@ -3122,13 +3179,13 @@ mod native {
                     loading_since: None,
                     loading_elapsed: 0.0,
                     results_placement: None,
-                    results_surface: native_ui::WindowSurface::new(),
                     results_name: None,
                     background: None,
                     track: (String::new(), String::new(), String::new()),
                     status: String::new(),
                     status_source: String::new(),
                     status_count: None,
+                    status_error: None,
                     // Black brushes and a fixed accent isolate the hidden viewport fixture from theme changes.
                     brush: CreateSolidBrush(0),
                     field_brush: CreateSolidBrush(0),
@@ -3184,6 +3241,62 @@ mod native {
             }
         }
 
+        #[test]
+        fn empty_partial_search_retains_the_outage_warning() {
+            unsafe {
+                let windows = hidden_results();
+                let job = access(windows.owner, |state| state.session.begin()).unwrap();
+                job.deliver(Completion::Search(Ok(Vec::new())));
+                job.deliver(Completion::Warning("LRCLIB: offline".into()));
+                poll(windows.owner);
+                let source = access(windows.owner, |state| state.status_source.clone()).unwrap();
+                assert!(source.starts_with("No synchronized lyrics found"));
+                assert!(
+                    source.contains("search incomplete"),
+                    "zero results must retain partial provider failure: {source}"
+                );
+            }
+        }
+
+        #[test]
+        fn provider_error_status_relabels_without_losing_its_error_tint() {
+            unsafe {
+                let windows = hidden_results();
+                WINDOW.with(|window| window.set(windows.owner));
+                let error = "All lyric providers failed: LRCLIB: Provider temporarily rate limited";
+                let job = access(windows.owner, |state| state.session.begin()).unwrap();
+                job.deliver(Completion::Search(Err(error.into())));
+                poll(windows.owner);
+                for language in [
+                    crate::i18n::Language::Vietnamese,
+                    crate::i18n::Language::English,
+                ] {
+                    refresh_language_in(language);
+                    let (label, tint) = access(windows.owner, |state| {
+                        (
+                            state.status.clone(),
+                            status_tint(&state.status_source, state.status_count),
+                        )
+                    })
+                    .unwrap();
+                    let expected = crate::i18n::format_copy_in(
+                        language,
+                        "Lyrics request failed: {error}",
+                        &[("error", &crate::i18n::provider_error_in(language, error))],
+                    );
+                    assert_eq!(
+                        label, expected,
+                        "provider failure must use the current language"
+                    );
+                    assert_eq!(
+                        tint,
+                        crate::theme::DANGER,
+                        "localized provider errors must keep error semantics"
+                    );
+                }
+            }
+        }
+
         unsafe fn displayed_row_top(hwnd: HWND, index: usize) -> i32 {
             unsafe {
                 let list = results(hwnd);
@@ -3216,22 +3329,7 @@ mod native {
             use crate::theme;
             unsafe {
                 let windows = hidden_results();
-                let dc = CreateCompatibleDC(null_mut());
-                let info = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: 440,
-                        biHeight: -24,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let mut bits = null_mut();
-                let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-                let old = SelectObject(dc, bitmap);
+                let mut raster = NativeRaster::new((440, 24));
                 for (source, count, color) in [
                     (
                         "Enter a title and artist, then choose Search.",
@@ -3264,7 +3362,7 @@ mod native {
                     status(windows.owner, source, count);
                     let item = DRAWITEMSTRUCT {
                         CtlID: STATUS as u32,
-                        hDC: dc,
+                        hDC: raster.dc,
                         rcItem: RECT {
                             left: 0,
                             top: 0,
@@ -3279,16 +3377,18 @@ mod native {
                         0,
                         (&item as *const DRAWITEMSTRUCT) as isize,
                     );
-                    assert_eq!(GetPixel(dc, 2, 13), theme::colorref(color), "{source}");
+                    assert_eq!(
+                        raster.pixel(2, 13),
+                        [color[0], color[1], color[2], 255],
+                        "{source}"
+                    );
                 }
-                SelectObject(dc, old);
-                DeleteObject(bitmap);
-                DeleteDC(dc);
             }
         }
 
         #[test]
         fn no_media_status_text_meets_aa_without_changing_its_dot() {
+            use crate::theme::DIM;
             unsafe {
                 let windows = hidden_results();
                 for source in [
@@ -3332,10 +3432,7 @@ mod native {
                     );
                     assert_eq!(foreground, MUTED);
                     assert!(crate::theme::contrast_ratio(MUTED, BACKGROUND) >= 4.5);
-                    assert_eq!(
-                        GetPixel(raster.dc, 2, 13),
-                        crate::theme::colorref(crate::theme::DIM)
-                    );
+                    assert_eq!(raster.pixel(2, 13), [DIM[0], DIM[1], DIM[2], 255]);
                 }
             }
         }
@@ -3468,38 +3565,6 @@ mod native {
         }
 
         #[test]
-        fn scroll_strip_tracks_direction_remainders_and_large_jumps() {
-            for (top, delta, expected) in [
-                (0, 5, Some((175, 180))),
-                (5, -5, Some((5, 10))),
-                (4, 63, Some((121, 184))),
-                (60, -8, Some((60, 68))),
-                (0, 0, None),
-                (4, 180, Some((4, 184))),
-                (4, -240, Some((4, 184))),
-            ] {
-                let dirty = exposed_scroll_strip(
-                    RECT {
-                        left: 0,
-                        top,
-                        right: 560,
-                        bottom: top + 180,
-                    },
-                    delta,
-                );
-                assert_eq!(
-                    dirty.as_ref().map(|r| (r.top, r.bottom)),
-                    expected,
-                    "delta {delta}"
-                );
-                if let Some(dirty) = dirty {
-                    assert_eq!((dirty.left, dirty.right), (0, 560));
-                }
-            }
-            assert!(exposed_scroll_strip(RECT::default(), 5).is_none());
-        }
-
-        #[test]
         fn native_two_hundred_percent_controls_fit_regions_and_client() {
             unsafe {
                 let windows = hidden_results();
@@ -3609,8 +3674,8 @@ mod native {
                     (PRF_CLIENT | PRF_NONCLIENT | PRF_CHILDREN | PRF_ERASEBKGND) as isize,
                 );
                 assert_eq!(
-                    GetPixel(raster.dc, 280, 32),
-                    crate::theme::colorref(crate::theme::SURFACE_RAISED),
+                    raster.pixel(280, 32),
+                    [30, 33, 39, 255],
                     "the native selected row must print into the memory DC"
                 );
                 assert!(
@@ -3718,7 +3783,7 @@ mod native {
                     raster.dc as usize,
                     PRF_CLIENT as isize,
                 );
-                assert_eq!(GetPixel(raster.dc, 30, 70), crate::theme::colorref(SURFACE));
+                assert_eq!(raster.pixel(30, 70), [22, 24, 28, 255]);
                 assert!(
                     raster
                         .pixels()
@@ -4054,6 +4119,7 @@ mod native {
                 let offset = access(hwnd, |state| state.results_scroll.offset()).unwrap();
                 let before = displayed_row_top(hwnd, 0);
                 assert!((offset - 783.9375).abs() < 0.01);
+                assert!(native_ui::scroll_animating());
                 MoveWindow(GetDlgItem(hwnd, RESULTS_VIEWPORT), 0, 0, 560, 300, 0);
                 assert_eq!(
                     access(hwnd, |state| state.results_scroll.offset()),
@@ -4062,6 +4128,10 @@ mod native {
                 assert!(
                     !access(hwnd, |state| state.results_scroll.moving()).unwrap(),
                     "shrinking bounds must cancel the old interpolation"
+                );
+                assert!(
+                    !native_ui::scroll_animating(),
+                    "resize cancellation must release native scroll activity without a final tick"
                 );
                 tick_results(hwnd, now + Duration::from_millis(41));
                 assert_eq!(
@@ -4080,6 +4150,70 @@ mod native {
         }
 
         #[test]
+        fn search_dpi_resize_preserves_the_bottom_result_in_both_directions() {
+            unsafe {
+                let windows = hidden_results();
+                let hwnd = windows.owner;
+                let viewport = GetDlgItem(hwnd, RESULTS_VIEWPORT);
+                set_font_scaled(hwnd, 2.0);
+                MoveWindow(viewport, 0, 0, 1120, 360, 0);
+                access(hwnd, |state| state.results_scroll.jump(2712.0));
+                position_results(hwnd);
+                assert_eq!(displayed_row_top(hwnd, 0), -2712);
+
+                for (scale, width, height, offset) in [
+                    (1.0, 560, 180, 1356.0),
+                    (1.5, 840, 270, 2034.0),
+                    (2.0, 1120, 360, 2712.0),
+                    (1.0, 560, 180, 1356.0),
+                ] {
+                    // WM_DPICHANGED changes the font before the destination viewport size.
+                    set_font_scaled(hwnd, scale);
+                    MoveWindow(viewport, 0, 0, width, height, 0);
+                    position_results(hwnd);
+                    assert_eq!(
+                        access(hwnd, |state| state.results_scroll.offset()),
+                        Some(offset),
+                        "the bottom result must survive the complete {scale}x DPI resize"
+                    );
+                    assert_eq!(displayed_row_top(hwnd, 0), -(offset as i32));
+                    assert_eq!(SendMessageW(results(hwnd), LB_GETTOPINDEX, 0, 0), 21);
+                    let mut scrollbar = SCROLLINFO {
+                        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                        fMask: SIF_POS,
+                        ..Default::default()
+                    };
+                    GetScrollInfo(viewport, SB_VERT, &mut scrollbar);
+                    assert_eq!(scrollbar.nPos, offset as i32);
+                }
+            }
+        }
+
+        #[test]
+        fn search_dpi_change_preserves_the_fractional_top_result() {
+            unsafe {
+                let windows = hidden_results();
+                let hwnd = windows.owner;
+                set_font_scaled(hwnd, 1.0);
+                access(hwnd, |state| state.results_scroll.jump(400.0));
+                position_results(hwnd);
+                assert_eq!(displayed_row_top(hwnd, 0), -400);
+
+                for (scale, offset) in [(2.0, 800.0), (1.5, 600.0), (1.0, 400.0)] {
+                    set_font_scaled(hwnd, scale);
+                    position_results(hwnd);
+                    assert_eq!(
+                        access(hwnd, |state| state.results_scroll.offset()),
+                        Some(offset),
+                        "row 6.25 must retain its position at {scale}x DPI"
+                    );
+                    assert_eq!(displayed_row_top(hwnd, 0), -(offset as i32));
+                    assert_eq!(SendMessageW(results(hwnd), LB_GETTOPINDEX, 0, 0), 6);
+                }
+            }
+        }
+
+        #[test]
         fn search_late_outward_wheel_applies_settled_native_viewport() {
             unsafe {
                 let windows = hidden_results();
@@ -4091,7 +4225,6 @@ mod native {
                 let partial = displayed_row_top(hwnd, 0);
                 assert!(partial < 0 && partial > -1356);
                 wheel_results(hwnd, outward, now + Duration::from_secs(1));
-                tick_results(hwnd, now + Duration::from_secs(1));
                 assert_eq!(
                     access(hwnd, |state| state.results_scroll.offset()),
                     Some(1356.0)
@@ -5571,7 +5704,8 @@ mod native {
 
 #[cfg(windows)]
 pub(crate) use native::{
-    MESSAGE, refresh_language, show, take_selections, track_changed, translate_message,
+    MESSAGE, refresh_accent, refresh_language, show, take_selections, track_changed,
+    translate_message,
 };
 
 #[cfg(test)]

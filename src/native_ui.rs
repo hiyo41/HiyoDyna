@@ -20,38 +20,6 @@ pub(crate) struct WindowSurface {
 }
 
 impl WindowSurface {
-    pub(crate) unsafe fn copy_from(&mut self, dc: HDC, source: RECT) -> bool {
-        unsafe {
-            windows_sys::Win32::Graphics::Gdi::BitBlt(
-                self.dc,
-                0,
-                0,
-                source.right - source.left,
-                source.bottom - source.top,
-                dc,
-                source.left,
-                source.top,
-                windows_sys::Win32::Graphics::Gdi::SRCCOPY,
-            ) != 0
-        }
-    }
-
-    pub(crate) unsafe fn copy_to(&self, dc: HDC, source: RECT, x: i32, y: i32) -> bool {
-        unsafe {
-            windows_sys::Win32::Graphics::Gdi::BitBlt(
-                dc,
-                x,
-                y,
-                source.right - source.left,
-                source.bottom - source.top,
-                self.dc,
-                source.left,
-                source.top,
-                windows_sys::Win32::Graphics::Gdi::SRCCOPY,
-            ) != 0
-        }
-    }
-
     pub(crate) fn new() -> Option<Self> {
         let dc =
             unsafe { windows_sys::Win32::Graphics::Gdi::CreateCompatibleDC(std::ptr::null_mut()) };
@@ -200,6 +168,7 @@ pub(crate) struct FramePump {
     wakeup: Box<FrameWakeup>,
     source: Option<FrameSource>,
     last_draw: Option<Instant>,
+    scrolling: bool,
 }
 
 unsafe extern "system" fn frame_callback(_: u32, _: u32, user: usize, _: usize, _: usize) {
@@ -230,11 +199,26 @@ impl FramePump {
             }),
             source: None,
             last_draw: None,
+            scrolling: false,
         }
     }
 
     pub(crate) fn is_active(&self) -> bool {
         self.source.is_some()
+    }
+
+    pub(crate) fn set_scrolling(&mut self, active: bool) {
+        if self.scrolling == active {
+            return;
+        }
+        SCROLL_ANIMATING.with(|count| {
+            count.set(if active {
+                count.get() + 1
+            } else {
+                count.get() - 1
+            });
+        });
+        self.scrolling = active;
     }
 
     pub(crate) unsafe fn start(&mut self, hwnd: HWND) {
@@ -272,6 +256,7 @@ impl FramePump {
 
     pub(crate) unsafe fn stop(&mut self) {
         use windows_sys::Win32::Media::{timeEndPeriod, timeKillEvent};
+        self.set_scrolling(false);
         unsafe {
             match self.source.take() {
                 Some(FrameSource::Multimedia(timer)) => {
@@ -328,17 +313,14 @@ fn trace_epoch() -> Instant {
     *EPOCH.get_or_init(Instant::now)
 }
 
-/// A dialog scroll owns the UI thread for its short motion. The island skips
-/// drawing while this is set, so both surfaces share the frame budget instead
-/// of competing for it.
-static SCROLL_ANIMATING: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn set_scroll_animating(active: bool) {
-    SCROLL_ANIMATING.store(active, Ordering::Relaxed);
+thread_local! {
+    // Each frame pump releases only its own scroll when stopped or dropped.
+    // All surfaces sharing an Island's frame budget run on its UI thread.
+    static SCROLL_ANIMATING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn scroll_animating() -> bool {
-    SCROLL_ANIMATING.load(Ordering::Relaxed)
+    SCROLL_ANIMATING.with(|count| count.get() > 0)
 }
 
 pub(crate) fn trace_start() -> Option<Instant> {
@@ -421,7 +403,7 @@ impl SmoothScroll {
         };
         let old = self.offset;
         let progress = (now.saturating_duration_since(started).as_secs_f32() / 0.160).min(1.0);
-        if progress >= 1.0 {
+        if crate::animation::reduced_motion() || progress >= 1.0 {
             self.jump(self.target);
         } else {
             let eased = 1.0 - (1.0 - progress).powi(3);
@@ -835,11 +817,15 @@ pub(crate) fn wrapped_text(c: &mut Canvas<'_>, text: &str, rect: Rect, size: f32
 pub(crate) unsafe fn pointer_inside(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetCursorPos, WindowFromPoint,
+    };
+    // SAFETY: the caller supplies a live control; point and rect are writable.
     unsafe {
         let mut point = POINT::default();
         let mut rect = RECT::default();
         GetCursorPos(&mut point) != 0
+            && WindowFromPoint(point) == hwnd
             && ScreenToClient(hwnd, &mut point) != 0
             && GetClientRect(hwnd, &mut rect) != 0
             && point.x >= rect.left
@@ -1012,6 +998,7 @@ mod notices {
         title: String,
         message: NoticeCopy,
         painter: RefCell<Painter>,
+        accent: Cell<[u8; 3]>,
         font: Cell<HFONT>,
         brush: HBRUSH,
     }
@@ -1091,6 +1078,21 @@ mod notices {
             unsafe {
                 if IsWindow(hwnd) != 0 {
                     relabel(hwnd);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn refresh_accent(accent: [u8; 3]) {
+        let windows = WINDOWS.with(|windows| windows.borrow().clone());
+        for hwnd in windows {
+            // SAFETY: owned notices retain their allocation until WM_NCDESTROY.
+            unsafe {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Notice;
+                if IsWindow(hwnd) != 0 && !ptr.is_null() {
+                    (*ptr).accent.set(accent);
+                    crate::window_chrome::set_accent(hwnd, accent);
+                    InvalidateRect(GetDlgItem(hwnd, 1), null(), 0);
                 }
             }
         }
@@ -1227,6 +1229,7 @@ mod notices {
                                 focused: item.itemState & ODS_FOCUS != 0,
                                 pressed: item.itemState & ODS_SELECTED != 0,
                                 hovered,
+                                accent: (*ptr).accent.get(),
                                 ..Default::default()
                             },
                         );
@@ -1352,6 +1355,7 @@ mod notices {
                     title: title.into(),
                     message: copy,
                     painter: RefCell::new(painter),
+                    accent: Cell::new(crate::settings::Settings::load().accent_bgra()),
                     font: Cell::new(null_mut()),
                     brush: CreateSolidBrush(crate::theme::colorref(BACKGROUND)),
                 })) as isize,
@@ -1482,6 +1486,7 @@ mod notices {
                         values: Vec::new(),
                     },
                     painter: RefCell::new(Painter::new(1.0).unwrap()),
+                    accent: Cell::new(crate::theme::TEXT),
                     font: Cell::new(null_mut()),
                     brush: null_mut(),
                 };
@@ -1503,12 +1508,89 @@ mod notices {
 }
 
 pub(crate) use notices::{
-    notice, notice_formatted, refresh_language, translate_message, wait_for_notices,
+    notice, notice_formatted, refresh_accent, refresh_language, translate_message, wait_for_notices,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Shows nonactivating hover fixtures beneath the pointer; run serially"]
+    fn native_hover_rejects_clipped_and_obscured_control_pixels() {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+        struct Windows(Vec<HWND>);
+        impl Drop for Windows {
+            fn drop(&mut self) {
+                for &hwnd in self.0.iter().rev() {
+                    // SAFETY: the fixture owns these windows on this thread.
+                    unsafe { DestroyWindow(hwnd) };
+                }
+            }
+        }
+
+        // SAFETY: each fixture is owned by this thread and never acquires focus.
+        unsafe {
+            let mut point = POINT::default();
+            assert_ne!(GetCursorPos(&mut point), 0);
+            let mut windows = Windows(Vec::new());
+            let create = || {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                    "BUTTON\0".encode_utf16().collect::<Vec<_>>().as_ptr(),
+                    std::ptr::null(),
+                    WS_POPUP,
+                    point.x - 32,
+                    point.y - 32,
+                    96,
+                    96,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    GetModuleHandleW(std::ptr::null()),
+                    std::ptr::null(),
+                )
+            };
+            let button = create();
+            assert!(!button.is_null(), "hover fixture must be created");
+            windows.0.push(button);
+            ShowWindow(button, SW_SHOWNOACTIVATE);
+            assert!(
+                pointer_inside(button),
+                "the exposed control must be hovered"
+            );
+
+            let region = CreateRectRgn(40, 0, 96, 96);
+            assert!(!region.is_null());
+            assert_ne!(SetWindowRgn(button, region, 1), 0);
+            assert!(
+                !pointer_inside(button),
+                "pixels clipped out of the control must not keep its visible remnant hovered"
+            );
+            assert_ne!(SetWindowRgn(button, std::ptr::null_mut(), 1), 0);
+            assert!(pointer_inside(button));
+
+            let covering = create();
+            assert!(!covering.is_null());
+            windows.0.push(covering);
+            ShowWindow(covering, SW_SHOWNOACTIVATE);
+            assert!(
+                !pointer_inside(button),
+                "a covering native window must remove hover from the underlying control"
+            );
+            assert!(pointer_inside(covering));
+            ShowWindow(covering, SW_HIDE);
+            assert!(pointer_inside(button));
+            ShowWindow(button, SW_HIDE);
+            assert!(
+                !pointer_inside(button),
+                "hidden controls must not be hovered"
+            );
+        }
+    }
 
     // Fixed BGRA fixtures below independently check premultiplied blending, opacity and channel order.
 
@@ -2040,6 +2122,27 @@ mod tests {
         assert_eq!(scroll.offset(), 60.0);
         assert!(!scroll.moving());
         assert!(!scroll.tick(now + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn reduced_motion_scroll_settles_on_the_next_tick() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::animation::force_reduced_motion(false);
+            }
+        }
+        let _reset = Reset;
+        let now = Instant::now();
+        let mut scroll = SmoothScroll::default();
+        scroll.scroll_to(240.0, 600.0, now);
+        crate::animation::force_reduced_motion(true);
+        assert!(scroll.tick(now));
+        assert_eq!(scroll.offset(), 240.0);
+        assert!(
+            !scroll.moving(),
+            "reduced motion must release the frame timer"
+        );
     }
 
     #[test]

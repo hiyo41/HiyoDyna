@@ -155,6 +155,35 @@ fn raise_focus(hwnd: usize, data: &Arc<Mutex<Data>>, target: Option<Option<u32>>
     let _ = unsafe { UiaRaiseAutomationEvent(&provider, UIA_AutomationFocusChangedEventId) };
 }
 
+/// Keeps COM initialized (STA) on the UI thread while the Island window
+/// lives; the UI Automation provider is marshalled to accessibility clients
+/// through this apartment.
+pub(crate) struct ComApartment(bool);
+
+impl ComApartment {
+    pub(crate) fn initialize() -> Option<Self> {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        // SAFETY: COM is initialized once for this thread and released by Drop.
+        let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if result.is_err() {
+            eprintln!("HiyoDyna could not initialize COM: {result:?}");
+            return None;
+        }
+        // S_FALSE means COM was already initialized on this thread; the
+        // earlier initialization owns the matching CoUninitialize.
+        Some(Self(result.0 == 0))
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: paired with the successful CoInitializeEx above.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
 pub(crate) struct Host {
     hwnd: usize,
     data: Arc<Mutex<Data>>,
@@ -697,6 +726,16 @@ mod tests {
         fn drop(&mut self) {
             unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
         }
+    }
+
+    #[test]
+    fn com_apartment_guard_initializes_and_releases() {
+        let apartment =
+            super::ComApartment::initialize().expect("COM initializes on the test thread");
+        drop(apartment);
+        // The release must let a later initialization succeed on this thread.
+        let again = super::ComApartment::initialize().expect("COM initializes again after release");
+        drop(again);
     }
 
     #[test]

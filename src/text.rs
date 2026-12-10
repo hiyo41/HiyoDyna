@@ -117,7 +117,8 @@ pub(crate) fn clock_hint_in(
 pub(crate) struct Mask {
     pub width: u32,
     pub height: u32,
-    advance: u32,
+    pub advance: u32,
+    pub offset_x: i32,
     pub coverage: Vec<u8>,
 }
 
@@ -367,14 +368,19 @@ impl TextLayer {
         }
         let previous = unsafe { SelectObject(self.dc, font) };
         let (width, height) = text_extent(self.dc, text);
+        let advance = (width.max(1) as usize).div_ceil(TEXT_SUPERSAMPLE);
+        let h = (height.max(1) as usize).div_ceil(TEXT_SUPERSAMPLE);
+        let padding = self.origin as usize / TEXT_SUPERSAMPLE;
+        let start_x = self.origin as usize - padding * TEXT_SUPERSAMPLE;
+        let w = advance + padding * 2;
         let result = if self.ensure_scratch((
-            (width + self.origin * 2).max(1) as u32,
-            (height + self.origin * 2).max(1) as u32,
+            (start_x + w * TEXT_SUPERSAMPLE) as u32,
+            (self.origin as usize * 2 + h * TEXT_SUPERSAMPLE) as u32,
         )) {
             self.clear();
             draw_text(self.dc, text, self.origin, self.origin);
-            // Keep the measured cell, including whitespace and baseline, so independently
-            // colored word fragments occupy the same positions as the complete line.
+            // Keep the measured cell and baseline, plus ink that overhangs either side.
+            // Its offset keeps separately colored fragments at the original advance origin.
             unsafe {
                 GdiFlush();
             }
@@ -384,15 +390,13 @@ impl TextLayer {
                     self.scratch_size.0 as usize * self.scratch_size.1 as usize * 4,
                 )
             };
-            let w = (width.max(1) as usize).div_ceil(TEXT_SUPERSAMPLE);
-            let h = (height.max(1) as usize).div_ceil(TEXT_SUPERSAMPLE);
             let mut coverage = vec![0; w * h];
             for y in 0..h {
                 for x in 0..w {
                     let mut sum = 0_u32;
                     for sy in 0..TEXT_SUPERSAMPLE {
                         for sx in 0..TEXT_SUPERSAMPLE {
-                            let ix = self.origin as usize + x * TEXT_SUPERSAMPLE + sx;
+                            let ix = start_x + x * TEXT_SUPERSAMPLE + sx;
                             let iy = self.origin as usize + y * TEXT_SUPERSAMPLE + sy;
                             let i = (iy * self.scratch_size.0 as usize + ix) * 4;
                             sum += u32::from(pixels[i].max(pixels[i + 1]).max(pixels[i + 2]));
@@ -402,11 +406,23 @@ impl TextLayer {
                         (sum / (TEXT_SUPERSAMPLE * TEXT_SUPERSAMPLE) as u32) as u8;
                 }
             }
+            let left = (0..padding)
+                .find(|&x| (0..h).any(|y| coverage[y * w + x] > 0))
+                .unwrap_or(padding);
+            let right = (padding + advance..w)
+                .rev()
+                .find(|&x| (0..h).any(|y| coverage[y * w + x] > 0))
+                .map_or(padding + advance, |x| x + 1);
+            let mut trimmed = Vec::with_capacity((right - left) * h);
+            for row in coverage.chunks_exact(w) {
+                trimmed.extend_from_slice(&row[left..right]);
+            }
             Some(Mask {
-                width: w as u32,
+                width: (right - left) as u32,
                 height: h as u32,
-                advance: w as u32,
-                coverage,
+                advance: advance as u32,
+                offset_x: left as i32 - padding as i32,
+                coverage: trimmed,
             })
         } else {
             None
@@ -927,6 +943,7 @@ impl TextLayer {
             width: trimmed_width as u32,
             height: trimmed_height as u32,
             advance: trimmed_width as u32,
+            offset_x: 0,
             coverage: trimmed,
         })
     }
@@ -1228,6 +1245,7 @@ fn blend_mask_scaled(
     };
 
     if (mask_scale - 1.0).abs() < 0.001 {
+        let rounded = crate::geometry::RoundedRectDistance::new(state);
         let base_x = x.round() as i32;
         let base_y = y.round() as i32;
         for row in 0..mask.height as i32 {
@@ -1235,6 +1253,7 @@ fn blend_mask_scaled(
             if py < 0 || py >= canvas_height {
                 continue;
             }
+            let row_axis = rounded.row(py as f32 + 0.5, center.1);
             for column in 0..mask.width as i32 {
                 let px = base_x + column;
                 if px < 0 || px >= canvas_width {
@@ -1245,7 +1264,7 @@ fn blend_mask_scaled(
                     continue;
                 }
                 let distance =
-                    rounded_rect_distance(px as f32 + 0.5, py as f32 + 0.5, state, center);
+                    rounded.distance(rounded.column(px as f32 + 0.5, center.0), row_axis);
                 let alpha = (coverage as f32 / 255.0) * opacity * (0.5 - distance).clamp(0.0, 1.0);
                 if alpha > 0.0 {
                     blend_pixel_at(pixels, size, px, py, color_bgra, alpha);
@@ -1272,7 +1291,9 @@ fn blend_mask_scaled(
     let destination_left = x + mask.width as f32 * 0.5 - destination_width * 0.5;
     let destination_top = y + mask.height as f32 * 0.5 - destination_height * 0.5;
 
+    let rounded = crate::geometry::RoundedRectDistance::new(state);
     for py in top..bottom {
+        let row_axis = rounded.row(py as f32 + 0.5, center.1);
         for px in left..right {
             let u = (px as f32 + 0.5 - destination_left) / mask_scale - 0.5;
             let v = (py as f32 + 0.5 - destination_top) / mask_scale - 0.5;
@@ -1287,7 +1308,7 @@ fn blend_mask_scaled(
                 + sample(mask, x0 + 1, y0) as f32 * tx * (1.0 - ty)
                 + sample(mask, x0, y0 + 1) as f32 * (1.0 - tx) * ty
                 + sample(mask, x0 + 1, y0 + 1) as f32 * tx * ty;
-            let distance = rounded_rect_distance(px as f32 + 0.5, py as f32 + 0.5, state, center);
+            let distance = rounded.distance(rounded.column(px as f32 + 0.5, center.0), row_axis);
             let alpha = (coverage / 255.0) * opacity * (0.5 - distance).clamp(0.0, 1.0);
             if alpha > 0.0 {
                 blend_pixel_at(pixels, size, px, py, color_bgra, alpha);
@@ -1609,6 +1630,48 @@ mod tests {
     }
 
     #[test]
+    fn label_masks_retain_negative_bearing_coverage_from_the_native_raster() {
+        use super::TEXT_SUPERSAMPLE;
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mut layer = TextLayer::new(scale).unwrap();
+            for label in ["j", "jiffy"] {
+                let advance = layer.label_advance(label, 20.0, true);
+                let mask = layer.label_mask(label, 20.0, true).unwrap();
+                let pixels = unsafe {
+                    std::slice::from_raw_parts(
+                        layer.bits,
+                        (layer.scratch_size.0 * layer.scratch_size.1 * 4) as usize,
+                    )
+                };
+                let mut reference = 0_u64;
+                for y in 0..mask.height as usize {
+                    for x in 0..layer.scratch_size.0 as usize / TEXT_SUPERSAMPLE {
+                        let mut sum = 0_u32;
+                        for sy in 0..TEXT_SUPERSAMPLE {
+                            for sx in 0..TEXT_SUPERSAMPLE {
+                                let px = x * TEXT_SUPERSAMPLE + sx;
+                                let py = layer.origin as usize + y * TEXT_SUPERSAMPLE + sy;
+                                let i = (py * layer.scratch_size.0 as usize + px) * 4;
+                                sum += u32::from(pixels[i].max(pixels[i + 1]).max(pixels[i + 2]));
+                            }
+                        }
+                        reference += u64::from(sum / (TEXT_SUPERSAMPLE * TEXT_SUPERSAMPLE) as u32);
+                    }
+                }
+                assert_eq!(
+                    mask.coverage
+                        .iter()
+                        .map(|&value| u64::from(value))
+                        .sum::<u64>(),
+                    reference,
+                    "{label:?} must keep all native horizontal ink at {scale}x DPI"
+                );
+                assert_eq!(layer.label_advance(label, 20.0, true), advance);
+            }
+        }
+    }
+
+    #[test]
     fn bundled_inter_fonts_are_selected() {
         let layer = layer(1.0);
         // SAFETY: dc is live and the fonts are owned by the layer.
@@ -1805,6 +1868,7 @@ mod tests {
             width: 10,
             height: 10,
             advance: 10,
+            offset_x: 0,
             coverage: vec![255; 100],
         };
         let shape = crate::animation::ShapeState {

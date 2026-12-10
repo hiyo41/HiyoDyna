@@ -14,7 +14,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  GH_TOKEN: ${{ github.token }}
 
 jobs:
   ci:
@@ -40,6 +39,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false
 
       - name: Resolve pre-release
         if: github.event_name == 'push'
@@ -84,6 +84,8 @@ jobs:
       - name: Resolve official release
         if: github.event_name == 'workflow_dispatch'
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           $build = "${{ github.run_number }}"
@@ -108,6 +110,9 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             throw "Release $version already exists."
           }
+          # The probes above are expected to fail; the runner exits a pwsh
+          # step with the last native exit code, so reset it explicitly.
+          $global:LASTEXITCODE = 0
           Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_OFFICIAL=true"
           Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_NEEDS_BUILD=true"
           Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_UPDATE_ONLY=false"
@@ -122,6 +127,10 @@ jobs:
       - name: Cache Rust artifacts
         if: env.RELEASE_NEEDS_BUILD == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Test
+        if: env.RELEASE_NEEDS_BUILD == 'true'
+        run: cargo test --locked
 
       - name: Build
         if: env.RELEASE_NEEDS_BUILD == 'true'
@@ -145,6 +154,8 @@ jobs:
 
       - name: Prepare release notes
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if ($env:RELEASE_OFFICIAL -eq "true") {
             .\scripts\changelog.ps1 -FromLatestOfficial -ToTag HEAD -CompareTag $env:RELEASE_COMPARE_REF -Output release-notes.md
@@ -159,6 +170,8 @@ jobs:
       - name: Export release metadata
         id: metadata
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           Add-Content -Path $env:GITHUB_OUTPUT -Value @(
             "needs_build=$env:RELEASE_NEEDS_BUILD",
@@ -220,11 +233,15 @@ jobs:
       - name: Update pre-release changelog
         if: github.event_name == 'push' && needs.build.outputs.update_only == 'true'
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh release edit $env:RELEASE_TAG --notes-file release-notes/release-notes.md
 
       - name: Publish official release
         if: github.event_name == 'workflow_dispatch' && needs.build.outputs.needs_build == 'true'
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh release create $env:RELEASE_TAG $env:RELEASE_ASSET dist/package/HiyoDyna.exe dist/HiyoDyna.exe.sha256 --target $env:GITHUB_SHA --title $env:RELEASE_TITLE --notes-file release-notes/release-notes.md --latest

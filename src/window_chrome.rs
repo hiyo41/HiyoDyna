@@ -53,9 +53,8 @@ mod native {
     use crate::canvas::{Canvas, Painter, Rect, WHITE};
     use crate::i18n::tr;
     use crate::native_ui::{self, ButtonStyle};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ptr::{null, null_mut};
-    use std::time::Instant;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
@@ -66,34 +65,33 @@ mod native {
     pub(crate) const MAXIMIZE: i32 = 0x7f11;
     pub(crate) const CLOSE: i32 = 0x7f12;
     const SUBCLASS: usize = 0x4844;
-    const MOTION: usize = 0x4953;
-
-    struct Transition {
-        animation: crate::animation::Animation,
-        from: RECT,
-        to: RECT,
-        updated: Instant,
-        restoring: bool,
-    }
+    const SET_ACCENT: u32 = WM_APP + 46;
+    // Undocumented messages UxTheme sends to paint the native caption/frame.
+    const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+    const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
 
     #[derive(Default)]
     struct Motion {
         restore: Option<RECT>,
         expanded: bool,
-        transition: Option<Transition>,
     }
 
     struct Chrome {
         resizable: bool,
         minimize: bool,
+        accent: Cell<[u8; 3]>,
         painter: RefCell<Painter>,
         motion: RefCell<Motion>,
-        tuning: crate::animation::SpringTuning,
         return_focus: HWND,
     }
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn expanded(hwnd: HWND) -> bool {
+        // SAFETY: called on the UI thread that owns the window.
+        unsafe { !GetPropW(hwnd, wide("HiyoDynaExpanded").as_ptr()).is_null() }
     }
 
     pub(crate) fn is_button(id: i32) -> bool {
@@ -103,17 +101,17 @@ mod native {
     pub(crate) unsafe fn install(
         hwnd: HWND,
         resizable: bool,
-        _minimize: bool,
+        minimize: bool,
     ) -> Result<(), String> {
         unsafe {
             let scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+            let settings = crate::settings::Settings::load();
             let chrome = Box::new(Chrome {
                 resizable,
-                minimize: false,
+                minimize,
+                accent: Cell::new(settings.accent_bgra()),
                 painter: RefCell::new(Painter::new(scale)?),
                 motion: RefCell::new(Motion::default()),
-                // Loaded once here; toggles must not read settings.ini again.
-                tuning: crate::settings::Settings::load().tuning(),
                 return_focus: windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus(),
             });
             let ptr = Box::into_raw(chrome);
@@ -129,12 +127,13 @@ mod native {
                 ((ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW) as i32,
             );
             let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-            SetWindowLongW(
-                hwnd,
-                GWL_STYLE,
-                ((style & !(WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) | WS_POPUP) as i32,
-            );
-            for (id, enabled) in [(MAXIMIZE, resizable), (CLOSE, true)] {
+            let mut style = (style & !(WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) | WS_POPUP;
+            // Keep the box style for real minimize support, including the
+            // system menu and Win+Down, not only the custom title button.
+            style |= if minimize { WS_MINIMIZEBOX } else { 0 };
+            style |= if resizable { WS_MAXIMIZEBOX } else { 0 };
+            SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+            for (id, enabled) in [(MINIMIZE, minimize), (MAXIMIZE, resizable), (CLOSE, true)] {
                 if !enabled {
                     continue;
                 }
@@ -171,6 +170,19 @@ mod native {
         }
     }
 
+    pub(crate) unsafe fn set_accent(hwnd: HWND, accent: [u8; 3]) {
+        // SAFETY: the dialog's subclass receives this synchronously on its UI
+        // thread. Avoid GetWindowSubclass, absent from older common controls.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                SET_ACCENT,
+                u32::from_le_bytes([accent[0], accent[1], accent[2], 0]) as usize,
+                0,
+            );
+        }
+    }
+
     pub(crate) unsafe fn refresh(hwnd: HWND) {
         unsafe {
             for (id, name) in [
@@ -189,6 +201,10 @@ mod native {
                 if !button.is_null() {
                     SetWindowTextW(button, wide(tr(name)).as_ptr());
                     InvalidateRect(button, null(), 0);
+                    // Owner-draw buttons paint through the parent's WM_DRAWITEM;
+                    // posted paint messages are starved by frame messages, so
+                    // the button would otherwise stay at its default light face.
+                    UpdateWindow(button);
                 }
             }
         }
@@ -221,7 +237,9 @@ mod native {
             }
             let mut window = RECT::default();
             GetWindowRect(hwnd, &mut window);
-            let region = if IsZoomed(hwnd) != 0 {
+            // An expanded window fills the work area; clipping it with a
+            // rounded region would cut the screen corners, so it goes without.
+            let region = if expanded(hwnd) {
                 null_mut()
             } else {
                 CreateRoundRectRgn(
@@ -253,8 +271,37 @@ mod native {
         data: usize,
     ) -> LRESULT {
         unsafe {
+            if message == WM_NCDESTROY {
+                // Own the allocation before the final default processing and
+                // free it only after every field has been copied out.
+                let chrome = Box::from_raw(data as *mut Chrome);
+                let owner = GetWindow(hwnd, GW_OWNER);
+                let restore_focus = GetForegroundWindow() == hwnd
+                    && !owner.is_null()
+                    && IsWindow(owner) != 0
+                    && IsWindowVisible(owner) != 0
+                    && GetWindowLongW(owner, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0;
+                let focus = chrome.return_focus;
+                RemovePropW(hwnd, wide("HiyoDynaExpanded").as_ptr());
+                RemoveWindowSubclass(hwnd, Some(frame_proc), SUBCLASS);
+                drop(chrome);
+                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                if restore_focus {
+                    SetForegroundWindow(owner);
+                    if IsWindow(focus) != 0 && (focus == owner || IsChild(owner, focus) != 0) {
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(focus);
+                    }
+                }
+                return result;
+            }
             let chrome = &*(data as *const Chrome);
             match message {
+                SET_ACCENT => {
+                    let color = (wparam as u32).to_le_bytes();
+                    chrome.accent.set([color[0], color[1], color[2]]);
+                    refresh(hwnd);
+                    0
+                }
                 WM_NCCALCSIZE => {
                     if IsZoomed(hwnd) != 0 && lparam != 0 {
                         let rect = if wparam != 0 {
@@ -296,7 +343,7 @@ mod native {
                         rect.right as f32 / scale,
                         rect.bottom as f32 / scale,
                         chrome.resizable,
-                        IsZoomed(hwnd) != 0,
+                        expanded(hwnd),
                         !child.is_null() && child != hwnd,
                     ) {
                         Hit::Client => HTCLIENT,
@@ -352,6 +399,7 @@ mod native {
                                 focused: item.itemState & ODS_FOCUS != 0,
                                 pressed: item.itemState & ODS_SELECTED != 0,
                                 hovered,
+                                accent: chrome.accent.get(),
                                 ..Default::default()
                             },
                         );
@@ -362,7 +410,7 @@ mod native {
                                 c.rect(Rect::new(r.x, center.1 + 3.0, 8.0, 1.0), 0.0, WHITE, 1.0)
                             }
                             MAXIMIZE => {
-                                if IsZoomed(hwnd) != 0 {
+                                if expanded(hwnd) {
                                     c.rect(
                                         Rect::new(r.x + 2.0, r.y - 2.0, 8.0, 1.0),
                                         0.0,
@@ -396,9 +444,20 @@ mod native {
                     arrange(hwnd, chrome);
                     DefSubclassProc(hwnd, message, wparam, lparam)
                 }
-                WM_TIMER if wparam == MOTION => {
-                    advance(hwnd, chrome);
-                    0
+                // The frame is fully custom: never let the native non-client
+                // paint run, or an inactive window shows a white edge on
+                // Windows 10 despite WM_NCCALCSIZE returning zero. While
+                // minimized the message still goes to the default proc.
+                WM_NCACTIVATE => {
+                    if IsIconic(hwnd) != 0 {
+                        DefSubclassProc(hwnd, message, wparam, lparam)
+                    } else {
+                        1
+                    }
+                }
+                WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => 0,
+                WM_SYSCOMMAND if (wparam as u32 & 0xfff0) == SC_RESTORE && IsIconic(hwnd) != 0 => {
+                    DefSubclassProc(hwnd, message, wparam, lparam)
                 }
                 WM_SYSCOMMAND
                     if (wparam as u32 & 0xfff0) == SC_MAXIMIZE
@@ -407,7 +466,7 @@ mod native {
                     toggle(hwnd, chrome);
                     0
                 }
-                WM_SYSCOMMAND if (wparam as u32 & 0xfff0) == SC_MINIMIZE => 0,
+                WM_SYSCOMMAND if (wparam as u32 & 0xfff0) == SC_MINIMIZE && !chrome.minimize => 0,
                 WM_DPICHANGED => {
                     let scale = (wparam & 0xffff).max(96) as f32 / 96.0;
                     if let Ok(painter) = Painter::new(scale) {
@@ -438,27 +497,6 @@ mod native {
                     }
                     result
                 }
-                WM_NCDESTROY => {
-                    let owner = GetWindow(hwnd, GW_OWNER);
-                    let restore_focus = GetForegroundWindow() == hwnd
-                        && !owner.is_null()
-                        && IsWindow(owner) != 0
-                        && IsWindowVisible(owner) != 0
-                        && GetWindowLongW(owner, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0;
-                    let focus = chrome.return_focus;
-                    KillTimer(hwnd, MOTION);
-                    RemovePropW(hwnd, wide("HiyoDynaExpanded").as_ptr());
-                    RemoveWindowSubclass(hwnd, Some(frame_proc), SUBCLASS);
-                    drop(Box::from_raw(data as *mut Chrome));
-                    let result = DefSubclassProc(hwnd, message, wparam, lparam);
-                    if restore_focus {
-                        SetForegroundWindow(owner);
-                        if IsWindow(focus) != 0 && (focus == owner || IsChild(owner, focus) != 0) {
-                            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(focus);
-                        }
-                    }
-                    result
-                }
                 _ => DefSubclassProc(hwnd, message, wparam, lparam),
             }
         }
@@ -472,18 +510,18 @@ mod native {
             let mut current = RECT::default();
             GetWindowRect(hwnd, &mut current);
             let work = crate::island_surface::work_area(current);
-            let scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-            let (to, restoring) = {
+            let to = {
                 let mut motion = chrome.motion.borrow_mut();
-                let restoring = motion.expanded;
-                motion.expanded = !restoring;
-                if restoring {
+                if motion.expanded {
+                    motion.expanded = false;
                     RemovePropW(hwnd, wide("HiyoDynaExpanded").as_ptr());
                     let restore = motion
                         .restore
+                        .take()
                         .expect("expanded chrome retains its restore rectangle");
-                    (crate::island_surface::fit_rect(restore, work), true)
+                    crate::island_surface::fit_rect(restore, work)
                 } else {
+                    motion.expanded = true;
                     // A reversal reuses the original rectangle. Only a new
                     // expansion after a settled restore captures a new one.
                     if motion.restore.is_none() {
@@ -494,123 +532,98 @@ mod native {
                         wide("HiyoDynaExpanded").as_ptr(),
                         std::ptr::dangling_mut(),
                     );
-                    let width = (920.0 * scale).round() as i32;
-                    let height = (760.0 * scale).round() as i32;
-                    let left = current.left + (current.right - current.left - width) / 2;
-                    let top = current.top;
-                    (
-                        crate::island_surface::fit_rect(
-                            RECT {
-                                left,
-                                top,
-                                right: left + width,
-                                bottom: top + height,
-                            },
-                            work,
-                        ),
-                        false,
-                    )
+                    // Expanded means the full work area, matching a maximized
+                    // native window on the destination monitor.
+                    work
                 }
             };
-            let mut animation = crate::animation::Animation::new_with_tuning(chrome.tuning);
-            animation.current = crate::animation::ShapeState {
-                width: (current.right - current.left) as f32,
-                height: (current.bottom - current.top) as f32,
-                radius: 30.0 * scale,
-            };
-            animation.target = crate::animation::ShapeState {
-                width: (to.right - to.left) as f32,
-                height: (to.bottom - to.top) as f32,
-                radius: 30.0 * scale,
-            };
-            chrome.motion.borrow_mut().transition = Some(Transition {
-                animation,
-                from: current,
-                to,
-                updated: Instant::now(),
-                restoring,
-            });
-            SetTimer(hwnd, MOTION, 15, None);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                to.left,
+                to.top,
+                to.right - to.left,
+                to.bottom - to.top,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            );
             refresh(hwnd);
         }
     }
 
-    unsafe fn advance(hwnd: HWND, chrome: &Chrome) {
+    /// Expands a resizable utility window unless it is already expanded.
+    /// Used when a window should open expanded by default.
+    pub(crate) unsafe fn maximize(hwnd: HWND) {
         unsafe {
-            let next = {
-                let mut motion = chrome.motion.borrow_mut();
-                let Some(t) = &mut motion.transition else {
-                    return;
-                };
-                let now = Instant::now();
-                // A minimum step also makes synthetic timer delivery deterministic.
-                let dt = now
-                    .duration_since(t.updated)
-                    .as_secs_f32()
-                    .clamp(0.015, 0.1);
-                t.updated = now;
-                let moving = t.animation.advance(dt);
-                let dw = (t.to.right - t.to.left) - (t.from.right - t.from.left);
-                let dh = (t.to.bottom - t.to.top) - (t.from.bottom - t.from.top);
-                let progress = if dw.abs() >= dh.abs() && dw != 0 {
-                    (t.animation.current.width - (t.from.right - t.from.left) as f32) / dw as f32
-                } else if dh != 0 {
-                    (t.animation.current.height - (t.from.bottom - t.from.top) as f32) / dh as f32
-                } else {
-                    1.0
-                };
-                let left =
-                    t.from.left + ((t.to.left - t.from.left) as f32 * progress).round() as i32;
-                let top = t.from.top + ((t.to.top - t.from.top) as f32 * progress).round() as i32;
-                let rect = if moving {
-                    crate::island_surface::fit_rect(
-                        RECT {
-                            left,
-                            top,
-                            right: left + t.animation.current.width.round() as i32,
-                            bottom: top + t.animation.current.height.round() as i32,
-                        },
-                        crate::island_surface::work_area(t.to),
-                    )
-                } else {
-                    t.to
-                };
-                let settled_restore = !moving && t.restoring;
-                if !moving {
-                    motion.transition = None;
-                }
-                (rect, moving, settled_restore)
-            };
-            let (r, moving, settled_restore) = next;
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-            );
-            if !moving {
-                KillTimer(hwnd, MOTION);
-                if settled_restore {
-                    chrome.motion.borrow_mut().restore = None;
-                }
+            if !expanded(hwnd) {
+                SendMessageW(hwnd, WM_COMMAND, MAXIMIZE as usize, 0);
             }
         }
     }
 }
 
 #[cfg(windows)]
-pub(crate) use native::{CLOSE, MAXIMIZE, MINIMIZE, install, is_button, refresh};
+pub(crate) use native::{
+    CLOSE, MAXIMIZE, MINIMIZE, install, is_button, maximize, refresh, set_accent,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn system_restore_unminimizes_without_expanding_the_tool_window() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        struct Window(windows_sys::Win32::Foundation::HWND);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                // SAFETY: the fixture owns this window and all its children.
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+        // SAFETY: the fixture stays offscreen and is shown without activation.
+        unsafe {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let window = Window(CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                null(),
+                WS_OVERLAPPEDWINDOW,
+                -32000,
+                -32000,
+                500,
+                400,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            ));
+            assert!(!window.0.is_null());
+            install(window.0, true, true).unwrap();
+            ShowWindow(window.0, SW_SHOWMINNOACTIVE);
+            assert_ne!(IsIconic(window.0), 0, "the fixture must be minimized");
+            SendMessageW(window.0, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+            assert_eq!(
+                IsIconic(window.0),
+                0,
+                "Restore must unminimize the tool window"
+            );
+            assert_eq!(
+                SendMessageW(window.0, WM_NCACTIVATE, 0, 0),
+                1,
+                "deactivation must not repaint a native non-client frame"
+            );
+            let property: Vec<u16> = "HiyoDynaExpanded\0".encode_utf16().collect();
+            assert!(
+                GetPropW(window.0, property.as_ptr()).is_null(),
+                "restoring from minimize must retain the normal size"
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "Creates native tool hosts and checks real child controls; run serially"]
-    fn island_surface_keeps_native_edit_without_taskbar_or_minimize() {
+    fn utility_frame_keeps_native_edit_and_requested_minimize() {
         use std::ptr::{null, null_mut};
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         unsafe {
@@ -667,15 +680,10 @@ mod tests {
             );
             assert_ne!(ex & WS_EX_TOOLWINDOW, 0);
             assert_eq!(GetWindow(host, GW_OWNER), owner);
-            assert!(GetDlgItem(host, MINIMIZE).is_null());
+            assert!(!GetDlgItem(host, MINIMIZE).is_null());
+            assert_ne!(GetWindowLongW(host, GWL_STYLE) as u32 & WS_MINIMIZEBOX, 0);
             SendMessageW(host, WM_COMMAND, MAXIMIZE as usize, 0);
-            for _ in 0..160 {
-                SendMessageW(host, WM_TIMER, 0x4953, 0);
-            }
             SendMessageW(host, WM_COMMAND, MAXIMIZE as usize, 0);
-            for _ in 0..160 {
-                SendMessageW(host, WM_TIMER, 0x4953, 0);
-            }
             let mut text = [0u16; 64];
             let len = GetWindowTextW(edit, text.as_mut_ptr(), text.len() as i32);
             assert_eq!(
@@ -700,8 +708,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Creates a native utility host and reverses real expand/restore transitions; run serially"]
-    fn expand_restore_reversals_preserve_the_original_rectangle() {
+    #[ignore = "Creates a native utility host and toggles real expand/restore transitions; run serially"]
+    fn expand_restore_returns_the_original_rectangle() {
         use std::ptr::{null, null_mut};
         use windows_sys::Win32::Foundation::{HWND, RECT};
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -737,27 +745,13 @@ mod tests {
                 bottom: 520,
             };
             SendMessageW(host, WM_COMMAND, MAXIMIZE as usize, 0);
-            for _ in 0..8 {
-                SendMessageW(host, WM_TIMER, 0x4953, 0);
-            }
             SendMessageW(host, WM_COMMAND, MAXIMIZE as usize, 0);
-            for _ in 0..3 {
-                SendMessageW(host, WM_TIMER, 0x4953, 0);
-            }
-            SendMessageW(host, WM_COMMAND, MAXIMIZE as usize, 0);
-            for _ in 0..4 {
-                SendMessageW(host, WM_TIMER, 0x4953, 0);
-            }
-            SendMessageW(host, WM_COMMAND, MAXIMIZE as usize, 0);
-            for _ in 0..200 {
-                SendMessageW(host, WM_TIMER, 0x4953, 0);
-            }
             let mut restored = RECT::default();
             GetWindowRect(host, &mut restored);
             assert_eq!(
                 (restored.left, restored.top, restored.right, restored.bottom,),
                 (original.left, original.top, original.right, original.bottom),
-                "reversals must not capture an intermediate rectangle"
+                "a restore must return the rectangle captured at expansion"
             );
             SetWindowPos(
                 host,
@@ -769,13 +763,7 @@ mod tests {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             SendMessageW(host, WM_COMMAND, MAXIMIZE as usize, 0);
-            for _ in 0..200 {
-                SendMessageW(host, WM_TIMER, 0x4953, 0);
-            }
             SendMessageW(host, WM_COMMAND, MAXIMIZE as usize, 0);
-            for _ in 0..200 {
-                SendMessageW(host, WM_TIMER, 0x4953, 0);
-            }
             GetWindowRect(host, &mut restored);
             assert_eq!(
                 (restored.left, restored.top, restored.right, restored.bottom,),

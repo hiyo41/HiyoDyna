@@ -51,7 +51,14 @@ pub(crate) fn toggle() -> Result<bool, String> {
 }
 
 fn choose_target(installed: Option<PathBuf>, current: &Path) -> PathBuf {
-    installed.unwrap_or_else(|| current.to_path_buf())
+    // Registration must launch the binary the user is actually running. The
+    // installed copy is only a fallback for cargo target builds, which are not
+    // a sensible autostart target.
+    if crate::update::is_dev_build_path(current) {
+        installed.unwrap_or_else(|| current.to_path_buf())
+    } else {
+        current.to_path_buf()
+    }
 }
 
 fn installed_exe() -> Option<PathBuf> {
@@ -176,12 +183,33 @@ mod tests {
     }
 
     #[test]
-    fn prefers_the_installed_executable() {
+    fn prefers_the_running_executable_except_for_cargo_builds() {
         let installed =
             PathBuf::from("C:\\Users\\me\\AppData\\Local\\Programs\\HiyoDyna\\HiyoDyna.exe");
-        let current = Path::new("C:\\Repo\\target\\release\\hiyodyna.exe");
-        assert_eq!(choose_target(Some(installed.clone()), current), installed);
-        assert_eq!(choose_target(None, current), current);
+        let development = Path::new("C:\\Repo\\target\\release\\hiyodyna.exe");
+        assert_eq!(
+            choose_target(Some(installed.clone()), development),
+            installed
+        );
+        assert_eq!(choose_target(None, development), development);
+        let portable = Path::new("D:\\Portable\\HiyoDyna.exe");
+        assert_eq!(choose_target(Some(installed), portable), portable);
+    }
+
+    #[test]
+    fn target_triple_builds_use_the_installed_autostart_copy() {
+        let installed = PathBuf::from(r"C:\Apps\HiyoDyna.exe");
+        for current in [
+            r"C:\Repo\target\x86_64-pc-windows-msvc\release\hiyodyna.exe",
+            r"C:\Repo\target\x86_64-pc-windows-gnu\debug\hiyodyna.exe",
+        ] {
+            assert_eq!(
+                choose_target(Some(installed.clone()), Path::new(current)),
+                installed
+            );
+        }
+        let portable = Path::new(r"C:\Portable\target\custom-folder\release\HiyoDyna.exe");
+        assert_eq!(choose_target(Some(installed), portable), portable);
     }
 
     #[test]

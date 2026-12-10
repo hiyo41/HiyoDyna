@@ -6,7 +6,7 @@ import FeatureList from '../components/FeatureList.astro';
 import Lyrics from '../components/Lyrics.astro';
 import Faq from '../components/Faq.astro';
 import DownloadButton from '../components/DownloadButton.astro';
-import { DEFAULT_SETTINGS } from '../lib/settings';
+import { DEFAULT_SETTINGS, PLAYGROUND_DEFAULT_SETTINGS } from '../lib/settings';
 
 const base = import.meta.env.BASE_URL.endsWith('/')
   ? import.meta.env.BASE_URL
@@ -108,8 +108,13 @@ const source = 'https://github.com/hiyo41/HiyoDyna';
         <div class="section-head">
           <h2>The main controls, live.</h2>
           <p class="lede">
-            The look controls from the tray, without the tray. Change the spring, the accent, or the
+            Try the appearance controls from Settings. Change the spring, the accent, or the
             clock and watch the capsule respond.
+          </p>
+          <p class="lede">
+            In the app, right-click the Island or tray icon for Clock, Music player, Resume following lyrics,
+            Find lyrics…, Fade and click through, Settings…, and Exit. Open Settings for detailed
+            options, including Start with Windows and update channels.
           </p>
         </div>
 
@@ -118,7 +123,7 @@ const source = 'https://github.com/hiyo41/HiyoDyna';
             <div class="playground__glow" aria-hidden="true"></div>
             <Island
               id="playground"
-              settings={DEFAULT_SETTINGS}
+              settings={PLAYGROUND_DEFAULT_SETTINGS}
               label="HiyoDyna clock settings preview"
               hint="Web preview · hover or tap"
             />
@@ -181,7 +186,7 @@ const source = 'https://github.com/hiyo41/HiyoDyna';
               <span class="install__num" aria-hidden="true">03</span>
               <div>
                 <h3>Run HiyoDyna.exe</h3>
-                <p>The capsule appears at the top of the primary display. Start with Windows is in the tray.</p>
+                <p>The capsule appears at the top of the primary display. Enable Start with Windows in Settings.</p>
               </div>
             </li>
           </ol>
@@ -195,13 +200,14 @@ const source = 'https://github.com/hiyo41/HiyoDyna';
                 the release page.
               </li>
               <li>Settings live in <code>%APPDATA%\HiyoDyna\settings.ini</code>.</li>
-              <li>Start with Windows is optional, from the tray.</li>
+              <li>Start with Windows is optional, in Settings.</li>
             </ul>
             <h3>Updates</h3>
             <p>
               Build follows pre-releases; Stable follows official releases. Until the first official
               release, Stable uses the newest pre-release. Portable builds start on Stable; setup
-              installs start on Build. Both verify SHA-256 before applying.
+              installs start on Build. Both verify SHA-256 before applying. Select a channel or
+              check for published releases in Settings.
             </p>
             <h3>Source install</h3>
             <p>
@@ -212,7 +218,7 @@ const source = 'https://github.com/hiyo41/HiyoDyna';
             </p>
             <h3>Uninstall</h3>
             <p>
-              Portable: turn off Start with Windows, exit the app, delete{' '}
+              Portable: turn off Start with Windows in Settings, exit the app, delete{' '}
               <code>HiyoDyna.exe</code>, and remove <code>%APPDATA%\HiyoDyna</code> for settings.
             </p>
             <p>
@@ -548,6 +554,11 @@ const source = 'https://github.com/hiyo41/HiyoDyna';
   }
 
   @media (max-width: 720px) {
+    .site-header__inner {
+      flex-wrap: wrap;
+      row-gap: 8px;
+    }
+
     .site-header__nav {
       gap: 16px;
     }

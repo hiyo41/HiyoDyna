@@ -1,10 +1,25 @@
 param(
-    [switch]$KeepSettings
+    [switch]$KeepSettings,
+    [string]$InstallDir,
+    [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
 
-$InstallDir = $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+    $InstallDir = $PSScriptRoot
+}
+$InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\', '/')
+$root = [IO.Path]::GetPathRoot($InstallDir).TrimEnd('\', '/')
+if ([string]::IsNullOrWhiteSpace($InstallDir) -or $InstallDir -eq $root) {
+    Write-Host "Refusing to remove '$InstallDir': it is not an installation directory."
+    exit 1
+}
+if (-not $Force -and -not (Test-Path -LiteralPath (Join-Path $InstallDir "HiyoDyna.exe"))) {
+    Write-Host "Refusing to remove $InstallDir because it does not contain HiyoDyna.exe."
+    Write-Host "Pass -InstallDir <path> to choose the installation or -Force to remove it anyway."
+    exit 1
+}
 $DataDir = Join-Path $env:LOCALAPPDATA "HiyoDyna"
 $SettingsDir = Join-Path $env:APPDATA "HiyoDyna"
 $StartupDir = [Environment]::GetFolderPath("Startup")
@@ -47,22 +62,75 @@ function Remove-LegacyWatcher {
 }
 
 function Stop-Apps {
-    $processes = @(Get-Process -Name "HiyoDyna", "hiyodyna" -ErrorAction SilentlyContinue)
-    foreach ($process in $processes) {
-        $null = $process.CloseMainWindow()
-    }
+    $processes = @(Get-Process -Name "HiyoDyna" -ErrorAction SilentlyContinue)
     if ($processes.Count -eq 0) {
         return
     }
-    $deadline = (Get-Date).AddSeconds(3)
-    while ((Get-Date) -lt $deadline) {
-        $remaining = @(Get-Process -Name "HiyoDyna", "hiyodyna" -ErrorAction SilentlyContinue)
+    if (-not ("HiyoDyna.UninstallAppShutdown" -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace HiyoDyna {
+    public static class UninstallAppShutdown {
+        private delegate bool WindowCallback(IntPtr window, IntPtr parameter);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool EnumWindows(WindowCallback callback, IntPtr parameter);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassNameW(IntPtr window, StringBuilder name, int length);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool PostMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+        public static void RequestClose(int processId) {
+            EnumWindows(delegate(IntPtr window, IntPtr parameter) {
+                uint ownerId;
+                GetWindowThreadProcessId(window, out ownerId);
+                if (ownerId == (uint)processId) {
+                    var className = new StringBuilder(256);
+                    // Closing a debug build's console can terminate it before UI cleanup.
+                    if (GetClassNameW(window, className, className.Capacity) > 0 &&
+                        className.ToString() != "ConsoleWindowClass") {
+                        PostMessageW(window, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+    }
+}
+'@
+    }
+    # EnumWindows includes tool windows that .NET's MainWindowHandle skips.
+    foreach ($process in $processes) {
+        if (-not $process.HasExited) {
+            [HiyoDyna.UninstallAppShutdown]::RequestClose($process.Id)
+        }
+    }
+    $shutdown = [Diagnostics.Stopwatch]::StartNew()
+    while ($shutdown.Elapsed.TotalSeconds -lt 3) {
+        $remaining = @(Get-Process -Name "HiyoDyna" -ErrorAction SilentlyContinue)
         if ($remaining.Count -eq 0) {
             return
         }
+        # An update helper may launch a replacement, or create its window later.
+        foreach ($process in $remaining) {
+            if (-not $process.HasExited) {
+                [HiyoDyna.UninstallAppShutdown]::RequestClose($process.Id)
+            }
+        }
         Start-Sleep -Milliseconds 200
     }
-    Get-Process -Name "HiyoDyna", "hiyodyna" -ErrorAction SilentlyContinue |
+    Get-Process -Name "HiyoDyna" -ErrorAction SilentlyContinue |
+        Where-Object { -not $_.HasExited } |
         Stop-Process -Force -ErrorAction SilentlyContinue
 }
 
@@ -70,10 +138,14 @@ Stop-LegacyWatcher
 Stop-Apps
 Remove-LegacyWatcher
 
-$desktopShortcut = Join-Path ([Environment]::GetFolderPath("Desktop")) "HiyoDyna.lnk"
-Remove-Item -LiteralPath $desktopShortcut -Force -ErrorAction SilentlyContinue
-$startMenuDir = Join-Path ([Environment]::GetFolderPath("Programs")) "HiyoDyna"
-Remove-Item -LiteralPath $startMenuDir -Recurse -Force -ErrorAction SilentlyContinue
+$desktop = [Environment]::GetFolderPath("Desktop")
+if (-not [string]::IsNullOrWhiteSpace($desktop)) {
+    Remove-Item -LiteralPath (Join-Path $desktop "HiyoDyna.lnk") -Force -ErrorAction SilentlyContinue
+}
+$programs = [Environment]::GetFolderPath("Programs")
+if (-not [string]::IsNullOrWhiteSpace($programs)) {
+    Remove-Item -LiteralPath (Join-Path $programs "HiyoDyna") -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" `
     -Name "HiyoDyna" -ErrorAction SilentlyContinue

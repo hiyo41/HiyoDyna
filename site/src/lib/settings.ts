@@ -27,6 +27,12 @@ export const DEFAULT_SETTINGS: IslandSettings = {
   compactLyrics: true,
 };
 
+// Keep the clock controls visible before visitors try the lyric illustration.
+export const PLAYGROUND_DEFAULT_SETTINGS: IslandSettings = {
+  ...DEFAULT_SETTINGS,
+  compactLyrics: false,
+};
+
 export const ACCENTS: Record<Accent, string> = {
   ice: '#8FC7FF',
   amber: '#FFC478',

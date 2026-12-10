@@ -1,6 +1,6 @@
 # HiyoDyna
 
-A native Dynamic Island-style clock overlay for Windows, written in Rust and drawn with Win32 and GDI.
+A native Dynamic Island-style overlay for Windows with a live clock, media controls, and synchronized lyrics, written in Rust and drawn with Win32 and GDI.
 
 ## Platform
 

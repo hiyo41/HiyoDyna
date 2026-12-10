@@ -50,22 +50,75 @@ function Remove-LegacyWatcher {
 }
 
 function Stop-Apps {
-    $processes = @(Get-Process -Name "HiyoDyna", "hiyodyna" -ErrorAction SilentlyContinue)
+    $processes = @(Get-Process -Name "HiyoDyna" -ErrorAction SilentlyContinue)
     if ($processes.Count -eq 0) {
         return
     }
-    foreach ($process in $processes) {
-        $null = $process.CloseMainWindow()
+    if (-not ("HiyoDyna.SetupAppShutdown" -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace HiyoDyna {
+    public static class SetupAppShutdown {
+        private delegate bool WindowCallback(IntPtr window, IntPtr parameter);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool EnumWindows(WindowCallback callback, IntPtr parameter);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassNameW(IntPtr window, StringBuilder name, int length);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool PostMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+        public static void RequestClose(int processId) {
+            EnumWindows(delegate(IntPtr window, IntPtr parameter) {
+                uint ownerId;
+                GetWindowThreadProcessId(window, out ownerId);
+                if (ownerId == (uint)processId) {
+                    var className = new StringBuilder(256);
+                    // Closing a debug build's console can terminate it before UI cleanup.
+                    if (GetClassNameW(window, className, className.Capacity) > 0 &&
+                        className.ToString() != "ConsoleWindowClass") {
+                        PostMessageW(window, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
     }
-    $deadline = (Get-Date).AddSeconds(3)
-    while ((Get-Date) -lt $deadline) {
-        $remaining = @(Get-Process -Name "HiyoDyna", "hiyodyna" -ErrorAction SilentlyContinue)
+}
+'@
+    }
+    # EnumWindows includes tool windows that .NET's MainWindowHandle skips.
+    foreach ($process in $processes) {
+        if (-not $process.HasExited) {
+            [HiyoDyna.SetupAppShutdown]::RequestClose($process.Id)
+        }
+    }
+    $shutdown = [Diagnostics.Stopwatch]::StartNew()
+    while ($shutdown.Elapsed.TotalSeconds -lt 3) {
+        $remaining = @(Get-Process -Name "HiyoDyna" -ErrorAction SilentlyContinue)
         if ($remaining.Count -eq 0) {
             return
         }
+        # An update helper may launch a replacement, or create its window later.
+        foreach ($process in $remaining) {
+            if (-not $process.HasExited) {
+                [HiyoDyna.SetupAppShutdown]::RequestClose($process.Id)
+            }
+        }
         Start-Sleep -Milliseconds 200
     }
-    Get-Process -Name "HiyoDyna", "hiyodyna" -ErrorAction SilentlyContinue |
+    Get-Process -Name "HiyoDyna" -ErrorAction SilentlyContinue |
+        Where-Object { -not $_.HasExited } |
         Stop-Process -Force -ErrorAction SilentlyContinue
 }
 

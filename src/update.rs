@@ -49,11 +49,25 @@ struct BuildIdentity {
 
 impl BuildIdentity {
     fn from_metadata(text: &str) -> Self {
-        let published = json_string(text, "releasePublishedAt")
-            .and_then(|time| parse_rfc3339(&time))
-            .or_else(|| json_string(text, "installedAt").and_then(|time| parse_rfc3339(&time)));
+        let Ok(metadata) = parse_json(text) else {
+            return Self::default();
+        };
+        let published = metadata
+            .get("releasePublishedAt")
+            .and_then(serde_json::Value::as_str)
+            .and_then(parse_rfc3339)
+            .or_else(|| {
+                metadata
+                    .get("installedAt")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(parse_rfc3339)
+            });
         Self {
-            tag: json_string(text, "releaseTag").filter(|tag| !tag.trim().is_empty()),
+            tag: metadata
+                .get("releaseTag")
+                .and_then(serde_json::Value::as_str)
+                .filter(|tag| !tag.trim().is_empty())
+                .map(str::to_owned),
             published,
         }
     }
@@ -186,7 +200,9 @@ impl CheckSession {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            self.status = CheckStatus::Error("An earlier update check is still finishing".into());
+            self.status = CheckStatus::Error(
+                crate::i18n::tr("An earlier update check is still finishing").into(),
+            );
             return false;
         }
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -419,18 +435,44 @@ fn latest_release_url() -> String {
 }
 
 fn parse_atom(text: &str) -> Vec<Release> {
-    text.split("<entry>")
-        .skip(1)
+    let Ok(document) = roxmltree::Document::parse(text) else {
+        return Vec::new();
+    };
+    let root = document.root_element();
+    let namespace = root.tag_name().namespace();
+    if !matches!(namespace, None | Some("http://www.w3.org/2005/Atom")) {
+        return Vec::new();
+    }
+    let is_atom_element = |node: roxmltree::Node<'_, '_>, name| {
+        node.is_element()
+            && node.tag_name().namespace() == namespace
+            && node.tag_name().name() == name
+    };
+    let release_prefix = format!("https://github.com/{}/releases/tag/", repo_slug());
+    root.children()
+        .filter(|_| is_atom_element(root, "feed"))
+        .chain(std::iter::once(root).filter(|_| is_atom_element(root, "entry")))
+        .filter(|entry| is_atom_element(*entry, "entry"))
         .filter_map(|entry| {
             let tag = entry
-                .split_once("/releases/tag/")
-                .and_then(|(_, rest)| rest.split('"').next())
-                .map(str::trim)
-                // Only tags matching the release convention may ever stage a
-                // binary; a malformed or hostile feed entry must not reach the
-                // download URL below.
-                .filter(|tag| is_valid_tag(tag))?;
-            let published = between(entry, "<updated>", "</updated>")?;
+                .children()
+                .filter(|link| {
+                    is_atom_element(*link, "link")
+                        && link.attribute("rel").unwrap_or("alternate") == "alternate"
+                        && link
+                            .attribute("type")
+                            .is_none_or(|kind| kind.eq_ignore_ascii_case("text/html"))
+                })
+                .filter_map(|link| link.attribute("href"))
+                .filter_map(|href| href.strip_prefix(&release_prefix))
+                // Only the entry's release page may supply a validated tag;
+                // release notes can contain links to other releases.
+                .find(|tag| is_valid_tag(tag))?;
+            let published = entry
+                .children()
+                .find(|node| is_atom_element(*node, "updated"))?
+                .text()?
+                .trim();
             Some(Release {
                 tag: tag.to_string(),
                 published: published.to_string(),
@@ -440,39 +482,128 @@ fn parse_atom(text: &str) -> Vec<Release> {
 }
 
 fn parse_latest_json(text: &str) -> Result<Release, String> {
-    let tag = json_string(text, "tag_name").ok_or("release JSON has no tag_name")?;
-    if !is_official_tag(&tag) {
+    let release = parse_json(text).map_err(|error| format!("invalid release JSON: {error}"))?;
+    let tag = release
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("release JSON has no tag_name")?;
+    if !is_official_tag(tag) {
         return Err(format!(
             "release tag {tag:?} does not match the official release convention"
         ));
     }
-    let published = json_string(text, "published_at").ok_or("release JSON has no published_at")?;
-    Ok(Release { tag, published })
+    let published = release
+        .get("published_at")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("release JSON has no published_at")?;
+    Ok(Release {
+        tag: tag.to_owned(),
+        published: published.to_owned(),
+    })
 }
 
+#[cfg(test)]
 fn select_from_atom(entries: &[Release], channel: UpdateChannel) -> Option<Release> {
-    match channel {
-        UpdateChannel::Build => entries
-            .iter()
-            .filter(|entry| is_pre_release(&entry.tag))
-            .max_by(|left, right| {
-                let left = left.tag.trim_start_matches("pre-").trim_start_matches('0');
-                let right = right.tag.trim_start_matches("pre-").trim_start_matches('0');
-                left.len().cmp(&right.len()).then_with(|| left.cmp(right))
-            })
-            .cloned(),
-        UpdateChannel::Stable => entries
-            .iter()
-            .find(|entry| is_official_tag(&entry.tag))
-            .cloned()
-            .or_else(|| select_from_atom(entries, UpdateChannel::Build)),
-    }
+    candidate_releases(channel, None, entries)
+        .into_iter()
+        .next()
 }
 
+#[cfg(test)]
 fn stable_candidate(latest: Option<Release>, atom: &[Release]) -> Option<Release> {
-    latest
-        .filter(|release| is_official_tag(&release.tag))
-        .or_else(|| select_from_atom(atom, UpdateChannel::Stable))
+    candidate_releases(UpdateChannel::Stable, latest, atom)
+        .into_iter()
+        .next()
+}
+
+fn pre_release_number(tag: &str) -> u64 {
+    tag.strip_prefix("pre-")
+        .and_then(|number| number.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Newest `pre-N` first: the atom feed is ordered by last-edit time, so an
+/// edited old release can sit above a newer one.
+fn pre_releases_newest_first(atom: &[Release]) -> Vec<&Release> {
+    let mut releases: Vec<&Release> = atom
+        .iter()
+        .filter(|entry| is_pre_release(&entry.tag))
+        .collect();
+    releases.sort_by_key(|release| std::cmp::Reverse(pre_release_number(&release.tag)));
+    releases
+}
+
+/// Ordered releases to consider for a channel: the preferred kind first, and
+/// every later entry as a fallback instead of committing to one release before
+/// its `should_apply` guard runs.
+fn candidate_releases(
+    channel: UpdateChannel,
+    latest: Option<Release>,
+    atom: &[Release],
+) -> Vec<Release> {
+    fn push_unique(candidates: &mut Vec<Release>, release: &Release) {
+        if !candidates
+            .iter()
+            .any(|existing| existing.tag == release.tag)
+        {
+            candidates.push(release.clone());
+        }
+    }
+    let mut candidates = Vec::new();
+    match channel {
+        UpdateChannel::Build => {
+            for entry in pre_releases_newest_first(atom) {
+                push_unique(&mut candidates, entry);
+            }
+        }
+        UpdateChannel::Stable => {
+            for release in latest
+                .iter()
+                .filter(|release| is_official_tag(&release.tag))
+            {
+                push_unique(&mut candidates, release);
+            }
+            for entry in atom.iter().filter(|entry| is_official_tag(&entry.tag)) {
+                push_unique(&mut candidates, entry);
+            }
+            for entry in pre_releases_newest_first(atom) {
+                push_unique(&mut candidates, entry);
+            }
+        }
+    }
+    candidates
+}
+
+/// The first candidate that is not blocked by an earlier failure and that the
+/// downgrade guard accepts. The feed is ordered by last-edit time, so a
+/// rejected first entry must not hide a newer release further down.
+fn choose_release<'a>(
+    candidates: &'a [Release],
+    failed_tag: Option<&str>,
+    applied_tag: Option<&str>,
+    applied_time: Option<i64>,
+    installed_time: Option<i64>,
+    embedded_tag: Option<&str>,
+) -> Option<&'a Release> {
+    for release in candidates {
+        if failed_tag == Some(release.tag.as_str()) {
+            log(&format!(
+                "skipping {} after an earlier apply failure",
+                release.tag
+            ));
+            continue;
+        }
+        if should_apply(
+            release,
+            applied_tag,
+            applied_time,
+            installed_time,
+            embedded_tag,
+        ) {
+            return Some(release);
+        }
+    }
+    None
 }
 
 fn parse_rfc3339(text: &str) -> Option<i64> {
@@ -574,23 +705,30 @@ fn tag_is_newer(candidate: &str, applied: &str) -> Option<bool> {
 }
 
 fn select_release(channel: UpdateChannel) -> Result<Option<Release>, String> {
+    Ok(select_candidates(channel)?.into_iter().next())
+}
+
+fn select_candidates(channel: UpdateChannel) -> Result<Vec<Release>, String> {
     match channel {
-        UpdateChannel::Build => Ok(select_from_atom(&fetch_atom()?, channel)),
+        UpdateChannel::Build => Ok(candidate_releases(channel, None, &fetch_atom()?)),
         UpdateChannel::Stable => match crate::net::get(&latest_release_url(), 1024 * 1024) {
             Ok(bytes) => {
                 let text = String::from_utf8(bytes)
                     .map_err(|error| format!("release JSON is not UTF-8: {error}"))?;
                 // A non-conforming latest tag degrades to the atom feed just
                 // like a missing release instead of failing the channel.
-                match parse_latest_json(&text) {
-                    Ok(release) => Ok(Some(release)),
+                let latest = match parse_latest_json(&text) {
+                    Ok(release) => Some(release),
                     Err(error) => {
                         log(&format!("could not use the latest release: {error}"));
-                        Ok(stable_candidate(None, &fetch_atom()?))
+                        None
                     }
-                }
+                };
+                Ok(candidate_releases(channel, latest, &fetch_atom()?))
             }
-            Err(error) if error.status == Some(404) => Ok(stable_candidate(None, &fetch_atom()?)),
+            Err(error) if error.status == Some(404) => {
+                Ok(candidate_releases(channel, None, &fetch_atom()?))
+            }
             Err(error) => Err(error.to_string()),
         },
     }
@@ -603,18 +741,9 @@ fn fetch_atom() -> Result<Vec<Release>, String> {
     Ok(parse_atom(&text))
 }
 
-fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
-    let (_, rest) = text.split_once(start)?;
-    let (value, _) = rest.split_once(end)?;
-    Some(value.trim())
-}
-
-fn json_string(text: &str, key: &str) -> Option<String> {
-    let (_, rest) = text.split_once(&format!("\"{key}\""))?;
-    let (_, rest) = rest.split_once(':')?;
-    let rest = rest.trim_start().strip_prefix('"')?;
-    let (value, _) = rest.split_once('"')?;
-    Some(value.to_string())
+fn parse_json(text: &str) -> Result<serde_json::Value, serde_json::Error> {
+    // Windows PowerShell writes install.json with a UTF-8 BOM.
+    serde_json::from_str(text.trim_start_matches('\u{feff}'))
 }
 
 fn is_pre_release(tag: &str) -> bool {
@@ -844,8 +973,8 @@ fn installed_time_near(exe: &Path) -> Option<i64> {
 }
 
 fn installed_time_from(install_json: Option<&str>) -> Option<i64> {
-    let text = install_json?;
-    parse_rfc3339(&json_string(text, "installedAt")?)
+    let metadata = parse_json(install_json?).ok()?;
+    parse_rfc3339(metadata.get("installedAt")?.as_str()?)
 }
 
 fn epoch_seconds(time: std::time::SystemTime) -> Option<i64> {
@@ -1160,6 +1289,15 @@ pub(crate) fn run_apply_helper() {
     let Some(_guard) = acquire_update_mutex() else {
         return;
     };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            log(&format!(
+                "the update helper could not locate its exe: {error}"
+            ));
+            return;
+        }
+    };
     let handle = unsafe {
         OpenProcess(
             PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -1178,19 +1316,12 @@ pub(crate) fn run_apply_helper() {
         log(&format!("the previous process {pid} already exited"));
     } else {
         // The pid arrives on the command line, so any local caller could pass
-        // an unrelated process. Only wait for a process that really is
-        // HiyoDyna; everything else refuses the swap.
-        let mut image = [0_u16; 1024];
-        let mut length = image.len() as u32;
-        let named =
-            unsafe { QueryFullProcessImageNameW(handle, 0, image.as_mut_ptr(), &mut length) } != 0;
-        let is_hiyo = named
-            .then(|| String::from_utf16_lossy(&image[..length as usize]))
-            .is_some_and(|path| {
-                path.rsplit(['\\', '/'])
-                    .next()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("HiyoDyna.exe"))
-            });
+        // an unrelated process. Only wait for a process that really is this
+        // executable; the installed file may legitimately be renamed, so
+        // identity is the full path, not the conventional file name.
+        let is_hiyo = process_image_path(handle).is_some_and(|path| {
+            same_executable_path(&path.to_string_lossy(), &exe.to_string_lossy())
+        });
         if !is_hiyo {
             log(&format!(
                 "process {pid} is not HiyoDyna; refusing to apply the update"
@@ -1206,15 +1337,6 @@ pub(crate) fn run_apply_helper() {
         }
     }
 
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(error) => {
-            log(&format!(
-                "the update helper could not locate its exe: {error}"
-            ));
-            return;
-        }
-    };
     let channel = Settings::load().update;
     let paths = stage_paths(&exe);
     if !paths.manifest.is_file() {
@@ -1346,41 +1468,38 @@ fn perform_check(channel: UpdateChannel) -> CheckOutcome {
         return CheckOutcome::Status(UpdateResult::UpToDate);
     }
 
-    let release = match select_release(channel) {
-        Ok(Some(release)) => release,
-        Ok(None) => {
-            log(&format!("no {} release is available", channel.label()));
-            return CheckOutcome::Status(UpdateResult::NoRelease);
-        }
+    let candidates = match select_candidates(channel) {
+        Ok(candidates) => candidates,
         Err(error) => {
             log(&format!("the {} check failed: {error}", channel.label()));
             return CheckOutcome::Status(UpdateResult::Failed);
         }
     };
+    let Some(first) = candidates.first() else {
+        log(&format!("no {} release is available", channel.label()));
+        return CheckOutcome::Status(UpdateResult::NoRelease);
+    };
 
     let state = read_state(&exe);
-    if state.failed_tag.as_deref() == Some(release.tag.as_str()) {
-        log(&format!(
-            "skipping {} after an earlier apply failure",
-            release.tag
-        ));
-        return CheckOutcome::Status(UpdateResult::UpToDate);
-    }
     let applied_time = state.applied_published.as_deref().and_then(parse_rfc3339);
-    if !should_apply(
-        &release,
+    let release = match choose_release(
+        &candidates,
+        state.failed_tag.as_deref(),
         state.applied_tag.as_deref(),
         applied_time,
         installed_time_near(&exe),
         BUILD_TAG,
     ) {
-        log(&format!(
-            "{} is up to date ({})",
-            channel.label(),
-            release.tag
-        ));
-        return CheckOutcome::Status(UpdateResult::UpToDate);
-    }
+        Some(release) => release.clone(),
+        None => {
+            log(&format!(
+                "{} is up to date ({})",
+                channel.label(),
+                first.tag
+            ));
+            return CheckOutcome::Status(UpdateResult::UpToDate);
+        }
+    };
 
     // A channel switch or an exiting app invalidates the work before any
     // bytes move; these were previously checked only after the download.
@@ -1455,7 +1574,49 @@ fn pending_action_from(
     }
 }
 
-fn is_dev_build_path(path: &Path) -> bool {
+fn normalize_exe_path(path: &Path) -> String {
+    let path = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if let Some(rest) = path.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{rest}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+    }
+}
+
+fn process_image_path(handle: HANDLE) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    // Extended Windows executable paths can occupy 32,767 UTF-16 units.
+    let mut image = vec![0_u16; 32_768];
+    let mut length = image.len() as u32;
+    // SAFETY: the output buffer has length writable UTF-16 units. The OS
+    // validates the process handle and reports query failure without a path.
+    if unsafe { QueryFullProcessImageNameW(handle, 0, image.as_mut_ptr(), &mut length) } == 0 {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_wide(
+        &image[..length as usize],
+    )))
+}
+
+fn same_executable_path(a: &str, b: &str) -> bool {
+    let (a, b) = (
+        normalize_exe_path(Path::new(a)),
+        normalize_exe_path(Path::new(b)),
+    );
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(&a), fs::canonicalize(&b)) {
+        (Ok(a), Ok(b)) => normalize_exe_path(&a) == normalize_exe_path(&b),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_dev_build_path(path: &Path) -> bool {
     let mut components = path.components().peekable();
     while let Some(component) = components.next() {
         if component
@@ -1467,6 +1628,20 @@ fn is_dev_build_path(path: &Path) -> bool {
             let next = next.as_os_str().to_string_lossy();
             if next.eq_ignore_ascii_case("debug") || next.eq_ignore_ascii_case("release") {
                 return true;
+            }
+            if next
+                .split_once("-pc-windows-")
+                .is_some_and(|(architecture, abi)| {
+                    !architecture.is_empty() && matches!(abi, "msvc" | "gnu" | "gnullvm")
+                })
+            {
+                components.next();
+                if components.peek().is_some_and(|profile| {
+                    let profile = profile.as_os_str().to_string_lossy();
+                    profile.eq_ignore_ascii_case("debug") || profile.eq_ignore_ascii_case("release")
+                }) {
+                    return true;
+                }
             }
         }
     }
@@ -2118,6 +2293,82 @@ mod tests {
     }
 
     #[test]
+    fn release_json_reads_top_level_fields_and_decodes_escapes() {
+        let release = super::parse_latest_json(
+            r#"{"body":{"tag_name":"v9.9.9-9","published_at":"2099-01-01T00:00:00Z"},"tag_name":"v0.0.1\u002d3","published_at":"2026-11-19T09:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(release.tag, "v0.0.1-3");
+        assert_eq!(release.published, "2026-11-19T09:00:00Z");
+    }
+
+    #[test]
+    fn release_json_rejects_nested_fields_and_malformed_documents() {
+        for text in [
+            r#"{"body":{"tag_name":"v0.0.1-3","published_at":"2026-11-19T09:00:00Z"}}"#,
+            r#"{"tag_name":"v0.0.1-3","published_at":"2026-11-19T09:00:00Z""#,
+            r#"[{"tag_name":"v0.0.1-3","published_at":"2026-11-19T09:00:00Z"}]"#,
+        ] {
+            assert!(super::parse_latest_json(text).is_err(), "input {text:?}");
+        }
+    }
+
+    #[test]
+    fn install_metadata_uses_top_level_fields_and_accepts_a_utf8_bom() {
+        let text = concat!(
+            "\u{feff}",
+            r#"{"notes":{"releaseTag":"pre-99","installedAt":"2099-01-01T00:00:00Z"},"releaseTag":"pre\u002d2","installedAt":"2026-11-19T09:00:00Z"}"#,
+        );
+        let identity = super::BuildIdentity::from_metadata(text);
+        assert_eq!(identity.tag.as_deref(), Some("pre-2"));
+        assert_eq!(identity.published, Some(1_795_078_800));
+        assert_eq!(super::installed_time_from(Some(text)), Some(1_795_078_800));
+
+        let nested = r#"{"notes":{"releaseTag":"pre-99","installedAt":"2099-01-01T00:00:00Z"}}"#;
+        let identity = super::BuildIdentity::from_metadata(nested);
+        assert_eq!(identity.tag, None);
+        assert_eq!(identity.published, None);
+        assert_eq!(super::installed_time_from(Some(nested)), None);
+    }
+
+    #[test]
+    fn atom_uses_the_entry_alternate_html_link_and_timestamp() {
+        let entries = super::parse_atom(
+            r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+                <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml">
+                    <a href="https://github.com/hiyo41/HiyoDyna/releases/tag/pre-99">Old notes</a>
+                    <updated>2099-01-01T00:00:00Z</updated>
+                </div></content>
+                <link rel="enclosure" type="text/html" href="https://github.com/hiyo41/HiyoDyna/releases/tag/pre-98"/>
+                <link rel="alternate" type="application/atom+xml" href="https://github.com/hiyo41/HiyoDyna/releases/tag/pre-97"/>
+                <link type="text/html" href="https://github.com/hiyo41/HiyoDyna/releases/tag/pre&#45;3" rel="alternate"/>
+                <updated>2026-11-19T09:00:00Z</updated>
+            </entry></feed>"#,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].tag, "pre-3");
+        assert_eq!(entries[0].published, "2026-11-19T09:00:00Z");
+    }
+
+    #[test]
+    fn atom_ignores_release_note_links_and_foreign_release_urls() {
+        let entries = super::parse_atom(
+            r#"<feed xmlns="http://www.w3.org/2005/Atom">
+                <entry><updated>2026-11-19T09:00:00Z</updated>
+                    <content type="html">&lt;a href="https://github.com/hiyo41/HiyoDyna/releases/tag/pre-99"&gt;Notes&lt;/a&gt;</content>
+                </entry>
+                <entry><updated>2026-11-19T09:00:00Z</updated>
+                    <link rel="alternate" type="text/html" href="https://example.com/hiyo41/HiyoDyna/releases/tag/pre-98"/>
+                </entry>
+                <entry><updated>2026-11-19T09:00:00Z</updated>
+                    <link rel="alternate" type="text/html" href="https://github.com/someone/Other/releases/tag/pre-97"/>
+                </entry>
+            </feed>"#,
+        );
+        assert!(entries.is_empty(), "unexpected releases: {entries:?}");
+    }
+
+    #[test]
     fn build_selection_ignores_feed_order_when_an_older_prerelease_was_edited() {
         let entries = vec![
             release("pre-7", "2099-01-01T00:00:00Z"),
@@ -2239,10 +2490,10 @@ mod tests {
             .is_err()
         );
         let entries = super::parse_atom(
-            r#"<entry><updated>2026-11-19T10:00:00Z</updated>
+            r#"<feed><entry><updated>2026-11-19T10:00:00Z</updated>
         <link href="https://github.com/hiyo41/HiyoDyna/releases/tag/vfoo"/></entry>
         <entry><updated>2026-11-18T10:00:00Z</updated>
-        <link href="https://github.com/hiyo41/HiyoDyna/releases/tag/v0.0.1-2"/></entry>"#,
+        <link href="https://github.com/hiyo41/HiyoDyna/releases/tag/v0.0.1-2"/></entry></feed>"#,
         );
         assert_eq!(
             super::select_from_atom(&entries, UpdateChannel::Stable)
@@ -2267,6 +2518,149 @@ mod tests {
     }
 
     #[test]
+    fn candidate_releases_order_official_then_pre_releases() {
+        let atom = super::parse_atom(ATOM);
+        let official = super::Release {
+            tag: "v0.0.1-3".into(),
+            published: "2026-11-19T10:00:00Z".into(),
+        };
+        let tags = |candidates: Vec<super::Release>| -> Vec<String> {
+            candidates.into_iter().map(|release| release.tag).collect()
+        };
+        assert_eq!(
+            tags(super::candidate_releases(
+                UpdateChannel::Stable,
+                Some(official),
+                &atom
+            )),
+            ["v0.0.1-3", "pre-2", "pre-1"]
+        );
+        assert_eq!(
+            tags(super::candidate_releases(UpdateChannel::Build, None, &atom)),
+            ["pre-2", "pre-1"]
+        );
+    }
+
+    #[test]
+    fn choose_release_tries_candidates_after_a_rejected_first_entry() {
+        let candidates = vec![
+            super::Release {
+                tag: "pre-4".into(),
+                published: "2026-12-01T10:00:00Z".into(),
+            },
+            super::Release {
+                tag: "pre-5".into(),
+                published: "2026-12-02T10:00:00Z".into(),
+            },
+        ];
+        // The first feed entry is the installed release; the newer one is next.
+        let chosen = super::choose_release(&candidates, None, Some("pre-4"), None, None, None);
+        assert_eq!(
+            chosen.map(|release| release.tag.as_str()),
+            Some("pre-5"),
+            "a rejected first entry must not hide a newer release"
+        );
+    }
+
+    #[test]
+    fn choose_release_skips_a_failed_tag_but_keeps_the_rest() {
+        let candidates = vec![
+            super::Release {
+                tag: "pre-4".into(),
+                published: "2026-12-01T10:00:00Z".into(),
+            },
+            super::Release {
+                tag: "pre-5".into(),
+                published: "2026-12-02T10:00:00Z".into(),
+            },
+        ];
+        let chosen = super::choose_release(&candidates, Some("pre-4"), None, None, None, None);
+        assert_eq!(
+            chosen.map(|release| release.tag.as_str()),
+            Some("pre-5"),
+            "a failed tag must not block later releases"
+        );
+    }
+
+    #[test]
+    #[ignore = "Child-process fixture for the owned long executable path test"]
+    fn process_image_path_fixture() {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn process_image_query_accepts_paths_longer_than_1024_utf16_units() {
+        use std::os::windows::ffi::OsStrExt;
+        struct Fixture {
+            directory: std::path::PathBuf,
+            child: Option<std::process::Child>,
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                if let Some(child) = self.child.as_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = std::fs::remove_dir_all(&self.directory);
+            }
+        }
+        let mut fixture = Fixture {
+            directory: std::env::temp_dir().join("opencode").join(format!(
+                "hiyodyna-image-path-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )),
+            child: None,
+        };
+        let mut directory = fixture.directory.clone();
+        while directory.as_os_str().encode_wide().count() <= 1100 {
+            directory.push("process-image-path-fixture-abcdefghijklmnopqrstuvwxyz");
+        }
+        std::fs::create_dir_all(&directory).unwrap();
+        let executable = directory.join("owned-path-fixture.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        let executable = std::fs::canonicalize(executable).unwrap();
+        fixture.child = Some(
+            std::process::Command::new(&executable)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "update::tests::process_image_path_fixture",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        // SAFETY: the process is this fixture's live child. The query handle is closed below.
+        let handle = unsafe {
+            super::OpenProcess(
+                super::PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                fixture.child.as_ref().unwrap().id(),
+            )
+        };
+        assert!(!handle.is_null(), "the fixture child must be queryable");
+        let image = super::process_image_path(handle);
+        unsafe { super::CloseHandle(handle) };
+        let image =
+            image.expect("full process-image identity must support extended executable paths");
+        assert!(image.as_os_str().encode_wide().count() > 1024);
+        assert!(super::same_executable_path(
+            &image.to_string_lossy(),
+            &executable.to_string_lossy()
+        ));
+        assert!(!super::same_executable_path(
+            &image.to_string_lossy(),
+            r"C:\Unrelated\HiyoDyna.exe"
+        ));
+    }
+
+    #[test]
     fn rejects_cargo_target_executables() {
         assert!(super::is_dev_build_path(std::path::Path::new(
             r"C:\work\HiyoDyna\target\release\hiyodyna.exe"
@@ -2277,6 +2671,30 @@ mod tests {
         assert!(!super::is_dev_build_path(std::path::Path::new(
             r"C:\Users\me\AppData\Local\Programs\HiyoDyna\HiyoDyna.exe"
         )));
+    }
+
+    #[test]
+    fn update_helper_identity_accepts_renamed_installs() {
+        assert!(super::same_executable_path(
+            r"C:\Users\me\AppData\Local\Programs\HiyoDyna\HiyoDyna.exe",
+            r"c:\users\me\appdata\local\programs\hiyodyna\HIYODYNA.EXE"
+        ));
+        assert!(super::same_executable_path(
+            r"\\?\C:\Apps\HiyoDyna\Renamed.exe",
+            r"C:/Apps/HiyoDyna/Renamed.exe"
+        ));
+        assert!(!super::same_executable_path(
+            r"C:\Apps\HiyoDyna\HiyoDyna.exe",
+            r"C:\Apps\Other\HiyoDyna.exe"
+        ));
+    }
+
+    #[test]
+    fn update_helper_identity_accepts_extended_unc_paths() {
+        assert!(super::same_executable_path(
+            r"\\?\UNC\server\share\HiyoDyna\Clock.exe",
+            r"\\server\share\HiyoDyna\Clock.exe"
+        ));
     }
 
     #[test]

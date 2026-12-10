@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
+import { Window } from 'happy-dom';
 
 const root = process.cwd();
 const failures = [];
@@ -21,6 +22,8 @@ if (!existsSync(join(root, 'dist', 'index.html'))) {
 }
 
 const html = read('dist/index.html');
+const dom = new Window();
+const page = new dom.DOMParser().parseFromString(html, 'text/html');
 const notFound = read('dist/404.html');
 const base = process.env.PAGES_BASE || '/';
 const basePrefix = base.endsWith('/') ? base : `${base}/`;
@@ -136,9 +139,18 @@ check(
 check('islands use real button controls', (html.match(/class="island__button"/g) ?? []).length === 2);
 check(
   'islands ship dock and compact lyrics state',
-  html.includes('data-dock="center"') &&
-    html.includes('data-compact-lyrics="false"') &&
-    html.includes('data-compact-lyrics="true"'),
+  [...page.querySelectorAll('[data-island]')].every(
+    (island) => island.dataset.dock === 'center' && island.dataset.compactLyrics === 'false',
+  ),
+);
+const playground = page.querySelector('[data-island="playground"]');
+const compactLyrics = page.querySelector('[data-settings-form] [name="compactLyrics"]');
+check(
+  'playground starts with a collapsed clock and matching form defaults',
+  playground?.dataset.expanded === 'false' &&
+    playground.dataset.compactLyrics === 'false' &&
+    JSON.parse(playground.dataset.settings).compactLyrics === false &&
+    compactLyrics?.checked === false,
 );
 check(
   'playground ships dock and compact lyrics controls',

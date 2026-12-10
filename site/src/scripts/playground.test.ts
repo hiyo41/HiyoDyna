@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SETTINGS } from '../lib/settings';
 import { getIsland } from './island';
 import { applySetting, initPlayground } from './playground';
@@ -32,6 +32,11 @@ afterEach(() => {
   vi.restoreAllMocks();
   document.body.innerHTML = '';
 });
+  afterEach(() => {
+    getIsland('playground')?.destroy();
+    vi.restoreAllMocks();
+    document.body.innerHTML = '';
+  });
 
 describe('applySetting', () => {
   it('applies every control', () => {
@@ -64,6 +69,73 @@ describe('applySetting', () => {
     expect(applySetting(DEFAULT_SETTINGS, 'dock', 'top')).toEqual(DEFAULT_SETTINGS);
     expect(applySetting(DEFAULT_SETTINGS, 'compactLyrics', 'yes')).toEqual(DEFAULT_SETTINGS);
     expect(applySetting(DEFAULT_SETTINGS, 'nonsense', '1')).toEqual(DEFAULT_SETTINGS);
+  });
+});
+
+describe('playground clock controls', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 8, 13, 4, 5));
+    document.body.innerHTML = `
+      <div data-island="playground" data-settings='${JSON.stringify(DEFAULT_SETTINGS)}'>
+        <div class="island__text--compact">
+          <span data-time-compact></span><span data-meridiem-compact></span><span data-seconds-compact></span>
+        </div>
+        <div class="island__text--expanded"></div>
+        <button class="island__button" type="button"></button>
+      </div>
+      <form data-settings-form>
+        <input type="radio" name="hour12" value="false" checked>
+        <input type="radio" name="hour12" value="true">
+        <input type="checkbox" name="showSeconds" checked>
+        <input type="checkbox" name="compactLyrics">
+      </form>
+      <button data-reset type="button">Reset defaults</button>`;
+    initPlayground();
+  });
+
+  afterEach(() => {
+    getIsland('playground')?.destroy();
+    vi.useRealTimers();
+    document.body.innerHTML = '';
+  });
+
+  const change = (selector: string, checked: boolean) => {
+    const input = document.querySelector<HTMLInputElement>(selector)!;
+    input.checked = checked;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+
+  it('starts collapsed with the clock available and updates its format and seconds', () => {
+    const root = document.querySelector<HTMLElement>('[data-island]')!;
+    expect(root.dataset.expanded).toBe('false');
+    expect(root.dataset.compactLyrics).toBe('false');
+    expect(root.querySelector('[data-time-compact]')?.textContent).toBe('13:04');
+
+    change('[name="hour12"][value="true"]', true);
+    expect(root.querySelector('[data-time-compact]')?.textContent).toBe('1:04');
+    expect(root.querySelector('[data-meridiem-compact]')?.textContent).toBe('PM');
+    expect(root.dataset.compactLyrics).toBe('false');
+
+    change('[name="showSeconds"]', false);
+    expect(root.dataset.seconds).toBe('off');
+    change('[name="showSeconds"]', true);
+    expect(root.dataset.seconds).toBe('on');
+    expect(root.querySelector('[data-seconds-compact]')?.textContent).toBe('05');
+  });
+
+  it('resets the form and preview to the clock after trying compact lyrics', () => {
+    const root = document.querySelector<HTMLElement>('[data-island]')!;
+    change('[name="compactLyrics"]', true);
+    change('[name="hour12"][value="true"]', true);
+    expect(root.dataset.compactLyrics).toBe('true');
+
+    document.querySelector<HTMLButtonElement>('[data-reset]')!.click();
+    expect(document.querySelector<HTMLInputElement>('[name="compactLyrics"]')!.checked).toBe(false);
+    expect(document.querySelector<HTMLInputElement>('[name="hour12"][value="false"]')!.checked).toBe(true);
+    expect(root.dataset.compactLyrics).toBe('false');
+    expect(root.querySelector('[data-time-compact]')?.textContent).toBe('13:04');
+    expect(DEFAULT_SETTINGS.compactLyrics).toBe(true);
   });
 });
 

@@ -177,6 +177,9 @@ catalog! {
     ShowSeconds => ("Show seconds", "Hiện giây"),
     Seconds => ("Seconds", "Giây"),
     TopGap => ("Top gap", "Khoảng cách trên"),
+    ZeroPixels => ("0 px", "0 px"),
+    EightPixels => ("8 px", "8 px"),
+    SixteenPixels => ("16 px", "16 px"),
     DockPosition => ("Dock position", "Vị trí neo"),
     Left => ("Left", "Trái"),
     Center => ("Center", "Giữa"),
@@ -230,6 +233,8 @@ catalog! {
     FadePassthroughHint => ("Fade and click through ({shortcut})", "Làm mờ và nhấp xuyên qua ({shortcut})"),
     RestoreInteraction => ("Restore Island interaction", "Khôi phục tương tác với Island"),
     Updates => ("Updates", "Cập nhật"),
+    Update => ("Update", "Cập nhật"),
+    EarlierUpdateCheck => ("An earlier update check is still finishing", "Lần kiểm tra cập nhật trước vẫn đang hoàn tất"),
     UpdateChannel => ("Update channel", "Kênh cập nhật"),
     Build => ("Build", "Bản thử nghiệm"),
     Stable => ("Stable", "Bản ổn định"),
@@ -322,8 +327,10 @@ catalog! {
     FetchingLyricsEllipsis => ("Fetching selected lyrics…", "Đang tải lời bài hát đã chọn…"),
     SearchNeedsPlayback => ("Play a media track before applying lyrics. You can still search.", "Hãy phát một bài hát trước khi áp dụng lời bài hát. Bạn vẫn có thể tìm kiếm."),
     NoSynchronizedLyrics => ("No synchronized lyrics found. Try a different title or artist.", "Không tìm thấy lời bài hát đồng bộ. Hãy thử tên bài hát hoặc nghệ sĩ khác."),
+    NoSynchronizedLyricsIncomplete => ("No synchronized lyrics found; search incomplete. Some providers are unavailable. Try again.", "Không tìm thấy lời bài hát đồng bộ; tìm kiếm chưa hoàn tất. Một số nguồn hiện không khả dụng. Hãy thử lại."),
     NoLyricsFound => ("No lyrics found.", "Không tìm thấy lời bài hát."),
     SelectLyricsInstruction => ("Choose Use selected lyrics to apply this match.", "Bấm Dùng lời bài hát đã chọn để áp dụng kết quả này."),
+    SelectLyricsMatch => ("Select a match, then Use selected lyrics.", "Chọn một bản phù hợp, rồi bấm Dùng lời bài hát đã chọn."),
     PlaybackChanged => ("Playback changed. Search again to choose lyrics for the current track.", "Bài hát đã thay đổi. Hãy tìm lại để chọn lời cho bài hát hiện tại."),
     TrackChanged => ("The playing track changed. Open Find lyrics again to choose lyrics for the current track.", "Bài hát đang phát đã thay đổi. Mở lại Tìm lời bài hát để chọn lời cho bài hát hiện tại."),
     SingleSearchResult => ("{count} result. Choose a match, then Use selected lyrics.", "{count} kết quả. Chọn bản phù hợp, rồi bấm Dùng lời bài hát đã chọn."),
@@ -344,6 +351,8 @@ catalog! {
     SearchWindowError => ("Could not create the lyrics search window.", "Không thể tạo cửa sổ tìm lời bài hát."),
     SearchControlsError => ("Could not create the lyrics search controls.", "Không thể tạo các nút điều khiển tìm lời bài hát."),
     SearchUpdatesError => ("Could not start lyrics search updates.", "Không thể bắt đầu cập nhật kết quả tìm lời bài hát."),
+    SearchWorkerStopped => ("The lyric search stopped unexpectedly. Please try again.", "Quá trình tìm lời bài hát đã dừng đột ngột. Vui lòng thử lại."),
+    FetchWorkerStopped => ("The lyric fetch stopped unexpectedly. Please try again.", "Quá trình tải lời bài hát đã dừng đột ngột. Vui lòng thử lại."),
     SettingsWindowError => ("Could not create settings window", "Không thể tạo cửa sổ cài đặt"),
     SettingsMonitorError => ("Could not read settings monitor work area", "Không thể xác định vùng hiển thị cửa sổ cài đặt"),
     StartupError => ("HiyoDyna could not start.", "Không thể khởi động HiyoDyna."),
@@ -409,6 +418,44 @@ pub(crate) fn tr_in(language: Language, text: &str) -> &str {
     }
 }
 
+pub(crate) fn provider_error_in(language: Language, error: &str) -> String {
+    if let Some(status) = error.strip_prefix("Provider returned HTTP ") {
+        return format_copy_in(
+            language,
+            "Provider returned HTTP {status}",
+            &[("status", status)],
+        );
+    }
+    if let Some(provider) = error.strip_suffix(" returned no usable lyrics for this recording") {
+        return format_copy_in(
+            language,
+            "{provider} returned no usable lyrics for this recording",
+            &[("provider", provider)],
+        );
+    }
+    if let Some(details) = error.strip_prefix("All lyric providers failed: ") {
+        let details = details
+            .split("; ")
+            .map(|detail| {
+                if let Some((provider, reason)) = detail.split_once(": ")
+                    && matches!(provider, "AMLL TTML DB" | "LRCLIB" | "NetEase")
+                {
+                    format!("{provider}: {}", provider_error_in(language, reason))
+                } else {
+                    detail.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return format_copy_in(
+            language,
+            "All lyric providers failed: {details}",
+            &[("details", &details)],
+        );
+    }
+    tr_in(language, error).to_owned()
+}
+
 pub(crate) fn format_copy(template: &str, values: &[(&str, &str)]) -> String {
     format_copy_in(resolved_language(), template, values)
 }
@@ -437,10 +484,6 @@ pub(crate) fn format_copy_in(
     }
     result.push_str(remaining);
     result
-}
-
-pub(crate) fn search_result_count(count: usize, incomplete: bool) -> String {
-    search_result_count_in(resolved_language(), count, incomplete)
 }
 
 pub(crate) fn search_result_count_in(language: Language, count: usize, incomplete: bool) -> String {
@@ -700,6 +743,35 @@ mod tests {
         assert_eq!(translated, metadata);
         assert_eq!(translated.as_ptr(), metadata.as_ptr());
         assert_eq!(tr_in(Language::Vietnamese, ""), "");
+    }
+
+    #[test]
+    fn provider_failures_translate_reasons_and_keep_technical_details() {
+        for (error, expected) in [
+            (
+                "No synchronized lyrics for this recording. Try another match.",
+                "Bản thu này chưa có lời bài hát đồng bộ. Hãy chọn kết quả khác.",
+            ),
+            (
+                "Provider returned HTTP 429 Too Many Requests",
+                "Nguồn lời bài hát trả về mã HTTP 429 Too Many Requests",
+            ),
+            (
+                "NetEase returned no usable lyrics for this recording",
+                "NetEase không có lời bài hát phù hợp cho bản thu này",
+            ),
+            (
+                "All lyric providers failed: LRCLIB: Provider temporarily rate limited; AMLL TTML DB: socket error",
+                "Không thể truy cập các nguồn lời bài hát: LRCLIB: Nguồn lời bài hát tạm giới hạn số yêu cầu; AMLL TTML DB: socket error",
+            ),
+        ] {
+            assert_eq!(provider_error_in(Language::Vietnamese, error), expected);
+            assert_eq!(provider_error_in(Language::English, error), error);
+        }
+        assert_eq!(
+            provider_error_in(Language::Vietnamese, "socket error"),
+            "socket error"
+        );
     }
 
     #[test]

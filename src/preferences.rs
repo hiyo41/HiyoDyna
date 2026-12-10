@@ -386,6 +386,9 @@ fn reveal_control(state: &mut State, index: usize) {
     let layout = SettingsLayout::new(state.width, state.height);
     let rect = layout.rect(state.controls[index].rect);
     let visible = layout.content.h;
+    if visible <= 0.0 {
+        return;
+    }
     if rect.y < state.scroll {
         state.scroll = rect.y;
     }
@@ -478,9 +481,11 @@ struct ButtonRaster {
 }
 
 fn button_raster(state: &mut State, item: &DRAWITEMSTRUCT, enabled: bool) -> std::sync::Arc<[u8]> {
-    let control = state
-        .controls
-        .get((item.CtlID as usize).saturating_sub(100));
+    // Only real setting controls live at CtlID >= 100; the footer buttons use
+    // low ids and must not borrow the first control's flags.
+    let control = (item.CtlID as usize)
+        .checked_sub(100)
+        .and_then(|index| state.controls.get(index));
     let (label, selected) = match item.CtlID {
         1 => (
             tr(if state.about {
@@ -1311,6 +1316,7 @@ pub(crate) fn show(
                     SW_SHOW
                 },
             );
+            crate::window_chrome::maximize(existing);
             SetForegroundWindow(existing);
             return Ok(());
         }
@@ -1472,6 +1478,9 @@ pub(crate) fn show(
             UnregisterClassW(class_name.as_ptr(), instance);
             return Err(error);
         }
+        // Settings opens maximized; the restore target is the popup rectangle
+        // placed next to the cursor above.
+        crate::window_chrome::maximize(hwnd);
         refresh_local(hwnd, state);
         ShowWindow(hwnd, SW_SHOW);
         SetTimer(hwnd, UPDATE_POLL, 100, None);
@@ -1509,6 +1518,9 @@ pub(crate) fn update(settings: &Settings, shortcut_available: bool) {
             InvalidateRect(update.hwnd, null(), 0);
         }
         refresh_local(hwnd, &(*ptr).state);
+        crate::lyric_search::refresh_accent(settings.accent_bgra());
+        crate::window_chrome::set_accent(hwnd, settings.accent_bgra());
+        crate::native_ui::refresh_accent(settings.accent_bgra());
         SetWindowTextW(hwnd, wide(tr("HiyoDyna Settings")).as_ptr());
         for (id, key) in [(2, "Restart"), (3, "Exit")] {
             SetWindowTextW(GetDlgItem(hwnd, id), wide(tr(key)).as_ptr());
@@ -1698,7 +1710,7 @@ unsafe fn select_section(hwnd: HWND, state: &RefCell<State>, section: SettingsSe
 pub(crate) fn translate_message(message: &MSG) -> bool {
     unsafe {
         let hwnd = WINDOW.with(Cell::get);
-        if hwnd.is_null() || (message.hwnd != hwnd && IsChild(hwnd, message.hwnd) == 0) {
+        if hwnd.is_null() {
             return false;
         }
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Popup;
@@ -1706,6 +1718,21 @@ pub(crate) fn translate_message(message: &MSG) -> bool {
             return false;
         }
         let state = &(*ptr).state;
+        if state.borrow().shortcut.active
+            && message.message == WM_HOTKEY
+            && matches!(message.wParam, 73 | 74)
+        {
+            let chord = message.lParam as u32;
+            state.borrow_mut().shortcut.candidate(Some(Shortcut {
+                modifiers: chord & 0xffff,
+                key: chord >> 16,
+            }));
+            refresh_local(hwnd, state);
+            return true;
+        }
+        if message.hwnd != hwnd && IsChild(hwnd, message.hwnd) == 0 {
+            return false;
+        }
         #[cfg(test)]
         if message.message == WM_APP + 99 {
             tests::KEYBOARD_DONE.store(true, std::sync::atomic::Ordering::Release);
@@ -1883,9 +1910,10 @@ unsafe fn advance_scroll(hwnd: HWND, state: &RefCell<State>, now: Instant) {
         let changed = (state.scroll * state.scale).round()
             != (state.scroll_motion.offset() * state.scale).round();
         state.scroll = state.scroll_motion.offset();
-        (changed, state.scroll_motion.moving())
+        let moving = state.scroll_motion.moving();
+        state.frame_pump.set_scrolling(moving);
+        (changed, moving)
     };
-    crate::native_ui::set_scroll_animating(moving);
     unsafe {
         if changed {
             position_controls(hwnd, state);
@@ -1902,8 +1930,16 @@ unsafe fn advance_scroll(hwnd: HWND, state: &RefCell<State>, now: Instant) {
             InvalidateRect(hwnd, &dirty, 0);
             // Posted frame messages outrank WM_PAINT, so a scrolling animation
             // otherwise presents only every second or third tick. Paint in the
-            // frame instead of waiting for an idle queue.
-            UpdateWindow(hwnd);
+            // frame instead of waiting for an idle queue, and include the moved
+            // children: they are repositioned with SWP_NOREDRAW, so without this
+            // pass their labels stay frames behind the background and the
+            // window looks torn.
+            RedrawWindow(
+                hwnd,
+                &dirty,
+                null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
         }
         if !moving {
             state.borrow_mut().frame_pump.stop();
@@ -2007,7 +2043,6 @@ unsafe fn reflow(hwnd: HWND, state: &RefCell<State>) -> Result<(), String> {
         {
             let mut state = state.borrow_mut();
             state.frame_pump.stop();
-            crate::native_ui::set_scroll_animating(false);
             state
                 .surface
                 .resize(rect.right.max(0) as u32, rect.bottom.max(0) as u32);
@@ -2221,7 +2256,7 @@ fn about_prose() -> String {
     lines.extend(
         [
             "Built with Rust and native Windows APIs.",
-            "Lyrics by AMLL TTML DB and LRCLIB.",
+            "Lyrics by AMLL TTML DB, LRCLIB and NetEase.",
             "Inspired by Spicy Lyrics.",
             "AGPL-3.0 · github.com/hiyo41/HiyoDyna",
             "Scroll settings to explore all controls.",
@@ -2241,7 +2276,6 @@ unsafe extern "system" fn proc(
     unsafe {
         if message == WM_NCDESTROY {
             KillTimer(hwnd, UPDATE_POLL);
-            crate::native_ui::set_scroll_animating(false);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Popup;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             WINDOW.with(|window| {
@@ -2435,12 +2469,19 @@ unsafe extern "system" fn proc(
                             state.scroll_motion.jump(scroll);
                         }
                         state.borrow_mut().frame_pump.stop();
-                        crate::native_ui::set_scroll_animating(false);
                         SetWindowTextW(
                             GetDlgItem(hwnd, 1),
                             wide(tr(if about { "Back to settings" } else { "Close" })).as_ptr(),
                         );
                         position_controls(hwnd, state);
+                        SetFocus(GetDlgItem(
+                            hwnd,
+                            if about {
+                                1
+                            } else {
+                                crate::window_chrome::CLOSE
+                            },
+                        ));
                         InvalidateRect(hwnd, null(), 0);
                     } else {
                         COMMANDS.with(|commands| commands.borrow_mut().push(command));
@@ -2472,6 +2513,15 @@ unsafe extern "system" fn proc(
                 );
                 0
             }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                let dc = wparam as HDC;
+                // Child controls would otherwise erase with the default light
+                // system brushes before their dark owner-draw content arrives.
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetBkColor(dc, crate::theme::colorref(crate::theme::BG));
+                SetTextColor(dc, crate::theme::colorref(crate::theme::TEXT));
+                GetStockObject(NULL_BRUSH) as isize
+            }
             WM_ERASEBKGND => 1,
             WM_PAINT => {
                 let started = trace_start();
@@ -2493,11 +2543,25 @@ unsafe extern "system" fn proc(
                 );
                 let pixels = match state.background.take() {
                     Some(background) if background.key == key => background.pixels,
-                    _ => {
+                    cached => {
                         let content_size = size;
                         let [b, g, r] = crate::theme::BG;
-                        let mut pixels = [b, g, r, 255]
-                            .repeat(content_size.0 as usize * content_size.1 as usize);
+                        let mut pixels = match cached {
+                            // A scroll or height change keeps the window size:
+                            // reuse the buffer instead of discarding it.
+                            Some(background)
+                                if background.pixels.len()
+                                    == content_size.0 as usize * content_size.1 as usize * 4 =>
+                            {
+                                let mut pixels = background.pixels;
+                                for pixel in pixels.as_chunks_mut::<4>().0 {
+                                    *pixel = [b, g, r, 255];
+                                }
+                                pixels
+                            }
+                            _ => [b, g, r, 255]
+                                .repeat(content_size.0 as usize * content_size.1 as usize),
+                        };
                         if !state.about {
                             copy_scrolled_content(state, &mut pixels, content_size);
                         }
@@ -2513,7 +2577,7 @@ unsafe extern "system" fn proc(
                             true,
                             crate::theme::TEXT,
                         );
-                        c.text(
+                        c.ellipsis(
                             tr(if state.about {
                                 "ABOUT"
                             } else {
@@ -2695,6 +2759,54 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn transient_creation_size_does_not_scroll_the_initial_controls_away() {
+        let mut state = state_for_test(Settings::default(), 1.0);
+        state.width = 14.0;
+        state.height = 14.0;
+
+        reveal_control(&mut state, 0);
+
+        assert_eq!(
+            state.scroll, 0.0,
+            "a zero-height creation viewport must not reveal a focused control"
+        );
+        assert_eq!(state.scroll_motion.offset(), 0.0);
+    }
+
+    #[test]
+    fn keyboard_reveal_releases_only_its_own_scroll_activity() {
+        let first = HiddenPopup::new(1.0);
+        let second = HiddenPopup::new(1.0);
+        let now = Instant::now();
+        for popup in [&first, &second] {
+            popup
+                .popup
+                .state
+                .borrow_mut()
+                .scroll_motion
+                .scroll_to(300.0, 600.0, now);
+            unsafe {
+                advance_scroll(
+                    popup.hwnd,
+                    &popup.popup.state,
+                    now + std::time::Duration::from_millis(40),
+                );
+            }
+        }
+        assert!(crate::native_ui::scroll_animating());
+        reveal_control(&mut first.popup.state.borrow_mut(), 0);
+        assert!(
+            crate::native_ui::scroll_animating(),
+            "revealing one control must not release another window's scroll activity"
+        );
+        reveal_control(&mut second.popup.state.borrow_mut(), 0);
+        assert!(
+            !crate::native_ui::scroll_animating(),
+            "keyboard reveal must release the last cancelled scroll"
+        );
     }
 
     #[test]
@@ -3626,6 +3738,92 @@ pub(crate) mod tests {
             assert!(name.contains("AMLL TTML DB"));
             assert_eq!(GetWindowLongW(child, GWL_STYLE) as u32 & WS_TABSTOP, 0);
         }
+    }
+
+    #[test]
+    fn about_and_back_keep_focus_on_visible_enabled_controls() {
+        let popup = HiddenPopup::native(760.0, 680.0, 1.0);
+        struct RestoreWindow(HWND);
+        impl Drop for RestoreWindow {
+            fn drop(&mut self) {
+                WINDOW.with(|window| window.set(self.0));
+            }
+        }
+        let _restore = RestoreWindow(WINDOW.with(|window| window.replace(popup.hwnd)));
+        let about = popup
+            .popup
+            .state
+            .borrow()
+            .controls
+            .iter()
+            .position(|control| control.command == TrayCommand::About)
+            .unwrap();
+        // SAFETY: the owned fixture is offscreen and shown without activation.
+        unsafe {
+            ShowWindow(popup.hwnd, SW_SHOWNOACTIVATE);
+            for escape in [false, true] {
+                proc(popup.hwnd, COMMAND, about + 100, 0);
+                assert!(popup.popup.state.borrow().about);
+                assert_eq!(GetFocus(), GetDlgItem(popup.hwnd, 1));
+                assert_ne!(IsWindowVisible(GetFocus()), 0);
+                if escape {
+                    assert!(translate_message(&MSG {
+                        hwnd: GetFocus(),
+                        message: WM_KEYDOWN,
+                        wParam: 27,
+                        ..Default::default()
+                    }));
+                    let mut message = MSG::default();
+                    assert_ne!(
+                        PeekMessageW(&mut message, popup.hwnd, COMMAND, COMMAND, PM_REMOVE),
+                        0
+                    );
+                    DispatchMessageW(&message);
+                } else {
+                    proc(popup.hwnd, COMMAND, 1, 0);
+                }
+                assert!(!popup.popup.state.borrow().about);
+                assert_ne!(
+                    IsWindowVisible(GetFocus()),
+                    0,
+                    "returning from About must release hidden controls (Escape: {escape})"
+                );
+                assert_ne!(
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(GetFocus()),
+                    0
+                );
+                assert_eq!(
+                    GetFocus(),
+                    GetDlgItem(popup.hwnd, crate::window_chrome::CLOSE)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn registered_hotkey_can_be_recaptured_without_changing_the_binding() {
+        let popup = HiddenPopup::native(760.0, 680.0, 1.0);
+        WINDOW.with(|window| window.set(popup.hwnd));
+        let original = popup.popup.state.borrow().settings.shortcut;
+        popup.popup.state.borrow_mut().shortcut.begin(original);
+        popup.popup.state.borrow_mut().shortcut.pending = None;
+        let message = MSG {
+            // The registered hotkey belongs to the Island, outside this dialog.
+            hwnd: null_mut(),
+            message: WM_HOTKEY,
+            wParam: 73,
+            lParam: (original.modifiers | (original.key << 16)) as isize,
+            ..Default::default()
+        };
+        let handled = translate_message(&message);
+        WINDOW.with(|window| window.set(null_mut()));
+        assert!(handled, "capture must consume the registered chord");
+        let state = popup.popup.state.borrow();
+        assert_eq!(state.shortcut.pending, Some(original));
+        assert_eq!(
+            state.settings.shortcut, original,
+            "capture must wait for Apply"
+        );
     }
 
     #[test]
@@ -5061,6 +5259,9 @@ pub(crate) mod tests {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Popup;
             let state = &(*ptr).state;
             let scale = state.borrow().scale;
+            // Settings opens maximized; restore it so the interactive
+            // expand/restore checks start from the popup rectangle.
+            SendMessageW(hwnd, WM_COMMAND, crate::window_chrome::MAXIMIZE as usize, 0);
             SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -5087,11 +5288,8 @@ pub(crate) mod tests {
             assert_eq!(hit(2.0, 2.0), HTTOPLEFT as isize);
             assert_eq!(hit(420.0 - 28.0, 28.0), HTCLIENT as isize);
             SendMessageW(hwnd, WM_SYSCOMMAND, SC_MAXIMIZE as usize, 0);
-            for _ in 0..160 {
-                SendMessageW(hwnd, WM_TIMER, 0x4953, 0);
-            }
             assert_eq!(IsZoomed(hwnd), 0, "Island expansion is work-area bounded");
-            assert!(GetDlgItem(hwnd, crate::window_chrome::MINIMIZE).is_null());
+            assert!(!GetDlgItem(hwnd, crate::window_chrome::MINIMIZE).is_null());
             assert_eq!(
                 GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_APPWINDOW,
                 0
@@ -5128,12 +5326,15 @@ pub(crate) mod tests {
                 monitor.rcWork.bottom
             );
             SendMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
-            for _ in 0..160 {
-                SendMessageW(hwnd, WM_TIMER, 0x4953, 0);
-            }
             assert_eq!(IsZoomed(hwnd), 0);
             SendMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
-            assert_eq!(IsIconic(hwnd), 0, "tool surfaces have no minimize state");
+            assert_ne!(IsIconic(hwnd), 0, "Settings must support minimizing");
+            SendMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+            assert_eq!(
+                IsIconic(hwnd),
+                0,
+                "Settings must restore before focus checks"
+            );
             for language in [Language::English, Language::Vietnamese] {
                 settings.language = language;
                 let focus = GetDlgItem(hwnd, crate::window_chrome::CLOSE);
@@ -5144,18 +5345,12 @@ pub(crate) mod tests {
                 assert_eq!(GetFocus(), focus);
                 assert_eq!(state.borrow().scroll, scroll);
                 SendMessageW(hwnd, WM_COMMAND, crate::window_chrome::MAXIMIZE as usize, 0);
-                for _ in 0..160 {
-                    SendMessageW(hwnd, WM_TIMER, 0x4953, 0);
-                }
                 assert_eq!(GetFocus(), focus);
                 save_settings_surface(
                     hwnd,
                     &dir.join(format!("settings-island-wide-{}.png", language.as_str())),
                 );
                 SendMessageW(hwnd, WM_COMMAND, crate::window_chrome::MAXIMIZE as usize, 0);
-                for _ in 0..160 {
-                    SendMessageW(hwnd, WM_TIMER, 0x4953, 0);
-                }
                 let mut title = [0; 128];
                 let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
                 assert_eq!(
