@@ -219,6 +219,12 @@ class Island implements IslandController {
 
     this.root.style.setProperty('--compact-opacity', compactOpacity.toFixed(3));
     this.root.style.setProperty('--expanded-opacity', expandedOpacity.toFixed(3));
+    // Anchor the capsule's outer edge while the spring (including overshoot)
+    // changes its width: the offset follows display.width every frame.
+    const dockOffset = (EXPANDED.width - this.display.width) / 2;
+    const dockX =
+      this.settings.dock === 'left' ? -dockOffset : this.settings.dock === 'right' ? dockOffset : 0;
+    this.root.style.setProperty('--island-dock-x', `${dockX.toFixed(2)}px`);
     setLayerVisibility(this.root, '.island__text--compact', compactOpacity);
     setLayerVisibility(this.root, '.island__text--expanded', expandedOpacity);
   }
@@ -252,7 +258,9 @@ class Island implements IslandController {
 
     const resize = () => {
       const width = shell.getBoundingClientRect().width || 460;
-      this.root.style.setProperty('--island-scale', String(clamp(width / 460, 0.4, 1)));
+      // Set on the stage (the shell observed here) so the stage's own height
+      // can consume the variable and the island inherits it below.
+      shell.style.setProperty('--island-scale', String(clamp(width / 460, 0.4, 1)));
     };
 
     resize();

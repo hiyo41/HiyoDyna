@@ -1192,7 +1192,17 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                 });
             }
             WM_TIMER if message.hwnd == hwnd && message.wParam == TIMER_ID_CLOCK => {
-                if update::take_ready() && update::restart_for_update() {
+                // Defer the restart while the user is mid-interaction; the
+                // ready flag stays set and the next clock tick retries.
+                if update::update_ready()
+                    && !surface.player.dragging
+                    && quick_menu.is_none()
+                    && closing_menu.is_none()
+                    && !crate::preferences::is_visible()
+                    && !crate::lyric_search::is_visible()
+                    && update::take_ready()
+                    && update::restart_for_update()
+                {
                     update::mark_app_exiting();
                     return Ok(ExitAction::Exit);
                 }
@@ -1319,7 +1329,15 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                 }
             }
             update::WM_APP_UPDATE_READY if message.hwnd == hwnd => {
-                if update::take_ready() && update::restart_for_update() {
+                if update::update_ready()
+                    && !surface.player.dragging
+                    && quick_menu.is_none()
+                    && closing_menu.is_none()
+                    && !crate::preferences::is_visible()
+                    && !crate::lyric_search::is_visible()
+                    && update::take_ready()
+                    && update::restart_for_update()
+                {
                     update::mark_app_exiting();
                     return Ok(ExitAction::Exit);
                 }

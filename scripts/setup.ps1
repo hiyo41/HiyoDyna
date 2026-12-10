@@ -163,7 +163,7 @@ New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 foreach ($name in @("HiyoDyna.update.part", "HiyoDyna.update.exe", "HiyoDyna.update.txt", "HiyoDyna.exe.old", "version.txt")) {
     Remove-Item -LiteralPath (Join-Path $InstallDir $name) -Force -ErrorAction SilentlyContinue
 }
-Remove-Item -LiteralPath (Join-Path $DataDir "update-state.ini") -Force -ErrorAction SilentlyContinue
+Remove-Item -Path (Join-Path $DataDir "update-state*.ini") -Force -ErrorAction SilentlyContinue
 Copy-Item -LiteralPath $BuiltExe -Destination $ExePath -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "uninstall.ps1") `
     -Destination (Join-Path $InstallDir "uninstall.ps1") -Force

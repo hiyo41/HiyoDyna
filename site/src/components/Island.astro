@@ -102,14 +102,16 @@ const accent = ACCENTS[settings.accent];
 
 <style>
   .island-shell {
-    width: min(460px, 100%);
-    margin-inline: auto;
+    width: 100%;
   }
 
   .island-stage {
     position: relative;
     width: 100%;
-    aspect-ratio: 460 / 190;
+    /* Height follows the island's visual height, not the stage width, so a
+       wider stage for dock placement does not inflate vertical space. The
+       scale variable is set on this stage by island.ts. */
+    height: calc(190px * var(--island-scale, 1));
   }
 
   .island {
@@ -175,7 +177,7 @@ const accent = ACCENTS[settings.accent];
   .island__content {
     position: absolute;
     inset: 0;
-    transform: translateY(var(--island-gap, 0px));
+    transform: translate(var(--island-dock-x, 0px), var(--island-gap, 0px));
   }
 
   .island__svg {

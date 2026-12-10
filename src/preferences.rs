@@ -1299,6 +1299,13 @@ fn popup_geometry(anchor: POINT, work: RECT, dpi: u32) -> PopupGeometry {
     }
 }
 
+pub(crate) fn is_visible() -> bool {
+    WINDOW.with(|window| {
+        let hwnd = window.get();
+        !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0
+    })
+}
+
 pub(crate) fn show(
     owner: HWND,
     settings: &Settings,

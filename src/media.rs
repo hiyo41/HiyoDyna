@@ -1000,6 +1000,17 @@ fn uninitialize_apartment() {
     unsafe { windows::Win32::System::WinRT::RoUninitialize() }
 }
 
+/// Artwork gate for the lyric worker: a manual lyric choice cancels
+/// automatic lyrics, but the cover still belongs to this track generation.
+fn artwork_current(snapshot: &MediaSnapshot, generation: u64, stop: &AtomicBool) -> bool {
+    !stop.load(Ordering::Acquire) && snapshot.generation == generation
+}
+
+/// Stricter gate for automatic lyric resolution.
+fn lyrics_current(snapshot: &MediaSnapshot, generation: u64, stop: &AtomicBool) -> bool {
+    artwork_current(snapshot, generation, stop) && !snapshot.manual_lyrics
+}
+
 fn run_lyric_worker(
     requests: Arc<LyricMailbox>,
     output: Arc<Mutex<MediaSnapshot>>,
@@ -1007,18 +1018,22 @@ fn run_lyric_worker(
 ) {
     run_in_apartment(initialize_apartment, uninitialize_apartment, move || {
         while let Some((generation, title, artist, album, duration, session)) = requests.take() {
-            let current = || {
-                !stop.load(Ordering::Acquire)
-                    && output
-                        .lock()
-                        .is_ok_and(|s| s.generation == generation && !s.manual_lyrics)
+            let is_artwork_current = || {
+                output
+                    .lock()
+                    .is_ok_and(|s| artwork_current(&s, generation, &stop))
             };
-            if !current() {
+            let is_lyrics_current = || {
+                output
+                    .lock()
+                    .is_ok_and(|s| lyrics_current(&s, generation, &stop))
+            };
+            if !is_artwork_current() {
                 continue;
             }
             // Artwork can await WinRT and decode images; keep it off the transport worker.
             let image = session.as_ref().and_then(artwork);
-            if !current() {
+            if !is_artwork_current() {
                 continue;
             }
             if let Ok(mut s) = output.lock()
@@ -1026,8 +1041,14 @@ fn run_lyric_worker(
             {
                 s.artwork = image;
             }
-            let lyrics = crate::lyric_provider::resolve(&title, &artist, &album, duration, current)
-                .map(Arc::new);
+            let lyrics = crate::lyric_provider::resolve(
+                &title,
+                &artist,
+                &album,
+                duration,
+                is_lyrics_current,
+            )
+            .map(Arc::new);
             if let Ok(mut s) = output.lock() {
                 apply_lyrics(&mut s, generation, lyrics);
             }
@@ -1138,10 +1159,11 @@ fn worker_body(
             }
             for resynchronized in resolved {
                 if session.as_ref() == Some(&resynchronized) {
-                    // Rebuild state after the uncertain command is terminal,
-                    // or after its terminal session has disappeared.
-                    generation = generation.wrapping_add(1);
-                    previous_key.clear();
+                    // Force a fresh read after the uncertain command is
+                    // terminal. Invalidation stays with the key comparison
+                    // below: resynchronizing the same track (for example
+                    // after a transient toggle failure) must not discard
+                    // manual lyrics.
                     watched = None;
                 }
             }
@@ -1223,10 +1245,12 @@ fn worker_body(
         if let Some(watch) = watched.as_mut() {
             let revision = watch.revision.load(Ordering::Acquire);
             if revision != watch.generation_revision {
-                // Even identical titles may describe a new occurrence of the track.
+                // MediaPropertiesChanged also fires for artwork/metadata
+                // updates of the same track. Record the revision only; the
+                // snapshot key comparison below decides whether this is a
+                // new track. Bumping the generation here used to wipe
+                // manual lyrics on every same-track notification.
                 watch.generation_revision = revision;
-                generation = generation.wrapping_add(1);
-                previous_key.clear();
             }
         }
         let read = watched.as_mut().map(SessionWatch::read);
@@ -1636,6 +1660,29 @@ mod tests {
         assert!(Arc::ptr_eq(snapshot.lyrics.as_ref().unwrap(), &lyrics));
         assert!(snapshot.manual_lyrics);
         assert!(!snapshot.loading);
+    }
+
+    #[test]
+    fn lyric_worker_artwork_gate_ignores_manual_lyrics_but_resolve_gate_does_not() {
+        let stop = AtomicBool::new(false);
+        let manual = MediaSnapshot {
+            generation: 3,
+            manual_lyrics: true,
+            ..Default::default()
+        };
+        assert!(artwork_current(&manual, 3, &stop));
+        assert!(!lyrics_current(&manual, 3, &stop));
+        let automatic = MediaSnapshot {
+            generation: 3,
+            ..Default::default()
+        };
+        assert!(artwork_current(&automatic, 3, &stop));
+        assert!(lyrics_current(&automatic, 3, &stop));
+        assert!(!artwork_current(&automatic, 4, &stop));
+        assert!(!lyrics_current(&automatic, 4, &stop));
+        stop.store(true, Ordering::Release);
+        assert!(!artwork_current(&automatic, 3, &stop));
+        assert!(!lyrics_current(&automatic, 3, &stop));
     }
 
     #[test]

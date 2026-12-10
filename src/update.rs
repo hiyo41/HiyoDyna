@@ -151,6 +151,11 @@ fn encode_tag(tag: &str) -> String {
 
 static MANUAL_WORKER_BUSY: AtomicBool = AtomicBool::new(false);
 const MANUAL_CHECK_TIMEOUT: Duration = Duration::from_secs(35);
+/// Bounds one metadata request (latest JSON, atom feed, checksum). Stable
+/// may fetch latest then atom sequentially, so two of these stay inside
+/// MANUAL_CHECK_TIMEOUT and the busy worker is released before the UI
+/// times out. The 64 MB binary keeps the long total timeout in net::get.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) struct CheckSession {
     channel: UpdateChannel,
@@ -218,8 +223,10 @@ impl CheckSession {
                     }
                 }
                 let _guard = BusyGuard;
-                let result = select_release(channel)
-                    .map(|release| classify(release, &BuildIdentity::current()))
+                let identity = BuildIdentity::current();
+                let running_official = identity.tag.as_deref().is_some_and(is_official_tag);
+                let result = select_release(channel, running_official)
+                    .map(|release| classify(release, &identity))
                     .unwrap_or_else(CheckStatus::Error);
                 if let CheckStatus::Error(error) = &result {
                     eprintln!("Manual update check: {error}");
@@ -504,14 +511,25 @@ fn parse_latest_json(text: &str) -> Result<Release, String> {
 
 #[cfg(test)]
 fn select_from_atom(entries: &[Release], channel: UpdateChannel) -> Option<Release> {
-    candidate_releases(channel, None, entries)
-        .into_iter()
-        .next()
+    candidate_releases(
+        channel,
+        None,
+        entries,
+        pre_fallback_allowed(LatestProbe::NotFound, entries, false),
+    )
+    .into_iter()
+    .next()
 }
 
 #[cfg(test)]
 fn stable_candidate(latest: Option<Release>, atom: &[Release]) -> Option<Release> {
-    candidate_releases(UpdateChannel::Stable, latest, atom)
+    let probe = if latest.is_some() {
+        LatestProbe::Found
+    } else {
+        LatestProbe::NotFound
+    };
+    let allow = pre_fallback_allowed(probe, atom, false);
+    candidate_releases(UpdateChannel::Stable, latest, atom, allow)
         .into_iter()
         .next()
 }
@@ -533,6 +551,26 @@ fn pre_releases_newest_first(atom: &[Release]) -> Vec<&Release> {
     releases
 }
 
+/// Outcome of probing `/releases/latest`. Only a certain `NotFound` may
+/// unlock the Stable pre-release fallback; `Unavailable` (rate limit,
+/// network, malformed body) falls back to the feed's officials only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LatestProbe {
+    Found,
+    NotFound,
+    Unavailable,
+}
+
+/// Method A (RELEASING.md): until the first official release exists, Stable
+/// may use the newest pre-release — but only when the probe proved there is
+/// no official release, the feed has none either, and the running build is
+/// not itself an official tag.
+fn pre_fallback_allowed(probe: LatestProbe, atom: &[Release], running_official: bool) -> bool {
+    probe == LatestProbe::NotFound
+        && !running_official
+        && !atom.iter().any(|entry| is_official_tag(&entry.tag))
+}
+
 /// Ordered releases to consider for a channel: the preferred kind first, and
 /// every later entry as a fallback instead of committing to one release before
 /// its `should_apply` guard runs.
@@ -540,6 +578,7 @@ fn candidate_releases(
     channel: UpdateChannel,
     latest: Option<Release>,
     atom: &[Release],
+    allow_pre_fallback: bool,
 ) -> Vec<Release> {
     fn push_unique(candidates: &mut Vec<Release>, release: &Release) {
         if !candidates
@@ -566,8 +605,12 @@ fn candidate_releases(
             for entry in atom.iter().filter(|entry| is_official_tag(&entry.tag)) {
                 push_unique(&mut candidates, entry);
             }
-            for entry in pre_releases_newest_first(atom) {
-                push_unique(&mut candidates, entry);
+            // With any official candidate present the channel stops there;
+            // pre-releases are the documented no-official-release fallback.
+            if allow_pre_fallback && candidates.is_empty() {
+                for entry in pre_releases_newest_first(atom) {
+                    push_unique(&mut candidates, entry);
+                }
             }
         }
     }
@@ -704,38 +747,61 @@ fn tag_is_newer(candidate: &str, applied: &str) -> Option<bool> {
     Some(candidate > applied)
 }
 
-fn select_release(channel: UpdateChannel) -> Result<Option<Release>, String> {
-    Ok(select_candidates(channel)?.into_iter().next())
+fn select_release(
+    channel: UpdateChannel,
+    running_official: bool,
+) -> Result<Option<Release>, String> {
+    Ok(select_candidates(channel, running_official)?
+        .into_iter()
+        .next())
 }
 
-fn select_candidates(channel: UpdateChannel) -> Result<Vec<Release>, String> {
+fn select_candidates(
+    channel: UpdateChannel,
+    running_official: bool,
+) -> Result<Vec<Release>, String> {
     match channel {
-        UpdateChannel::Build => Ok(candidate_releases(channel, None, &fetch_atom()?)),
-        UpdateChannel::Stable => match crate::net::get(&latest_release_url(), 1024 * 1024) {
-            Ok(bytes) => {
-                let text = String::from_utf8(bytes)
-                    .map_err(|error| format!("release JSON is not UTF-8: {error}"))?;
-                // A non-conforming latest tag degrades to the atom feed just
-                // like a missing release instead of failing the channel.
-                let latest = match parse_latest_json(&text) {
-                    Ok(release) => Some(release),
+        UpdateChannel::Build => Ok(candidate_releases(channel, None, &fetch_atom()?, false)),
+        UpdateChannel::Stable => {
+            let (latest, probe) = match crate::net::get_with_timeout(
+                &latest_release_url(),
+                1024 * 1024,
+                METADATA_TIMEOUT,
+            ) {
+                Ok(bytes) => match String::from_utf8(bytes) {
+                    Ok(text) => match parse_latest_json(&text) {
+                        Ok(release) => (Some(release), LatestProbe::Found),
+                        Err(error) => {
+                            log(&format!("could not use the latest release: {error}"));
+                            (None, LatestProbe::Unavailable)
+                        }
+                    },
                     Err(error) => {
-                        log(&format!("could not use the latest release: {error}"));
-                        None
+                        log(&format!("release JSON is not UTF-8: {error}"));
+                        (None, LatestProbe::Unavailable)
                     }
-                };
-                Ok(candidate_releases(channel, latest, &fetch_atom()?))
-            }
-            Err(error) if error.status == Some(404) => {
-                Ok(candidate_releases(channel, None, &fetch_atom()?))
-            }
-            Err(error) => Err(error.to_string()),
-        },
+                },
+                Err(error) if error.status == Some(404) => (None, LatestProbe::NotFound),
+                Err(error) => {
+                    // Rate limits and transient failures still leave the
+                    // atom feed usable; officials from it are safe to use,
+                    // but this probe proves nothing about pre-releases.
+                    log(&format!(
+                        "latest release unavailable ({error}); falling back to the release feed"
+                    ));
+                    (None, LatestProbe::Unavailable)
+                }
+            };
+            let atom = fetch_atom()?;
+            let allow = pre_fallback_allowed(probe, &atom, running_official);
+            Ok(candidate_releases(channel, latest, &atom, allow))
+        }
     }
 }
 
 fn fetch_atom() -> Result<Vec<Release>, String> {
-    let bytes = crate::net::get(&feed_url(), 1024 * 1024).map_err(|error| error.to_string())?;
+    let bytes = crate::net::get_with_timeout(&feed_url(), 1024 * 1024, METADATA_TIMEOUT)
+        .map_err(|error| error.to_string())?;
     let text =
         String::from_utf8(bytes).map_err(|error| format!("release feed is not UTF-8: {error}"))?;
     Ok(parse_atom(&text))
@@ -1072,8 +1138,12 @@ fn download_and_stage(
         repo_slug(),
         encode_tag(&release.tag)
     );
-    let hash = crate::net::get(&format!("{base}/HiyoDyna.exe.sha256"), 1024)
-        .map_err(|error| format!("could not download the update hash: {error}"))?;
+    let hash = crate::net::get_with_timeout(
+        &format!("{base}/HiyoDyna.exe.sha256"),
+        1024,
+        METADATA_TIMEOUT,
+    )
+    .map_err(|error| format!("could not download the update hash: {error}"))?;
     let hash = String::from_utf8(hash)
         .map_err(|error| format!("the update hash is not UTF-8: {error}"))?;
     let sha256 = hash
@@ -1209,6 +1279,12 @@ pub(crate) fn request_check(hwnd: HWND, channel: UpdateChannel, manual: bool) {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.in_flight = false;
     }
+}
+
+/// Non-consuming peek so the window loop can defer the restart while the
+/// user is mid-interaction and retry on the next clock tick.
+pub(crate) fn update_ready() -> bool {
+    UPDATE_READY.load(Ordering::SeqCst)
 }
 
 pub(crate) fn take_ready() -> bool {
@@ -1468,7 +1544,10 @@ fn perform_check(channel: UpdateChannel) -> CheckOutcome {
         return CheckOutcome::Status(UpdateResult::UpToDate);
     }
 
-    let candidates = match select_candidates(channel) {
+    let state = read_state(&exe);
+    let running_official = state.applied_tag.as_deref().is_some_and(is_official_tag)
+        || BUILD_TAG.is_some_and(is_official_tag);
+    let candidates = match select_candidates(channel, running_official) {
         Ok(candidates) => candidates,
         Err(error) => {
             log(&format!("the {} check failed: {error}", channel.label()));
@@ -1480,7 +1559,6 @@ fn perform_check(channel: UpdateChannel) -> CheckOutcome {
         return CheckOutcome::Status(UpdateResult::NoRelease);
     };
 
-    let state = read_state(&exe);
     let applied_time = state.applied_published.as_deref().and_then(parse_rfc3339);
     let release = match choose_release(
         &candidates,
@@ -2518,7 +2596,41 @@ mod tests {
     }
 
     #[test]
-    fn candidate_releases_order_official_then_pre_releases() {
+    fn stable_pre_fallback_only_when_no_official_release_exists() {
+        let atom = super::parse_atom(ATOM);
+        assert!(super::pre_fallback_allowed(
+            super::LatestProbe::NotFound,
+            &atom,
+            false
+        ));
+        assert!(!super::pre_fallback_allowed(
+            super::LatestProbe::NotFound,
+            &atom,
+            true
+        ));
+        assert!(!super::pre_fallback_allowed(
+            super::LatestProbe::Unavailable,
+            &atom,
+            false
+        ));
+        assert!(!super::pre_fallback_allowed(
+            super::LatestProbe::Found,
+            &atom,
+            false
+        ));
+        let with_official = vec![super::Release {
+            tag: "v0.0.1-1".into(),
+            published: "2026-11-19T10:00:00Z".into(),
+        }];
+        assert!(!super::pre_fallback_allowed(
+            super::LatestProbe::NotFound,
+            &with_official,
+            false
+        ));
+    }
+
+    #[test]
+    fn candidate_releases_stable_stops_at_officials() {
         let atom = super::parse_atom(ATOM);
         let official = super::Release {
             tag: "v0.0.1-3".into(),
@@ -2530,13 +2642,45 @@ mod tests {
         assert_eq!(
             tags(super::candidate_releases(
                 UpdateChannel::Stable,
-                Some(official),
-                &atom
+                Some(official.clone()),
+                &atom,
+                false
             )),
-            ["v0.0.1-3", "pre-2", "pre-1"]
+            ["v0.0.1-3"],
+            "an existing official release must stop the Stable channel from \
+             falling through to pre-releases"
         );
         assert_eq!(
-            tags(super::candidate_releases(UpdateChannel::Build, None, &atom)),
+            tags(super::candidate_releases(
+                UpdateChannel::Stable,
+                Some(official),
+                &atom,
+                true
+            )),
+            ["v0.0.1-3"],
+            "the pre-release fallback stays off while an official candidate exists"
+        );
+        assert_eq!(
+            tags(super::candidate_releases(
+                UpdateChannel::Stable,
+                None,
+                &atom,
+                true
+            )),
+            ["pre-2", "pre-1"],
+            "with no official release anywhere, the documented fallback applies"
+        );
+        assert!(
+            super::candidate_releases(UpdateChannel::Stable, None, &atom, false).is_empty(),
+            "without the fallback allowance Stable offers no pre-release"
+        );
+        assert_eq!(
+            tags(super::candidate_releases(
+                UpdateChannel::Build,
+                None,
+                &atom,
+                false
+            )),
             ["pre-2", "pre-1"]
         );
     }

@@ -17,10 +17,18 @@ pub(crate) struct HttpError {
 }
 
 pub(crate) fn get(url: &str, max_bytes: usize) -> Result<Vec<u8>, HttpError> {
+    get_with_timeout(url, max_bytes, TOTAL_TIMEOUT)
+}
+
+pub(crate) fn get_with_timeout(
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, HttpError> {
     let client = reqwest::blocking::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(TOTAL_TIMEOUT)
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= MAX_REDIRECTS {
                 return attempt.error("too many redirects");
@@ -219,6 +227,30 @@ mod tests {
         assert_eq!(body, b"redirected");
         assert_eq!(requests.load(Ordering::Acquire), 2);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn get_with_timeout_honors_the_caller_timeout() {
+        let request =
+            super::get_with_timeout("not-a-url", 1024, std::time::Duration::from_millis(200));
+        assert!(request.is_err());
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        });
+        let started = std::time::Instant::now();
+        let error = super::get_with_timeout(
+            &format!("http://127.0.0.1:{port}/"),
+            1024,
+            std::time::Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert_timeout(error, started);
     }
 
     #[test]

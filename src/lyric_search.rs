@@ -2144,6 +2144,13 @@ mod native {
         }
     }
 
+    pub(crate) fn is_visible() -> bool {
+        WINDOW.with(|window| {
+            let hwnd = window.get();
+            !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0
+        })
+    }
+
     pub(crate) fn show(owner: HWND, snapshot: &MediaSnapshot) {
         unsafe {
             let existing = WINDOW.with(Cell::get);
@@ -5704,7 +5711,7 @@ mod native {
 
 #[cfg(windows)]
 pub(crate) use native::{
-    MESSAGE, refresh_accent, refresh_language, show, take_selections, track_changed,
+    MESSAGE, is_visible, refresh_accent, refresh_language, show, take_selections, track_changed,
     translate_message,
 };
 

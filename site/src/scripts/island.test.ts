@@ -107,6 +107,22 @@ describe('island interaction', () => {
     controller.destroy();
   });
 
+  it('anchors the capsule edge with a dock offset that follows the display width', () => {
+    const { root } = island();
+    const controller = createIsland(root, { settings: DEFAULT_SETTINGS });
+
+    controller.setSettings({ ...DEFAULT_SETTINGS, dock: 'left' });
+    // Compact display width is 184 against the 420 expanded box: -(420-184)/2.
+    expect(parseFloat(root.style.getPropertyValue('--island-dock-x'))).toBeCloseTo(-118);
+
+    controller.setSettings({ ...DEFAULT_SETTINGS, dock: 'right' });
+    expect(parseFloat(root.style.getPropertyValue('--island-dock-x'))).toBeCloseTo(118);
+
+    controller.setSettings({ ...DEFAULT_SETTINGS, dock: 'center' });
+    expect(parseFloat(root.style.getPropertyValue('--island-dock-x'))).toBeCloseTo(0);
+    controller.destroy();
+  });
+
   it('settles at the current target when reduced motion changes at runtime', () => {
     const motion = mockMotionPreference();
     const { root, button } = island();

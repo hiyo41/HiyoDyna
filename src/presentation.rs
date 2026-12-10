@@ -25,9 +25,10 @@ impl Selection {
             self.source = source.to_owned();
             self.inactive_since = None;
         }
-        if !self.manual && lyric_ready {
-            // Timed lyrics make the media page the better default, whether
-            // the track is playing or paused for reading and browsing.
+        if !self.manual && lyric_ready && playing {
+            // Timed lyrics make the media page the better default while
+            // playing. Paused playback falls through to the timer below, so
+            // ten seconds without playback returns to the clock (README).
             self.inactive_since = None;
             self.music = true;
         } else if playing {
@@ -68,22 +69,26 @@ mod tests {
     }
 
     #[test]
-    fn paused_timed_lyrics_stay_until_the_source_stops_offering_them() {
+    fn paused_timed_lyrics_return_to_clock_after_ten_seconds_without_playback() {
         let now = Instant::now();
         let mut selection = Selection::default();
         selection.update(true, "Spotify", true, now);
         selection.update(false, "Spotify", true, now);
-        for secs in [10, 60, 3600] {
-            assert!(
-                !selection.update(false, "Spotify", true, now + Duration::from_secs(secs)),
-                "paused timed lyrics must not toggle the page"
-            );
-            assert!(selection.music(), "paused timed lyrics must stay visible");
-        }
-        assert!(!selection.update(false, "Spotify", false, now + Duration::from_secs(3601)));
-        assert!(selection.music());
-        assert!(selection.update(false, "Spotify", false, now + Duration::from_secs(3611)));
-        assert!(!selection.music());
+        assert!(!selection.update(false, "Spotify", true, now + Duration::from_secs(9)));
+        assert!(
+            selection.music(),
+            "still within the ten-second grace period"
+        );
+        assert!(selection.update(false, "Spotify", true, now + Duration::from_secs(10)));
+        assert!(
+            !selection.music(),
+            "ten seconds without playback returns to the clock"
+        );
+        assert!(!selection.update(false, "Spotify", true, now + Duration::from_secs(3600)));
+        assert!(
+            !selection.music(),
+            "the clock stays selected while playback is paused"
+        );
     }
 
     #[test]
@@ -125,10 +130,13 @@ mod tests {
         let mut selection = Selection::default();
         selection.update(true, "Spotify", true, now);
         selection.update(false, "Spotify", true, now);
-        assert!(selection.music(), "paused timed lyrics keep the music page");
-        assert!(!selection.update(false, "Spotify", false, now + Duration::from_secs(10)));
-        assert!(selection.music());
-        assert!(selection.update(false, "Spotify", false, now + Duration::from_secs(20)));
+        assert!(
+            selection.music(),
+            "pausing alone keeps the page within the grace period"
+        );
+        assert!(selection.update(false, "Spotify", false, now + Duration::from_secs(10)));
+        assert!(!selection.music());
+        assert!(!selection.update(false, "Spotify", false, now + Duration::from_secs(20)));
         assert!(!selection.music());
         assert!(selection.update(true, "Spotify", true, now + Duration::from_secs(21)));
         assert!(selection.music());

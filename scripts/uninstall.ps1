@@ -167,7 +167,7 @@ if (Test-Path -LiteralPath $InstallDir) {
     exit 1
 }
 
-Remove-Item -LiteralPath (Join-Path $DataDir "update-state.ini") -Force -ErrorAction SilentlyContinue
+Remove-Item -Path (Join-Path $DataDir "update-state*.ini") -Force -ErrorAction SilentlyContinue
 if (-not $KeepSettings) {
     Remove-Item -LiteralPath $SettingsDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $DataDir -Recurse -Force -ErrorAction SilentlyContinue
