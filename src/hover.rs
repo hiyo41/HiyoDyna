@@ -1,8 +1,13 @@
+use std::time::{Duration, Instant};
+
 use crate::animation::ShapeState;
 use crate::geometry::island_distance;
 
 pub(crate) const HOVER_GRACE_MILLISECONDS: u32 = 160;
 pub(crate) const HOVER_RECHECK_MILLISECONDS: u32 = 200;
+/// How long the pointer must rest on the closed island before hover
+/// expands it; passing over it on the way elsewhere leaves it closed.
+pub(crate) const HOVER_DWELL_MILLISECONDS: u32 = 200;
 
 pub(crate) fn pointer_inside_shape(
     canvas_size: (u32, u32),
@@ -20,6 +25,8 @@ pub(crate) fn pointer_inside_shape(
 pub(crate) enum HoverCommand {
     None,
     Expand,
+    ArmDwell,
+    CancelDwell,
     CancelGrace,
     ArmGrace,
     Collapse,
@@ -29,6 +36,11 @@ pub(crate) enum HoverCommand {
 pub(crate) struct HoverTracker {
     expanded: bool,
     grace_armed: bool,
+    dwell_since: Option<Instant>,
+    /// After an external collapse (Escape, a menu, a resume) the pointer
+    /// must leave before hover can reopen the island, so a pointer resting
+    /// over the closed island cannot pop it straight back open.
+    blocked: bool,
 }
 
 impl HoverTracker {
@@ -37,26 +49,52 @@ impl HoverTracker {
     }
 
     pub fn synchronize(&mut self, expanded: bool) {
+        if expanded {
+            self.blocked = false;
+        } else if self.expanded {
+            self.blocked = true;
+        }
         self.expanded = expanded;
         self.grace_armed = false;
+        self.dwell_since = None;
     }
 
-    pub fn pointer_moved(&mut self, inside_shape: bool) -> HoverCommand {
+    pub fn pointer_moved(&mut self, inside_shape: bool, now: Instant) -> HoverCommand {
         if inside_shape {
             if self.grace_armed {
                 self.grace_armed = false;
+                self.dwell_since = None;
                 HoverCommand::CancelGrace
-            } else if !self.expanded {
-                self.expanded = true;
-                HoverCommand::Expand
+            } else if self.expanded || self.blocked {
+                HoverCommand::None
+            } else {
+                match self.dwell_since {
+                    None => {
+                        self.dwell_since = Some(now);
+                        HoverCommand::ArmDwell
+                    }
+                    Some(since)
+                        if now.duration_since(since)
+                            >= Duration::from_millis(u64::from(HOVER_DWELL_MILLISECONDS)) =>
+                    {
+                        self.dwell_since = None;
+                        self.expanded = true;
+                        HoverCommand::Expand
+                    }
+                    Some(_) => HoverCommand::ArmDwell,
+                }
+            }
+        } else {
+            self.blocked = false;
+            let dwell_pending = self.dwell_since.take().is_some();
+            if self.expanded && !self.grace_armed {
+                self.grace_armed = true;
+                HoverCommand::ArmGrace
+            } else if dwell_pending && !self.expanded {
+                HoverCommand::CancelDwell
             } else {
                 HoverCommand::None
             }
-        } else if self.expanded && !self.grace_armed {
-            self.grace_armed = true;
-            HoverCommand::ArmGrace
-        } else {
-            HoverCommand::None
         }
     }
 
@@ -75,7 +113,16 @@ impl HoverTracker {
 
 #[cfg(test)]
 mod tests {
-    use super::{HoverCommand, HoverTracker, pointer_inside_shape};
+    use super::{HOVER_DWELL_MILLISECONDS, HoverCommand, HoverTracker, pointer_inside_shape};
+    use std::time::{Duration, Instant};
+
+    fn expand(hover: &mut HoverTracker, at: Instant) -> HoverCommand {
+        assert_eq!(hover.pointer_moved(true, at), HoverCommand::ArmDwell);
+        hover.pointer_moved(
+            true,
+            at + Duration::from_millis(u64::from(HOVER_DWELL_MILLISECONDS)),
+        )
+    }
     use crate::animation::{COMPACT, EXPANDED};
 
     const CANVAS: (u32, u32) = (512, 224);
@@ -84,15 +131,16 @@ mod tests {
     #[test]
     fn restored_expanded_panel_rearms_collapse_after_external_timer_cancellation() {
         let mut hover = HoverTracker::new();
-        assert_eq!(hover.pointer_moved(true), HoverCommand::Expand);
-        assert_eq!(hover.pointer_moved(false), HoverCommand::ArmGrace);
+        let at = Instant::now();
+        assert_eq!(expand(&mut hover, at), HoverCommand::Expand);
+        assert_eq!(hover.pointer_moved(false, at), HoverCommand::ArmGrace);
         hover.synchronize(true);
-        assert_eq!(hover.pointer_moved(false), HoverCommand::ArmGrace);
+        assert_eq!(hover.pointer_moved(false, at), HoverCommand::ArmGrace);
         assert_eq!(hover.grace_expired(false), HoverCommand::Collapse);
 
         // A shortcut or context action can expand geometry without pointer entry.
         hover.synchronize(true);
-        assert_eq!(hover.pointer_moved(false), HoverCommand::ArmGrace);
+        assert_eq!(hover.pointer_moved(false, at), HoverCommand::ArmGrace);
         assert_eq!(hover.grace_expired(false), HoverCommand::Collapse);
     }
 
@@ -183,50 +231,103 @@ mod tests {
     }
 
     #[test]
-    fn pointer_entering_expands_once() {
+    fn pointer_entering_arms_dwell_then_expands_once() {
         let mut hover = HoverTracker::new();
-        assert_eq!(hover.pointer_moved(true), HoverCommand::Expand);
-        assert_eq!(hover.pointer_moved(true), HoverCommand::None);
+        let at = Instant::now();
+        assert_eq!(hover.pointer_moved(true, at), HoverCommand::ArmDwell);
+        assert_eq!(
+            hover.pointer_moved(true, at + Duration::from_millis(100)),
+            HoverCommand::ArmDwell
+        );
+        assert_eq!(
+            hover.pointer_moved(
+                true,
+                at + Duration::from_millis(u64::from(HOVER_DWELL_MILLISECONDS))
+            ),
+            HoverCommand::Expand
+        );
+        assert_eq!(
+            hover.pointer_moved(true, at + Duration::from_millis(400)),
+            HoverCommand::None
+        );
+    }
+
+    #[test]
+    fn leaving_during_dwell_cancels_it() {
+        let mut hover = HoverTracker::new();
+        let at = Instant::now();
+        assert_eq!(hover.pointer_moved(true, at), HoverCommand::ArmDwell);
+        assert_eq!(
+            hover.pointer_moved(false, at + Duration::from_millis(50)),
+            HoverCommand::CancelDwell
+        );
+        // The dwell restarts from the new entry, not from the first one.
+        let reentered = at + Duration::from_millis(300);
+        assert_eq!(hover.pointer_moved(true, reentered), HoverCommand::ArmDwell);
+        assert_eq!(
+            hover.pointer_moved(true, reentered + Duration::from_millis(150)),
+            HoverCommand::ArmDwell
+        );
+        assert_eq!(
+            hover.pointer_moved(true, reentered + Duration::from_millis(200)),
+            HoverCommand::Expand
+        );
+    }
+
+    #[test]
+    fn blocked_until_pointer_leaves_after_external_collapse() {
+        let mut hover = HoverTracker::new();
+        let at = Instant::now();
+        assert_eq!(expand(&mut hover, at), HoverCommand::Expand);
+        hover.synchronize(false);
+        let later = at + Duration::from_secs(1);
+        assert_eq!(hover.pointer_moved(true, later), HoverCommand::None);
+        assert_eq!(hover.pointer_moved(false, later), HoverCommand::None);
+        assert_eq!(expand(&mut hover, later), HoverCommand::Expand);
     }
 
     #[test]
     fn leaving_arms_a_single_grace_period() {
         let mut hover = HoverTracker::new();
-        hover.pointer_moved(true);
-        assert_eq!(hover.pointer_moved(false), HoverCommand::ArmGrace);
-        assert_eq!(hover.pointer_moved(false), HoverCommand::None);
+        let at = Instant::now();
+        expand(&mut hover, at);
+        assert_eq!(hover.pointer_moved(false, at), HoverCommand::ArmGrace);
+        assert_eq!(hover.pointer_moved(false, at), HoverCommand::None);
     }
 
     #[test]
     fn reentering_cancels_the_grace_period_and_keeps_the_panel_open() {
         let mut hover = HoverTracker::new();
-        hover.pointer_moved(true);
-        hover.pointer_moved(false);
+        let at = Instant::now();
+        expand(&mut hover, at);
+        hover.pointer_moved(false, at);
 
-        assert_eq!(hover.pointer_moved(true), HoverCommand::CancelGrace);
-        assert_eq!(hover.pointer_moved(true), HoverCommand::None);
+        assert_eq!(hover.pointer_moved(true, at), HoverCommand::CancelGrace);
+        assert_eq!(hover.pointer_moved(true, at), HoverCommand::None);
         assert_eq!(hover.grace_expired(false), HoverCommand::None);
     }
 
     #[test]
     fn grace_expiry_collapses_only_when_still_outside() {
         let mut hover = HoverTracker::new();
-        hover.pointer_moved(true);
-        hover.pointer_moved(false);
+        let at = Instant::now();
+        expand(&mut hover, at);
+        hover.pointer_moved(false, at);
         assert_eq!(hover.grace_expired(true), HoverCommand::None);
 
-        hover.pointer_moved(false);
+        hover.pointer_moved(false, at);
         assert_eq!(hover.grace_expired(false), HoverCommand::Collapse);
-        assert_eq!(hover.pointer_moved(false), HoverCommand::None);
+        assert_eq!(hover.pointer_moved(false, at), HoverCommand::None);
     }
 
     #[test]
     fn entering_after_a_collapse_expands_again() {
         let mut hover = HoverTracker::new();
-        hover.pointer_moved(true);
-        hover.pointer_moved(false);
+        let at = Instant::now();
+        expand(&mut hover, at);
+        hover.pointer_moved(false, at);
         hover.grace_expired(false);
 
-        assert_eq!(hover.pointer_moved(true), HoverCommand::Expand);
+        assert_eq!(expand(&mut hover, at), HoverCommand::Expand);
     }
 }

@@ -32,8 +32,8 @@ use crate::animation::{Animation, ShapeState};
 use crate::canvas::{Canvas, MUTED, Painter, Rect};
 use crate::clock::ClockSnapshot;
 use crate::hover::{
-    HOVER_GRACE_MILLISECONDS, HOVER_RECHECK_MILLISECONDS, HoverCommand, HoverTracker,
-    pointer_inside_shape,
+    HOVER_DWELL_MILLISECONDS, HOVER_GRACE_MILLISECONDS, HOVER_RECHECK_MILLISECONDS, HoverCommand,
+    HoverTracker, pointer_inside_shape,
 };
 use crate::player::Player;
 use crate::render::{RenderParams, render_frame_with_margin};
@@ -56,6 +56,7 @@ const CLOCK_TIMER_MILLISECONDS: u32 = 1000;
 const MENU_WATCH_MILLISECONDS: u32 = 15;
 const TOP_MARGIN: f32 = 0.0;
 const WM_APP_REFRESH_DISPLAY: u32 = WM_APP + 1;
+const WM_APP_ACTIVATE: u32 = WM_APP + 2;
 const WM_APP_TRAY_MENU: u32 = WM_APP + 3;
 const WM_APP_ANIMATION_FRAME: u32 = WM_APP + 4;
 const WM_APP_CANCEL_SEEK: u32 = WM_APP + 5;
@@ -142,6 +143,12 @@ pub(crate) fn run() -> Result<(), String> {
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
             CloseHandle(instance_mutex);
+            // Wake the running island instead of exiting without a trace:
+            // relaunching the app (Start menu, taskbar pin) expands it.
+            let existing = FindWindowW(wide("HiyoDyna").as_ptr(), null());
+            if !existing.is_null() {
+                let _ = PostMessageW(existing, WM_APP_ACTIVATE, 0, 0);
+            }
             return Ok(());
         }
         let _instance_guard = InstanceGuard(instance_mutex);
@@ -832,7 +839,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     );
                     animation_timer.ensure_started();
                 }
-                let command = hover.pointer_moved(inside);
+                let command = hover.pointer_moved(inside, Instant::now());
                 on_hover(
                     hwnd,
                     command,
@@ -850,7 +857,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                 let inside = pointer_position(hwnd).is_some_and(|point| {
                     surface.hover_contains(&animation, position, point, settings.top_gap <= 0.0)
                 });
-                let command = hover.pointer_moved(inside);
+                let command = hover.pointer_moved(inside, Instant::now());
                 on_hover(
                     hwnd,
                     command,
@@ -1065,7 +1072,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     {
                         last_hover_poll = now;
                         let inside = hover_inside(hwnd, surface, &animation, position, &settings);
-                        let command = hover.pointer_moved(inside);
+                        let command = hover.pointer_moved(inside, Instant::now());
                         on_hover(
                             hwnd,
                             command,
@@ -1118,7 +1125,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                             (x, y),
                             settings.top_gap <= 0.0,
                         );
-                    let command = hover.pointer_moved(inside);
+                    let command = hover.pointer_moved(inside, Instant::now());
                     on_hover(
                         hwnd,
                         command,
@@ -1243,6 +1250,19 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     last_frame = Instant::now();
                     animation_timer.ensure_started();
                 }
+            }
+            WM_APP_ACTIVATE if message.hwnd == hwnd => {
+                // A second launch asked this instance to show itself.
+                hover.synchronize(true);
+                on_hover(
+                    hwnd,
+                    HoverCommand::Expand,
+                    &mut animation,
+                    &mut animation_timer,
+                    &mut last_frame,
+                    &mut hover_grace_deadline,
+                    true,
+                );
             }
             WM_APP_REFRESH_DISPLAY if message.hwnd == hwnd => {
                 // Adopt the new scale only once the surface actually
@@ -2718,6 +2738,24 @@ fn apply_hover_command(
             // timer is harmless.
             unsafe {
                 KillTimer(hwnd, TIMER_ID_HOVER_GRACE);
+            }
+        }
+        HoverCommand::ArmDwell => {
+            // The recheck timer re-samples the pointer when it fires; the
+            // tracker expands only if the pointer stayed inside the whole
+            // dwell. Re-arming on further moves simply restarts the dwell.
+            // SAFETY: SetTimer result is checked by the caller expression below.
+            if unsafe { SetTimer(hwnd, TIMER_ID_HOVER_RECHECK, HOVER_DWELL_MILLISECONDS, None) }
+                == 0
+            {
+                return Err(last_error("SetTimer"));
+            }
+        }
+        HoverCommand::CancelDwell => {
+            // SAFETY: timer id belongs to this window on its UI thread; SetTimer/KillTimer on an absent
+            // timer is harmless.
+            unsafe {
+                KillTimer(hwnd, TIMER_ID_HOVER_RECHECK);
             }
         }
         HoverCommand::None => {}
@@ -4258,8 +4296,17 @@ mod tests {
                 let side = if dock == DockAnchor::Right { -1.0 } else { 1.0 };
                 let entry = (960.0 + side * 280.0 * scale, 20.0 * scale);
                 let mut hover = HoverTracker::new();
+                let entry_inside = surface.hover_contains(&animation, origin, entry, true);
+                let entered_at = Instant::now();
                 assert_eq!(
-                    hover.pointer_moved(surface.hover_contains(&animation, origin, entry, true)),
+                    hover.pointer_moved(entry_inside, entered_at),
+                    HoverCommand::ArmDwell
+                );
+                assert_eq!(
+                    hover.pointer_moved(
+                        entry_inside,
+                        entered_at + Duration::from_millis(u64::from(HOVER_DWELL_MILLISECONDS))
+                    ),
                     HoverCommand::Expand
                 );
                 animation.expand();
@@ -4273,7 +4320,10 @@ mod tests {
                     inside,
                     "expansion must retain the stationary compact entry at {scale}x {dock:?}"
                 );
-                assert_eq!(hover.pointer_moved(inside), HoverCommand::None);
+                assert_eq!(
+                    hover.pointer_moved(inside, Instant::now()),
+                    HoverCommand::None
+                );
                 assert_eq!(hover.grace_expired(inside), HoverCommand::None);
                 let outside = surface.hover_contains(
                     &animation,
@@ -4281,7 +4331,10 @@ mod tests {
                     (stationary.0, 550.0 * scale),
                     true,
                 );
-                assert_eq!(hover.pointer_moved(outside), HoverCommand::ArmGrace);
+                assert_eq!(
+                    hover.pointer_moved(outside, Instant::now()),
+                    HoverCommand::ArmGrace
+                );
                 assert_eq!(hover.grace_expired(outside), HoverCommand::Collapse);
             }
         }
