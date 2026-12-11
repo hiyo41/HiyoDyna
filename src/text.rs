@@ -313,6 +313,44 @@ pub(crate) struct TextLayer {
     date: Option<Mask>,
 }
 
+/// Restores the font selected before [`FontRestoreGuard::select`] when
+/// dropped — including the early-return and panic-unwind paths that the
+/// plain select/restore pairs in the draw helpers used to skip, leaving
+/// a suffix font selected in the DC.
+struct FontRestoreGuard {
+    dc: HDC,
+    previous: HGDIOBJ,
+}
+
+impl FontRestoreGuard {
+    fn select(dc: HDC, font: HFONT) -> Self {
+        // SAFETY: dc is the caller's live memory DC and font is a live HFONT it owns.
+        let previous = unsafe { SelectObject(dc, font) };
+        Self { dc, previous }
+    }
+}
+
+impl Drop for FontRestoreGuard {
+    fn drop(&mut self) {
+        // SAFETY: previous is whatever was selected before select(); when the
+        // select itself failed it is the error handle, which SelectObject
+        // harmlessly rejects.
+        unsafe {
+            SelectObject(self.dc, self.previous);
+        }
+    }
+}
+
+/// Whether a `SelectObject` return means the selection failed (null or
+/// `HGDI_ERROR`, i.e. -1 as a pointer) rather than a real previous object.
+fn select_failed(previous: HGDIOBJ) -> bool {
+    previous.is_null() || previous as isize == -1
+}
+
+fn font_build_error(scale: f32) -> String {
+    format!("CreateFontW failed for Segoe UI text fonts at scale {scale}")
+}
+
 impl TextLayer {
     /// A font for label measurement and drawing. The bundled Inter files
     /// register their GDI family per weight ("Inter Medium", "Inter
@@ -335,6 +373,10 @@ impl TextLayer {
             // SAFETY: dc is live and font was just created.
             unsafe {
                 let previous = SelectObject(self.dc, font);
+                if select_failed(previous) {
+                    DeleteObject(font);
+                    continue;
+                }
                 let face = selected_face(self.dc);
                 SelectObject(self.dc, previous);
                 if face.to_ascii_lowercase().contains("inter") {
@@ -357,6 +399,10 @@ impl TextLayer {
         // after the restore.
         unsafe {
             let previous = SelectObject(self.dc, font);
+            if select_failed(previous) {
+                DeleteObject(font);
+                return 0.0;
+            }
             let width = text_extent(self.dc, text).0 as f32 / (SUPERSAMPLE_SCALE * self.scale);
             SelectObject(self.dc, previous);
             DeleteObject(font);
@@ -371,6 +417,17 @@ impl TextLayer {
         // SAFETY: same selection discipline as label_advance: owned DC, just-created font,
         // restore-then-delete below.
         let previous = unsafe { SelectObject(self.dc, font) };
+        if select_failed(previous) {
+            unsafe { DeleteObject(font) };
+            return None;
+        }
+        // Panic backstop: if the raster block below unwinds, the guard
+        // restores the previous font before the panic discharges the font
+        // handle leak that the manual restore at the end would skip.
+        let _restore = FontRestoreGuard {
+            dc: self.dc,
+            previous,
+        };
         let (width, height) = text_extent(self.dc, text);
         let advance = (width.max(1) as usize).div_ceil(TEXT_SUPERSAMPLE);
         let h = (height.max(1) as usize).div_ceil(TEXT_SUPERSAMPLE);
@@ -481,6 +538,12 @@ impl TextLayer {
                 }
             };
             let previous_font = SelectObject(dc, fonts.compact_time);
+            if select_failed(previous_font) {
+                SelectObject(dc, previous_bitmap);
+                DeleteObject(bitmap);
+                DeleteDC(dc);
+                return Err("SelectObject failed for text".to_string());
+            }
 
             Ok(Self {
                 dc,
@@ -755,7 +818,7 @@ impl TextLayer {
         let gap = (DIGIT_GAP_PX * self.scale * SUPERSAMPLE_SCALE).round() as i32;
         // SAFETY: dc is a live memory DC and every string pointer is valid for the call.
         unsafe {
-            SelectObject(self.dc, time_font);
+            let _restore = FontRestoreGuard::select(self.dc, time_font);
             let metrics = text_metrics(self.dc);
             let digit_width = ('0'..='9')
                 .map(|digit| text_extent(self.dc, &digit.to_string()).0)
@@ -780,7 +843,7 @@ impl TextLayer {
 
             let mut suffix_height = 0;
             if let Some(meridiem) = meridiem {
-                SelectObject(self.dc, suffix_font);
+                let _suffix_restore = FontRestoreGuard::select(self.dc, suffix_font);
                 let suffix_metrics = text_metrics(self.dc);
                 suffix_height = suffix_metrics.tmHeight;
                 required_width += (MERIDIEM_GAP_PX * self.scale * SUPERSAMPLE_SCALE).round() as i32
@@ -799,7 +862,7 @@ impl TextLayer {
             }
 
             if let Some(meridiem) = meridiem {
-                SelectObject(self.dc, suffix_font);
+                let _suffix_restore = FontRestoreGuard::select(self.dc, suffix_font);
                 let suffix_metrics = text_metrics(self.dc);
                 x += (MERIDIEM_GAP_PX * self.scale * SUPERSAMPLE_SCALE).round() as i32;
                 let baseline = self.origin + metrics.tmAscent;
@@ -813,7 +876,7 @@ impl TextLayer {
     fn draw_date(&mut self, date: &str) -> Option<Mask> {
         // SAFETY: dc is live and the text pointer is valid for the duration of TextOutW.
         unsafe {
-            SelectObject(self.dc, self.fonts.date);
+            let _restore = FontRestoreGuard::select(self.dc, self.fonts.date);
             let tracking =
                 (DATE_TRACKING_EM * DATE_PX * self.scale * SUPERSAMPLE_SCALE).round() as i32;
             SetTextCharacterExtra(self.dc, tracking);
@@ -834,9 +897,8 @@ impl TextLayer {
     }
 
     fn draw_seconds(&mut self, seconds: &str, font: HFONT) -> Option<Mask> {
-        // SAFETY: dc is a live memory DC and every string pointer is valid for the call.
-        let advance = unsafe {
-            SelectObject(self.dc, font);
+        let advance = {
+            let _restore = FontRestoreGuard::select(self.dc, font);
             let cell = ('0'..='9')
                 .map(|digit| text_extent(self.dc, &digit.to_string()).0)
                 .max()?;
@@ -1015,15 +1077,33 @@ fn install_fonts() -> Option<FontResources> {
     let directory = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
         .join("HiyoDyna")
         .join("fonts");
-    std::fs::create_dir_all(&directory).ok()?;
+    if let Err(error) = std::fs::create_dir_all(&directory) {
+        eprintln!("HiyoDyna could not create the bundled-fonts directory: {error}");
+        return None;
+    }
     let mut paths = Vec::with_capacity(EMBEDDED_FONTS.len());
     for (name, data) in EMBEDDED_FONTS {
         let path = directory.join(name);
-        let needs_write = std::fs::metadata(&path)
-            .map(|metadata| metadata.len() != data.len() as u64)
-            .unwrap_or(true);
-        if needs_write && std::fs::write(&path, data).is_err() {
-            continue;
+        // Same-length upgrades must not be skipped: compare content hashes,
+        // not byte lengths. Embedded fonts are small enough to hash in memory.
+        let current = std::fs::read(&path).ok();
+        let needs_write = match (&current, crate::sha256::hash_bytes(data)) {
+            (Some(bytes), Ok(expected)) => crate::sha256::hash_bytes(bytes) != Ok(expected),
+            _ => current.is_none(),
+        };
+        if needs_write {
+            // Temp file + rename, like settings saves, so a concurrent
+            // instance never feeds a torn font to AddFontResourceExW.
+            let temporary = directory.join(format!("{name}.tmp"));
+            if let Err(error) = std::fs::write(&temporary, data) {
+                eprintln!("HiyoDyna could not write bundled font {name}: {error}");
+                continue;
+            }
+            if let Err(error) = std::fs::rename(&temporary, &path) {
+                eprintln!("HiyoDyna could not install bundled font {name}: {error}");
+                let _ = std::fs::remove_file(&temporary);
+                continue;
+            }
         }
         let wide_path = wide(&path.to_string_lossy());
         // SAFETY: wide_path is a NUL-terminated wide string for the duration of the call.
@@ -1047,7 +1127,7 @@ fn create_fonts(dc: HDC, scale: f32) -> Result<(Fonts, Option<FontResources>), S
     {
         return Ok((fonts, resources));
     }
-    let fonts = build_fonts(dc, scale, false).ok_or("CreateFontW failed for text")?;
+    let fonts = build_fonts(dc, scale, false).ok_or_else(|| font_build_error(scale))?;
     Ok((fonts, None))
 }
 
@@ -1124,6 +1204,10 @@ fn pick_font(
         // SAFETY: dc is live and font was just created.
         unsafe {
             let previous = SelectObject(dc, font);
+            if select_failed(previous) {
+                DeleteObject(font);
+                continue;
+            }
             let face = selected_face(dc);
             SelectObject(dc, previous);
             let matches = if inter {
@@ -1183,27 +1267,24 @@ fn text_extent(dc: HDC, text: &str) -> (i32, i32) {
     let wide: Vec<u16> = text.encode_utf16().collect();
     let mut size = SIZE { cx: 0, cy: 0 };
     // SAFETY: dc is live and wide contains the exact UTF-16 length passed.
-    unsafe {
-        GetTextExtentPoint32W(dc, wide.as_ptr(), wide.len() as i32, &mut size);
-    }
+    let ok = unsafe { GetTextExtentPoint32W(dc, wide.as_ptr(), wide.len() as i32, &mut size) };
+    debug_assert!(ok != 0, "GetTextExtentPoint32W failed");
     (size.cx, size.cy)
 }
 
 fn text_metrics(dc: HDC) -> TEXTMETRICW {
     let mut metrics = TEXTMETRICW::default();
     // SAFETY: dc is live and selects a valid font.
-    unsafe {
-        GetTextMetricsW(dc, &mut metrics);
-    }
+    let ok = unsafe { GetTextMetricsW(dc, &mut metrics) };
+    debug_assert!(ok != 0, "GetTextMetricsW failed");
     metrics
 }
 
 fn draw_text(dc: HDC, text: &str, x: i32, y: i32) {
     let wide: Vec<u16> = text.encode_utf16().collect();
     // SAFETY: dc is live and wide contains the exact UTF-16 length passed.
-    unsafe {
-        TextOutW(dc, x, y, wide.as_ptr(), wide.len() as i32);
-    }
+    let ok = unsafe { TextOutW(dc, x, y, wide.as_ptr(), wide.len() as i32) };
+    debug_assert!(ok != 0, "TextOutW failed");
 }
 
 fn scale_shape(state: ShapeState, scale: f32) -> ShapeState {
@@ -1583,6 +1664,36 @@ mod tests {
 
     fn layer(scale: f32) -> TextLayer {
         TextLayer::new(scale).expect("text layer should initialize")
+    }
+
+    #[test]
+    fn font_restore_guard_restores_previous_font_on_drop_and_unwind() {
+        use windows_sys::Win32::Graphics::Gdi::{DeleteObject, GetCurrentObject};
+        let layer = layer(1.0);
+        // OBJ_FONT is 6 in the windows-sys OBJECT_TYPE wrapper.
+        let selected = |layer: &TextLayer| unsafe { GetCurrentObject(layer.dc, 6) };
+        let before = selected(&layer);
+        let other = super::create_font(24.0, 400, &super::wide("Segoe UI"));
+        assert!(!other.is_null());
+        {
+            let _guard = super::FontRestoreGuard::select(layer.dc, other);
+            assert_eq!(selected(&layer) as usize, other as usize);
+        }
+        assert_eq!(selected(&layer) as usize, before as usize);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = super::FontRestoreGuard::select(layer.dc, other);
+            panic!("simulated draw failure");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(selected(&layer) as usize, before as usize);
+        unsafe { DeleteObject(other) };
+    }
+
+    #[test]
+    fn font_build_error_names_face_and_scale() {
+        let error = super::font_build_error(1.5);
+        assert!(error.contains("Segoe UI"), "{error}");
+        assert!(error.contains("1.5"), "{error}");
     }
 
     fn params(
