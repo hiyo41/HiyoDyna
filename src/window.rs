@@ -129,7 +129,12 @@ pub(crate) fn run() -> Result<(), String> {
     let _com = crate::accessibility::ComApartment::initialize();
     // SAFETY: All HWND/GDI handles remain owned by this thread until the loop exits.
     unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            eprintln!(
+                "HiyoDyna could not set per-monitor DPI awareness: {}",
+                last_error("SetProcessDpiAwarenessContext")
+            );
+        }
         let mutex_name = wide("Local\\HiyoDynaInstance");
         let instance_mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
         if instance_mutex.is_null() {
@@ -194,10 +199,17 @@ pub(crate) fn run() -> Result<(), String> {
         }
         let exit_action = result?;
         drop(_instance_guard);
-        if exit_action == ExitAction::Restart
-            && let Ok(executable) = std::env::current_exe()
-        {
-            let _ = std::process::Command::new(executable).spawn();
+        if exit_action == ExitAction::Restart {
+            match std::env::current_exe() {
+                Ok(executable) => {
+                    if let Err(error) = std::process::Command::new(executable).spawn() {
+                        eprintln!("HiyoDyna restart: {error}");
+                    }
+                }
+                Err(error) => {
+                    eprintln!("HiyoDyna restart: could not locate the running exe: {error}");
+                }
+            }
         }
         Ok(())
     }
@@ -226,6 +238,21 @@ fn run_loop(
     (result, media_shutdown)
 }
 
+fn try_update_restart(deferred: bool) -> bool {
+    try_update_restart_with(deferred, update::restart_for_update)
+}
+
+/// The ready flag is consumed only after the restart succeeds: a failed
+/// spawn (or channel/dev-build mismatch) keeps it set so the next clock
+/// tick retries, as the call-site comments promise.
+fn try_update_restart_with(deferred: bool, restart: impl FnOnce() -> bool) -> bool {
+    if deferred || !update::update_ready() || !restart() {
+        return false;
+    }
+    update::take_ready();
+    true
+}
+
 fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<ExitAction, String> {
     let mut scale = window_scale(hwnd);
     let mut settings = Settings::load();
@@ -233,7 +260,9 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
     let mut exit_action = ExitAction::Exit;
     let mut clock = ClockSnapshot::now();
     *surface_slot = Some(Surface::new(canvas_size(scale), scale)?);
-    let surface = surface_slot.as_mut().expect("surface was just initialized");
+    let Some(surface) = surface_slot.as_mut() else {
+        return Err("surface was just initialized".into());
+    };
     surface.hotkey = HotkeyGuard::register(hwnd, settings.shortcut, None);
     surface.shortcut_available = surface.hotkey.is_some();
     if !surface.shortcut_available {
@@ -241,7 +270,11 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
             "HiyoDyna: {} is unavailable; use Settings or the tray menu to restore interaction",
             settings.shortcut.label()
         );
-        crate::native_ui::notice(hwnd, "Global shortcut", &crate::i18n::shortcut_hint(None));
+        crate::native_ui::notice(
+            hwnd,
+            crate::i18n::tr("Global shortcut"),
+            &crate::i18n::shortcut_hint(None),
+        );
     }
     surface.music_height = player_shape(hwnd, scale).height;
     surface.access = Some(crate::accessibility::Host::new(hwnd));
@@ -479,17 +512,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     match action {
                         Action::Settings => {
                             tolerate("settings menu", || {
-                                show_settings_menu(
-                                    hwnd,
-                                    tray.as_mut(),
-                                    &mut settings,
-                                    &mut animation,
-                                    surface,
-                                    scale,
-                                    &mut position,
-                                    &clock,
-                                    &mut exit_action,
-                                )
+                                open_settings(hwnd, &mut settings, surface.shortcut_available)
                             });
                         }
                         Action::Clock => {
@@ -547,17 +570,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                             .contains(x, y)
                             {
                                 tolerate("settings menu", || {
-                                    show_settings_menu(
-                                        hwnd,
-                                        tray.as_mut(),
-                                        &mut settings,
-                                        &mut animation,
-                                        surface,
-                                        scale,
-                                        &mut position,
-                                        &clock,
-                                        &mut exit_action,
-                                    )
+                                    open_settings(hwnd, &mut settings, surface.shortcut_available)
                                 });
                             } else if let Some(music) =
                                 page_hit_any(x, y, left, animation.current.width, &animation)
@@ -733,17 +746,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                         .contains(x, y)
                 {
                     tolerate("settings menu", || {
-                        show_settings_menu(
-                            hwnd,
-                            tray.as_mut(),
-                            &mut settings,
-                            &mut animation,
-                            surface,
-                            scale,
-                            &mut position,
-                            &clock,
-                            &mut exit_action,
-                        )
+                        open_settings(hwnd, &mut settings, surface.shortcut_available)
                     });
                 } else if animation.current.progress() > 0.9
                     && let Some(music) =
@@ -829,24 +832,15 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     animation_timer.ensure_started();
                 }
                 let command = hover.pointer_moved(inside);
-                tolerate("hover update", || {
-                    set_hover(
-                        &mut animation,
-                        &mut animation_timer,
-                        &mut last_frame,
-                        inside,
-                    )
-                });
-                tolerate("hover command", || {
-                    apply_hover_command(
-                        hwnd,
-                        command,
-                        &mut animation,
-                        &mut animation_timer,
-                        &mut last_frame,
-                        &mut hover_grace_deadline,
-                    )
-                });
+                on_hover(
+                    hwnd,
+                    command,
+                    &mut animation,
+                    &mut animation_timer,
+                    &mut last_frame,
+                    &mut hover_grace_deadline,
+                    inside,
+                );
             }
             WM_MOUSELEAVE if message.hwnd == hwnd => {
                 if surface.player.dragging || surface.fullscreen.hidden {
@@ -856,24 +850,15 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     surface.hover_contains(&animation, position, point, settings.top_gap <= 0.0)
                 });
                 let command = hover.pointer_moved(inside);
-                tolerate("hover update", || {
-                    set_hover(
-                        &mut animation,
-                        &mut animation_timer,
-                        &mut last_frame,
-                        inside,
-                    )
-                });
-                tolerate("hover command", || {
-                    apply_hover_command(
-                        hwnd,
-                        command,
-                        &mut animation,
-                        &mut animation_timer,
-                        &mut last_frame,
-                        &mut hover_grace_deadline,
-                    )
-                });
+                on_hover(
+                    hwnd,
+                    command,
+                    &mut animation,
+                    &mut animation_timer,
+                    &mut last_frame,
+                    &mut hover_grace_deadline,
+                    inside,
+                );
             }
             WM_RBUTTONUP if message.hwnd == hwnd => {
                 if quick_menu.is_some() || closing_menu.is_some() {
@@ -1080,47 +1065,29 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                         last_hover_poll = now;
                         let inside = hover_inside(hwnd, surface, &animation, position, &settings);
                         let command = hover.pointer_moved(inside);
-                        tolerate("hover update", || {
-                            set_hover(
-                                &mut animation,
-                                &mut animation_timer,
-                                &mut last_frame,
-                                inside,
-                            )
-                        });
-                        tolerate("hover command", || {
-                            apply_hover_command(
-                                hwnd,
-                                command,
-                                &mut animation,
-                                &mut animation_timer,
-                                &mut last_frame,
-                                &mut hover_grace_deadline,
-                            )
-                        });
+                        on_hover(
+                            hwnd,
+                            command,
+                            &mut animation,
+                            &mut animation_timer,
+                            &mut last_frame,
+                            &mut hover_grace_deadline,
+                            inside,
+                        );
                     }
                     if hover_grace_deadline.is_some_and(|deadline| now >= deadline) {
                         hover_grace_deadline = None;
                         let inside = hover_inside(hwnd, surface, &animation, position, &settings);
                         let command = hover.grace_expired(inside);
-                        tolerate("hover update", || {
-                            set_hover(
-                                &mut animation,
-                                &mut animation_timer,
-                                &mut last_frame,
-                                inside,
-                            )
-                        });
-                        tolerate("hover command", || {
-                            apply_hover_command(
-                                hwnd,
-                                command,
-                                &mut animation,
-                                &mut animation_timer,
-                                &mut last_frame,
-                                &mut hover_grace_deadline,
-                            )
-                        });
+                        on_hover(
+                            hwnd,
+                            command,
+                            &mut animation,
+                            &mut animation_timer,
+                            &mut last_frame,
+                            &mut hover_grace_deadline,
+                            inside,
+                        );
                     }
                 }
             }
@@ -1151,24 +1118,15 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                             settings.top_gap <= 0.0,
                         );
                     let command = hover.pointer_moved(inside);
-                    tolerate("hover update", || {
-                        set_hover(
-                            &mut animation,
-                            &mut animation_timer,
-                            &mut last_frame,
-                            inside,
-                        )
-                    });
-                    tolerate("hover command", || {
-                        apply_hover_command(
-                            hwnd,
-                            command,
-                            &mut animation,
-                            &mut animation_timer,
-                            &mut last_frame,
-                            &mut hover_grace_deadline,
-                        )
-                    });
+                    on_hover(
+                        hwnd,
+                        command,
+                        &mut animation,
+                        &mut animation_timer,
+                        &mut last_frame,
+                        &mut hover_grace_deadline,
+                        inside,
+                    );
                 }
             }
             WM_TIMER if message.hwnd == hwnd && message.wParam == TIMER_ID_HOVER_GRACE => {
@@ -1193,37 +1151,25 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                         })
                         .unwrap_or(false);
                 let command = hover.grace_expired(inside);
-                tolerate("hover update", || {
-                    set_hover(
-                        &mut animation,
-                        &mut animation_timer,
-                        &mut last_frame,
-                        inside,
-                    )
-                });
-                tolerate("hover command", || {
-                    apply_hover_command(
-                        hwnd,
-                        command,
-                        &mut animation,
-                        &mut animation_timer,
-                        &mut last_frame,
-                        &mut hover_grace_deadline,
-                    )
-                });
+                on_hover(
+                    hwnd,
+                    command,
+                    &mut animation,
+                    &mut animation_timer,
+                    &mut last_frame,
+                    &mut hover_grace_deadline,
+                    inside,
+                );
             }
             WM_TIMER if message.hwnd == hwnd && message.wParam == TIMER_ID_CLOCK => {
-                // Defer the restart while the user is mid-interaction; the
-                // ready flag stays set and the next clock tick retries.
-                if update::update_ready()
-                    && !surface.player.dragging
-                    && quick_menu.is_none()
-                    && closing_menu.is_none()
-                    && !crate::preferences::is_visible()
-                    && !crate::lyric_search::is_visible()
-                    && update::take_ready()
-                    && update::restart_for_update()
-                {
+                // Defer the restart while the user is mid-interaction; a
+                // failed restart also keeps the ready flag for the next tick.
+                let deferred = surface.player.dragging
+                    || quick_menu.is_some()
+                    || closing_menu.is_some()
+                    || crate::preferences::is_visible()
+                    || crate::lyric_search::is_visible();
+                if try_update_restart(deferred) {
                     update::mark_app_exiting();
                     return Ok(ExitAction::Exit);
                 }
@@ -1298,10 +1244,16 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                 }
             }
             WM_APP_REFRESH_DISPLAY if message.hwnd == hwnd => {
-                scale = window_scale(hwnd);
-                tolerate("surface resize", || {
-                    surface.resize(canvas_size(scale), scale)
-                });
+                // Adopt the new scale only once the surface actually
+                // resized at it; retaining the old scale keeps painter,
+                // buffers, and draw geometry mutually consistent.
+                let new_scale = window_scale(hwnd);
+                match surface.resize(canvas_size(new_scale), new_scale) {
+                    Ok(()) => scale = new_scale,
+                    Err(error) => {
+                        eprintln!("HiyoDyna surface resize: {error}");
+                    }
+                }
                 surface.music_height = player_shape(hwnd, scale).height;
                 animation.target =
                     surface.display_target(animation.target, &settings, player_shape(hwnd, scale));
@@ -1353,15 +1305,12 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                 }
             }
             update::WM_APP_UPDATE_READY if message.hwnd == hwnd => {
-                if update::update_ready()
-                    && !surface.player.dragging
-                    && quick_menu.is_none()
-                    && closing_menu.is_none()
-                    && !crate::preferences::is_visible()
-                    && !crate::lyric_search::is_visible()
-                    && update::take_ready()
-                    && update::restart_for_update()
-                {
+                let deferred = surface.player.dragging
+                    || quick_menu.is_some()
+                    || closing_menu.is_some()
+                    || crate::preferences::is_visible()
+                    || crate::lyric_search::is_visible();
+                if try_update_restart(deferred) {
                     update::mark_app_exiting();
                     return Ok(ExitAction::Exit);
                 }
@@ -1750,8 +1699,14 @@ impl Surface {
         // SAFETY: hwnd is the live island window; the new style value was computed from the read above.
         unsafe {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            // Capture immediately: the read-back call below overwrites the
+            // thread's last error, so last_error() there would be stale.
+            let error = std::io::Error::last_os_error();
             if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) != next {
-                return Err(last_error("click-through window style"));
+                return Err(format!(
+                    "click-through window style failed (Windows error {})",
+                    error.raw_os_error().unwrap_or(0)
+                ));
             }
             SetWindowPos(
                 hwnd,
@@ -2070,8 +2025,10 @@ impl Surface {
             }
             nodes.retain(|n| n.id != 20 && n.id != 21);
             let mut pages = crate::player::page_nodes(left, state.width, state.height);
-            pages[0].action = crate::accessibility::Action::Clock;
-            pages[1].action = crate::accessibility::Action::Music;
+            if let [clock_page, music_page] = pages.as_mut_slice() {
+                clock_page.action = crate::accessibility::Action::Clock;
+                music_page.action = crate::accessibility::Action::Music;
+            }
             if state.progress() > 0.9 {
                 nodes.extend(pages);
             } else {
@@ -2115,7 +2072,7 @@ impl Surface {
                 nodes,
                 scale,
             );
-            if keyboard_focused_from_access(access)
+            if has_accessibility_focus_rect(access)
                 && let Some(rect) = access.focus_rect()
             {
                 canvas.rect(
@@ -2148,7 +2105,9 @@ impl Surface {
         self.background_params = None;
         // SAFETY: `old_dc` still owns the old bitmap, restored before teardown.
         unsafe {
-            SelectObject(old_dc, old_previous_bitmap);
+            if SelectObject(old_dc, old_previous_bitmap).is_null() {
+                eprintln!("HiyoDyna could not restore the previous bitmap while resizing");
+            }
             DeleteObject(old_bitmap);
             DeleteDC(old_dc);
         }
@@ -2156,23 +2115,6 @@ impl Surface {
     }
 
     fn present(&self, hwnd: HWND, position: POINT) -> Result<(), String> {
-        if let Some(params) = &self.background_params {
-            let shape = params.state;
-            let left = position.x + ((self.size.0 as f32 - shape.width) * 0.5).round() as i32;
-            let top = position.y + params.top_margin.round() as i32;
-            crate::island_surface::remember_bounds(
-                hwnd,
-                windows_sys::Win32::Foundation::RECT {
-                    left,
-                    top,
-                    right: left + shape.width.round() as i32,
-                    bottom: top + shape.height.round() as i32,
-                },
-            );
-        }
-        if let Some(access) = &self.access {
-            access.origin(position.x, position.y);
-        }
         let size = SIZE {
             cx: self.size.0 as i32,
             cy: self.size.1 as i32,
@@ -2202,6 +2144,25 @@ impl Surface {
         {
             return Err(last_error("UpdateLayeredWindow"));
         }
+        // Publish bounds/origin only once the frame is actually shown;
+        // hit-testing and fullscreen logic consume them as fact.
+        if let Some(params) = &self.background_params {
+            let shape = params.state;
+            let left = position.x + ((self.size.0 as f32 - shape.width) * 0.5).round() as i32;
+            let top = position.y + params.top_margin.round() as i32;
+            crate::island_surface::remember_bounds(
+                hwnd,
+                windows_sys::Win32::Foundation::RECT {
+                    left,
+                    top,
+                    right: left + shape.width.round() as i32,
+                    bottom: top + shape.height.round() as i32,
+                },
+            );
+        }
+        if let Some(access) = &self.access {
+            access.origin(position.x, position.y);
+        }
         Ok(())
     }
 }
@@ -2210,7 +2171,7 @@ fn keyboard_focused(hwnd: HWND) -> bool {
     // SAFETY: read-only focus query for this thread.
     unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd }
 }
-fn keyboard_focused_from_access(access: &crate::accessibility::Host) -> bool {
+fn has_accessibility_focus_rect(access: &crate::accessibility::Host) -> bool {
     access.focus_rect().is_some()
 }
 /// A closing menu or owned dialog can leave native keyboard focus on the
@@ -2218,7 +2179,7 @@ fn keyboard_focused_from_access(access: &crate::accessibility::Host) -> bool {
 /// moves to another app. Only accessibility navigation tracks a focused item
 /// and draws the focus ring, so that is the state that holds the Island open.
 fn keyboard_navigation_active(access: Option<&crate::accessibility::Host>) -> bool {
-    access.is_some_and(keyboard_focused_from_access)
+    access.is_some_and(has_accessibility_focus_rect)
 }
 fn hover_inside(
     hwnd: HWND,
@@ -2530,8 +2491,8 @@ fn open_quick_menu(
         *menu_button_latched = mouse_buttons_down();
         // SAFETY: timer id belongs to this window on its UI thread; SetTimer/KillTimer on an absent
         // timer is harmless.
-        unsafe {
-            SetTimer(hwnd, TIMER_ID_MENU_WATCH, MENU_WATCH_MILLISECONDS, None);
+        if unsafe { SetTimer(hwnd, TIMER_ID_MENU_WATCH, MENU_WATCH_MILLISECONDS, None) } == 0 {
+            eprintln!("HiyoDyna menu watch: {}", last_error("SetTimer menu watch"));
         }
     }
 }
@@ -2647,6 +2608,30 @@ fn poll_quick_menu(
         return;
     }
     *menu_button_latched = buttons;
+}
+
+fn on_hover(
+    hwnd: HWND,
+    command: HoverCommand,
+    animation: &mut Animation,
+    animation_timer: &mut AnimationTimer,
+    last_frame: &mut Instant,
+    grace_deadline: &mut Option<Instant>,
+    inside: bool,
+) {
+    tolerate("hover update", || {
+        set_hover(animation, animation_timer, last_frame, inside)
+    });
+    tolerate("hover command", || {
+        apply_hover_command(
+            hwnd,
+            command,
+            animation,
+            animation_timer,
+            last_frame,
+            grace_deadline,
+        )
+    });
 }
 
 fn set_hover(
@@ -2983,18 +2968,12 @@ fn update_clock(clock: &mut ClockSnapshot, updated: ClockSnapshot, ticking: bool
 }
 
 #[allow(clippy::too_many_arguments)]
-fn show_settings_menu(
+fn open_settings(
     hwnd: HWND,
-    _tray: Option<&mut Tray>,
     settings: &mut Settings,
-    _animation: &mut Animation,
-    surface: &mut Surface,
-    _scale: f32,
-    _position: &mut POINT,
-    _clock: &ClockSnapshot,
-    _exit_action: &mut ExitAction,
+    shortcut_available: bool,
 ) -> Result<(), String> {
-    crate::preferences::show(hwnd, settings, surface.shortcut_available)
+    crate::preferences::show(hwnd, settings, shortcut_available)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3127,10 +3106,11 @@ fn apply_tray_command(
             return Ok(());
         }
         TrayCommand::Restart => {
+            // SAFETY: hwnd is the live island window; WM_CLOSE carries no pointers.
+            if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {
+                return Err(last_error("PostMessageW WM_CLOSE"));
+            }
             *exit_action = ExitAction::Restart;
-            // SAFETY: hwnd is the live island window; WM_CLOSE carries no pointers (T13 checks the post
-            // result).
-            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
             return Ok(());
         }
         TrayCommand::OpenSettingsFolder => {
@@ -3192,9 +3172,10 @@ fn apply_tray_command(
             }
         }
         TrayCommand::Exit => {
-            // SAFETY: hwnd is the live island window; WM_CLOSE carries no pointers (T13 checks the post
-            // result).
-            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+            // SAFETY: hwnd is the live island window; WM_CLOSE carries no pointers.
+            if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {
+                return Err(last_error("PostMessageW WM_CLOSE"));
+            }
             return Ok(());
         }
     }
@@ -3253,9 +3234,12 @@ fn apply_tray_command(
 
 fn show_update_status(tray: &mut Option<Tray>, result: isize) {
     let (text, warning) = match result {
-        0 => ("HiyoDyna is up to date.", false),
-        1 => ("No release is available.", false),
-        _ => ("The update check failed. See the update log.", true),
+        0 => (crate::i18n::tr("HiyoDyna is up to date."), false),
+        1 => (crate::i18n::tr("No release is available."), false),
+        _ => (
+            crate::i18n::tr("The update check failed. See the update log."),
+            true,
+        ),
     };
     if let Some(tray) = tray.as_mut() {
         tray.notify(crate::i18n::tr("Update"), text, warning);
@@ -5495,6 +5479,34 @@ mod tests {
                 -1216
             );
         }
+    }
+
+    #[test]
+    fn failed_restart_keeps_ready_flag() {
+        crate::update::set_update_ready_for_test(true);
+        assert!(
+            !super::try_update_restart_with(false, || false),
+            "a failed restart reports not-restarted"
+        );
+        assert!(
+            crate::update::update_ready(),
+            "the ready flag must survive a failed restart so the next tick retries"
+        );
+        assert!(super::try_update_restart_with(false, || true));
+        assert!(
+            !crate::update::update_ready(),
+            "a successful restart consumes the ready flag"
+        );
+        crate::update::set_update_ready_for_test(true);
+        assert!(
+            !super::try_update_restart_with(true, || true),
+            "deferred interaction must not restart"
+        );
+        assert!(
+            crate::update::update_ready(),
+            "deferral must keep the ready flag"
+        );
+        crate::update::set_update_ready_for_test(false);
     }
 
     #[test]

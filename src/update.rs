@@ -1294,6 +1294,11 @@ pub(crate) fn take_ready() -> bool {
     UPDATE_READY.swap(false, Ordering::SeqCst)
 }
 
+#[cfg(test)]
+pub(crate) fn set_update_ready_for_test(value: bool) {
+    UPDATE_READY.store(value, Ordering::SeqCst);
+}
+
 pub(crate) fn store_status(result: isize) {
     PENDING_STATUS.store(result as i32, Ordering::SeqCst);
 }
