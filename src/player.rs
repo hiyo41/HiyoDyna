@@ -37,7 +37,7 @@ pub(crate) struct Player {
     anchor_line: usize,
     last_lyric_position: Option<f64>,
     artwork_shown: Option<std::sync::Arc<image::RgbaImage>>,
-    artwork_outgoing: Option<std::sync::Arc<image::RgbaImage>>,
+    artwork_outgoing: Vec<(std::sync::Arc<image::RgbaImage>, f32)>,
     artwork_fade_started: Option<Instant>,
     pending_toggle: Option<PendingToggle>,
 }
@@ -172,7 +172,7 @@ impl Player {
             anchor_line: 0,
             last_lyric_position: None,
             artwork_shown: None,
-            artwork_outgoing: None,
+            artwork_outgoing: Vec::new(),
             artwork_fade_started: None,
             pending_toggle: None,
         }
@@ -180,6 +180,11 @@ impl Player {
     /// Returns whether the source indicator needs repainting.
     pub fn refresh(&mut self) -> bool {
         let mut next = self.worker.snapshot();
+        // An optimistic toggle belongs to the track it was pressed on; a
+        // track change must clear it before it can mutate the new track.
+        if next.key != self.key {
+            self.pending_toggle = None;
+        }
         if let Some(pending) = self.pending_toggle {
             if next.playing == pending.requested {
                 self.pending_toggle = None;
@@ -428,7 +433,13 @@ impl Player {
             self.snapshot
                 .timeline
                 .as_ref()
-                .map_or(preview.seconds, |t| t.duration),
+                .map_or(preview.seconds, |t| {
+                    if t.duration.is_finite() && t.duration > 0.0 {
+                        t.duration
+                    } else {
+                        preview.seconds
+                    }
+                }),
         )
     }
     fn reconcile_seek(&mut self, next: &MediaSnapshot, now: Instant) {
@@ -459,6 +470,8 @@ impl Player {
         if self.snapshot.can_seek
             && let Some(t) = &self.snapshot.timeline
             && seconds.is_finite()
+            && t.duration.is_finite()
+            && t.duration > 0.0
         {
             let seconds = seconds.clamp(0.0, t.duration);
             self.seek_preview = Some(SeekPreview {
@@ -731,15 +744,42 @@ impl Player {
             _ => true,
         };
         if artwork_changed {
-            self.artwork_fade_started = match (&self.artwork_shown, &s.artwork) {
+            let fade = match (&self.artwork_shown, &s.artwork) {
                 (Some(_), Some(_)) if !crate::animation::reduced_motion() => Some(now),
                 _ => None,
             };
-            self.artwork_outgoing = if self.artwork_fade_started.is_some() {
-                self.artwork_shown.clone()
+            if fade.is_some() {
+                // Snapshot the visible composite: outgoing layers at their
+                // remaining weights plus the shown image at its current
+                // fade alpha (1.0 when no fade was running). Rapid skips
+                // then crossfade the whole stack instead of dropping the
+                // oldest image in one frame.
+                let shown_alpha = match self.artwork_fade_started {
+                    Some(started) => {
+                        let elapsed = now.saturating_duration_since(started).as_secs_f32();
+                        if elapsed >= ARTWORK_FADE_SECONDS {
+                            1.0
+                        } else {
+                            (elapsed / ARTWORK_FADE_SECONDS).min(1.0)
+                        }
+                    }
+                    None => 1.0,
+                };
+                // The stack keeps its alphas: the incoming image fades in
+                // over the frozen composite, so coverage stays constant.
+                let mut layers: Vec<(std::sync::Arc<image::RgbaImage>, f32)> = self
+                    .artwork_outgoing
+                    .drain(..)
+                    .filter(|(_, weight)| *weight > 0.001)
+                    .collect();
+                if let Some(shown) = self.artwork_shown.clone() {
+                    layers.push((shown, shown_alpha));
+                }
+                self.artwork_outgoing = layers;
             } else {
-                None
-            };
+                self.artwork_outgoing.clear();
+            }
+            self.artwork_fade_started = fade;
             self.artwork_shown = s.artwork.clone();
         }
         let artwork_alpha = match self.artwork_fade_started {
@@ -747,7 +787,7 @@ impl Player {
                 let elapsed = now.saturating_duration_since(started).as_secs_f32();
                 if elapsed >= ARTWORK_FADE_SECONDS {
                     self.artwork_fade_started = None;
-                    self.artwork_outgoing = None;
+                    self.artwork_outgoing.clear();
                     1.0
                 } else {
                     (elapsed / ARTWORK_FADE_SECONDS).min(1.0)
@@ -755,10 +795,13 @@ impl Player {
             }
             None => 1.0,
         };
-        if self.artwork_fade_started.is_some()
-            && let Some(outgoing) = &self.artwork_outgoing
-        {
-            c.artwork(outgoing, artwork_rect, 14.0);
+        if self.artwork_fade_started.is_some() {
+            let opacity = c.opacity;
+            for (outgoing, weight) in &self.artwork_outgoing {
+                c.opacity = opacity * weight;
+                c.artwork(outgoing, artwork_rect, 14.0);
+            }
+            c.opacity = opacity;
         }
         if let Some(art) = &s.artwork {
             let opacity = c.opacity;
@@ -1335,6 +1378,18 @@ struct LyricEdgeFade {
 
 impl LyricEdgeFade {
     fn capture(c: &Canvas<'_>) -> Self {
+        // The row slicing below assumes the exact premultiplied length;
+        // a mismatched buffer degrades to no fade instead of panicking.
+        let expected = (c.size.0 as usize)
+            .checked_mul(c.size.1 as usize)
+            .and_then(|pixels| pixels.checked_mul(4));
+        if expected != Some(c.pixels.len()) {
+            return Self {
+                rows: Vec::new(),
+                background: Vec::new(),
+                row_bytes: 0,
+            };
+        }
         let scale = c.painter.scale;
         let left = (c.clip.x * scale).floor().clamp(0.0, c.size.0 as f32) as usize;
         let right = ((c.clip.x + c.clip.w) * scale)
@@ -2194,6 +2249,73 @@ mod tests {
         assert!(
             player.refresh(),
             "equal-width source indicators must still repaint"
+        );
+    }
+
+    #[test]
+    fn toggle_grace_does_not_cross_track_change() {
+        let mut player = seekable_player();
+        player.snapshot.key = "track-a".into();
+        player.snapshot.can_toggle = true;
+        player.snapshot.playing = false;
+        player.worker.set_test_snapshot(player.snapshot.clone());
+        player.music = true;
+        player.refresh();
+        assert!(player.click(210.0, 160.0, 0.0, 420.0));
+        assert!(player.snapshot.playing);
+        assert!(player.pending_toggle.is_some());
+        // The next track starts before the media app confirms the toggle.
+        let mut next = player.snapshot.clone();
+        next.key = "track-b".into();
+        next.playing = false;
+        player.worker.set_test_snapshot(next);
+        player.refresh();
+        assert!(
+            !player.snapshot.playing,
+            "a new track must not inherit the previous track's optimistic toggle"
+        );
+        assert!(player.pending_toggle.is_none());
+    }
+
+    #[test]
+    fn artwork_rapid_change_keeps_composite() {
+        fn solid(r: u8, g: u8, b: u8) -> std::sync::Arc<image::RgbaImage> {
+            std::sync::Arc::new(image::RgbaImage::from_pixel(
+                32,
+                32,
+                image::Rgba([r, g, b, 255]),
+            ))
+        }
+        fn draw_at(player: &mut super::Player, now: std::time::Instant) -> Vec<u8> {
+            let mut painter = crate::canvas::Painter::new(1.0).unwrap();
+            let mut pixels = vec![0; 420 * 500 * 4];
+            player.draw_at(
+                &mut Canvas::new(&mut pixels, (420, 500), &mut painter),
+                0.0,
+                420.0,
+                500.0,
+                &Settings::default(),
+                now,
+            );
+            pixels
+        }
+        let mut player = alignment_player();
+        let t0 = Instant::now();
+        player.snapshot.artwork = Some(solid(255, 0, 0));
+        draw_at(&mut player, t0);
+        player.snapshot.artwork = Some(solid(0, 255, 0));
+        draw_at(&mut player, t0);
+        player.snapshot.artwork = Some(solid(0, 0, 255));
+        let pixels = draw_at(&mut player, t0 + std::time::Duration::from_millis(110));
+        // Centre of the artwork rect (card at (18, 50), 68px art starting at
+        // (28, 58)): interrupting A->B with C must not drop A from the
+        // composite. Buffer order is BGRA, so A's red contribution is
+        // channel 2 (the pre-fix frame is pure B there: 0).
+        let center = (92 * 420 + 62) * 4;
+        assert!(
+            pixels[center + 2] > 40,
+            "interrupting a crossfade must keep the outgoing composite visible, centre pixel: {:?}",
+            &pixels[center..center + 4]
         );
     }
 

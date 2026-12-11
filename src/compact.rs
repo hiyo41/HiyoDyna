@@ -8,7 +8,12 @@ const SIZE: f32 = 13.0;
 pub(crate) const SOURCE_SPACE: f32 = 13.0;
 
 pub(crate) fn wait_pulse(remaining: f64, playing: bool, visible: bool) -> f32 {
-    if playing && visible && remaining > 0.0 && remaining <= 3.0 {
+    if playing
+        && visible
+        && !crate::animation::reduced_motion()
+        && remaining > 0.0
+        && remaining <= 3.0
+    {
         (0.8 + 0.2 * (std::f64::consts::TAU * (3.0 - remaining) / 1.6).cos()) as f32
     } else {
         1.0
@@ -60,6 +65,7 @@ impl Presentation {
             });
         if changed {
             self.previous = if same_track
+                && !crate::animation::reduced_motion()
                 && self.updated.is_some_and(|updated| {
                     now.saturating_duration_since(updated).as_secs_f32() < 0.5
                 }) {
@@ -321,7 +327,7 @@ fn draw_text(
             } else if at <= word.start {
                 0.0
             } else {
-                ((at - word.start) / (word.end - word.start)) as f32
+                ((at - word.start) / (word.end - word.start).max(0.001)).clamp(0.0, 1.0) as f32
             };
             c.clip = bounds.intersect(Rect::new(
                 text_rect.x + before,
@@ -394,6 +400,37 @@ pub(crate) fn draw_source(c: &mut Canvas<'_>, right: f32, height: f32, source: &
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compact_reduced_motion_snaps_and_holds_pulse() {
+        crate::animation::force_reduced_motion(true);
+        assert_eq!(super::wait_pulse(1.5, true, true), 1.0);
+        let line = |start: f64, text: &str| crate::lyrics::LyricLine {
+            start,
+            end: start + 1.0,
+            words: vec![crate::lyrics::LyricWord {
+                text: text.to_string(),
+                start,
+                end: start + 1.0,
+            }],
+            word_sync: false,
+        };
+        let now = std::time::Instant::now();
+        let mut presentation = super::Presentation::default();
+        presentation.update("track", 1, &line(1.0, "First"), 1.0, now);
+        presentation.update(
+            "track",
+            1,
+            &line(2.0, "Second"),
+            2.0,
+            now + std::time::Duration::from_millis(16),
+        );
+        crate::animation::force_reduced_motion(false);
+        assert!(
+            presentation.previous.is_empty(),
+            "reduced motion must not crossfade compact lyrics"
+        );
+    }
+
     #[test]
     fn note_uses_the_shared_muted_text_color() {
         let mut painter = crate::canvas::Painter::new(1.0).unwrap();

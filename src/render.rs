@@ -58,6 +58,17 @@ pub(crate) fn render_frame_with_margin(pixels: &mut [u8], size: (u32, u32), para
     }
 
     pixels.fill(0);
+    if !params.scale.is_finite()
+        || params.scale <= 0.0
+        || !params.top_margin.is_finite()
+        || !params.state.width.is_finite()
+        || !params.state.height.is_finite()
+        || !params.state.radius.is_finite()
+        || !params.hover.is_finite()
+        || !params.shadow_opacity.is_finite()
+    {
+        return;
+    }
     let state = params.state;
     let scale = params.scale;
     let hover = params.hover.clamp(0.0, 1.0);

@@ -18,7 +18,7 @@ impl CoverGlow {
         if crate::animation::reduced_motion() || !playing || !elapsed.is_finite() {
             return;
         }
-        self.phase = (self.phase + elapsed.max(0.0) * 0.32) % std::f32::consts::TAU;
+        self.phase = (self.phase + elapsed.clamp(0.0, 0.1) * 0.32) % std::f32::consts::TAU;
     }
     pub fn update(&mut self, artwork: Option<&Arc<image::RgbaImage>>) {
         if self
@@ -67,14 +67,28 @@ impl CoverGlow {
         params: RenderParams,
         compact_mix: f32,
     ) {
+        if !params.scale.is_finite()
+            || params.scale <= 0.0
+            || !compact_mix.is_finite()
+            || !params.state.width.is_finite()
+            || !params.state.height.is_finite()
+            || !params.state.radius.is_finite()
+            || params.state.width <= 0.0
+            || params.state.height <= 0.0
+        {
+            return;
+        }
         let logical = ShapeState {
             height: params.state.height / params.scale,
             ..COMPACT
         };
         let opacity = logical.compact_content_alpha() * compact_mix.clamp(0.0, 1.0);
+        let expected_len = (size.0 as usize)
+            .checked_mul(size.1 as usize)
+            .and_then(|count| count.checked_mul(4));
         if opacity <= 0.0
             || self.palette.iter().all(|color| color[3] == 0.0)
-            || pixels.len() != size.0 as usize * size.1 as usize * 4
+            || expected_len != Some(pixels.len())
         {
             return;
         }
@@ -139,18 +153,8 @@ fn cover_color(
                 continue;
             }
             opacity = opacity.max(alpha);
-            let high = f32::from(
-                *pixel[..3]
-                    .iter()
-                    .max()
-                    .expect("RGB pixels have three channels"),
-            );
-            let low = f32::from(
-                *pixel[..3]
-                    .iter()
-                    .min()
-                    .expect("RGB pixels have three channels"),
-            );
+            let high = f32::from(pixel[0].max(pixel[1]).max(pixel[2]));
+            let low = f32::from(pixel[0].min(pixel[1]).min(pixel[2]));
             let saturation = (high - low) / high.max(1.0);
             let weight = if high >= 12.0 && saturation >= 0.08 {
                 alpha * saturation.powi(2)

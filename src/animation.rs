@@ -88,6 +88,40 @@ pub(crate) struct SpringTuning {
     pub collapse_damping: f32,
 }
 
+/// Replaces non-finite tuning values with the defaults and clamps the
+/// rest to the ranges the integrator can settle with: a zero response
+/// would make omega infinite, NaN would poison position/velocity
+/// forever (the spring reporting "moving" on NaN shapes indefinitely).
+fn sanitize_tuning(tuning: SpringTuning) -> SpringTuning {
+    let defaults = SpringTuning::default();
+    let response = |value: f32, fallback: f32| {
+        if value.is_finite() {
+            value.clamp(0.05, 2.0)
+        } else {
+            fallback
+        }
+    };
+    let damping = |value: f32, fallback: f32| {
+        if value.is_finite() {
+            value.clamp(0.0, 3.0)
+        } else {
+            fallback
+        }
+    };
+    SpringTuning {
+        expand_response_seconds: response(
+            tuning.expand_response_seconds,
+            defaults.expand_response_seconds,
+        ),
+        expand_damping: damping(tuning.expand_damping, defaults.expand_damping),
+        collapse_response_seconds: response(
+            tuning.collapse_response_seconds,
+            defaults.collapse_response_seconds,
+        ),
+        collapse_damping: damping(tuning.collapse_damping, defaults.collapse_damping),
+    }
+}
+
 impl Default for SpringTuning {
     fn default() -> Self {
         Self {
@@ -183,7 +217,7 @@ impl Animation {
             hover: 0.0,
             hover_velocity: 0.0,
             hover_target: 0.0,
-            tuning,
+            tuning: sanitize_tuning(tuning),
             previous_target: COMPACT,
             page_shrink: false,
             compact_resize: false,
@@ -191,7 +225,7 @@ impl Animation {
     }
 
     pub fn set_tuning(&mut self, tuning: SpringTuning) {
-        self.tuning = tuning;
+        self.tuning = sanitize_tuning(tuning);
     }
 
     pub fn expand(&mut self) {
@@ -305,21 +339,21 @@ impl Animation {
                 &mut self.current.width,
                 &mut self.velocity.width,
                 self.target.width,
-                COMPACT.width * OVERSHOOT_MIN,
+                (COMPACT.width * OVERSHOOT_MIN).min(self.target.width * OVERSHOOT_MIN),
                 (EXPANDED.width.max(self.target.width) * OVERSHOOT_MAX).max(current_width),
             ),
             1 => (
                 &mut self.current.height,
                 &mut self.velocity.height,
                 self.target.height,
-                COMPACT.height * OVERSHOOT_MIN,
+                (COMPACT.height * OVERSHOOT_MIN).min(self.target.height * OVERSHOOT_MIN),
                 (EXPANDED.height.max(self.target.height) * OVERSHOOT_MAX).max(current_height),
             ),
             _ => (
                 &mut self.current.radius,
                 &mut self.velocity.radius,
                 self.target.radius,
-                COMPACT.radius * OVERSHOOT_MIN,
+                (COMPACT.radius * OVERSHOOT_MIN).min(self.target.radius * OVERSHOOT_MIN),
                 // Native-chrome windows animate radius targets above the
                 // logical EXPANDED radius (physical pixels at window DPI);
                 // the clamp must follow the target or the spring can never
@@ -826,6 +860,57 @@ mod tests {
                 assert!(animation.current.radius <= animation.current.height / 2.0 + 0.001);
             }
         }
+    }
+
+    #[test]
+    fn spring_tuning_sanitizes_nonfinite_and_out_of_range() {
+        let bad = SpringTuning {
+            expand_response_seconds: 0.0,
+            expand_damping: f32::NAN,
+            collapse_response_seconds: -1.0,
+            collapse_damping: f32::INFINITY,
+        };
+        let mut animation = Animation::new_with_tuning(bad);
+        for value in [
+            animation.tuning.expand_response_seconds,
+            animation.tuning.collapse_response_seconds,
+        ] {
+            assert!((0.05..=2.0).contains(&value), "response {value}");
+        }
+        for value in [
+            animation.tuning.expand_damping,
+            animation.tuning.collapse_damping,
+        ] {
+            assert!((0.0..=3.0).contains(&value), "damping {value}");
+        }
+        animation.expand();
+        let mut active = true;
+        for _ in 0..600 {
+            active = animation.advance(1.0 / 60.0);
+            if !active {
+                break;
+            }
+        }
+        assert!(!active, "sanitized tuning must settle");
+    }
+
+    #[test]
+    fn below_compact_target_settles() {
+        let mut animation = Animation::new();
+        animation.target = ShapeState {
+            width: 100.0,
+            height: 30.0,
+            radius: 12.0,
+        };
+        let mut active = true;
+        for _ in 0..600 {
+            active = animation.advance(1.0 / 60.0);
+            if !active {
+                break;
+            }
+        }
+        assert!(!active, "a below-compact target must be able to settle");
+        assert!((animation.current.width - 100.0).abs() < 0.5);
     }
 
     #[test]
