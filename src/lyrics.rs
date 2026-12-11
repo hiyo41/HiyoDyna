@@ -124,6 +124,13 @@ impl Lyrics {
 
 fn timestamp(value: &str) -> Option<f64> {
     let value = value.trim();
+    // No real timestamp is anywhere near 32 bytes ("12:34.56", "12000ms").
+    // Rejecting longer candidates here keeps enhanced-LRC scanning linear:
+    // without the cap, every '<' candidate re-parsed a slice up to the next
+    // '>', however far away (400 KB candidates, 200k times).
+    if value.len() > 32 {
+        return None;
+    }
     let result = if let Some(ms) = value.strip_suffix("ms") {
         ms.parse::<f64>().ok()? / 1000.0
     } else if let Some(s) = value.strip_suffix('s') {
@@ -131,8 +138,16 @@ fn timestamp(value: &str) -> Option<f64> {
     } else {
         let mut parts = value.split(':');
         let mut time = parts.next()?.parse::<f64>().ok()?;
+        if time < 0.0 {
+            return None;
+        }
         for part in parts {
-            time = time * 60.0 + part.parse::<f64>().ok()?;
+            let segment: f64 = part.parse::<f64>().ok()?;
+            // "1:-30" would otherwise fold back to a plausible +30 s.
+            if segment < 0.0 {
+                return None;
+            }
+            time = time * 60.0 + segment;
         }
         time
     };
@@ -325,6 +340,9 @@ pub(crate) fn parse_lrc(text: &str) -> Option<Lyrics> {
         })
         .unwrap_or(0.0)
         / 1000.0;
+    // A hostile offset (1e15 ms) would flatten every line to 0; clamp it to
+    // one day either way instead of rejecting otherwise usable lyrics.
+    let offset = offset.clamp(-86_400.0, 86_400.0);
     let mut result = Lyrics::default();
     let mut expanded_bytes = 0_usize;
     for line in text.lines() {
@@ -424,32 +442,55 @@ fn enhanced_words(body: &str, offset: f64) -> Option<Vec<(String, Option<f64>)>>
     let mut segments: Vec<(String, Option<f64>)> = Vec::new();
     let mut text = String::new();
     let mut start: Option<f64> = None;
-    let mut rest = body;
     let mut saw_marker = false;
-    while let Some(open) = rest.find('<') {
-        text.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        match after
-            .find('>')
-            .and_then(|close| timestamp(&after[..close]).map(|time| (close, time)))
-        {
-            Some((close, time)) => {
+    // Single linear scan: `next_close` caches the next '>' byte index so a
+    // failed candidate does not rescan the remainder for every '<'
+    // (that was quadratic on input like "<" * 400_000).
+    let bytes = body.as_bytes();
+    let mut cursor = 0_usize;
+    let mut next_close: Option<usize> = None;
+    while cursor < body.len() {
+        if bytes[cursor] != b'<' {
+            let end = body[cursor..]
+                .find('<')
+                .map_or(body.len(), |relative| cursor + relative);
+            text.push_str(&body[cursor..end]);
+            cursor = end;
+            continue;
+        }
+        let close = match next_close {
+            Some(close) if close > cursor => Some(close),
+            _ => {
+                let found = body[cursor + 1..]
+                    .find('>')
+                    .map(|relative| cursor + 1 + relative);
+                next_close = found;
+                found
+            }
+        };
+        let Some(close) = close else {
+            text.push_str(&body[cursor..]);
+            break;
+        };
+        match timestamp(&body[cursor + 1..close]) {
+            Some(time) => {
                 if !text.is_empty() {
                     segments.push((std::mem::take(&mut text), start));
                 }
                 text.clear();
                 start = Some((time + offset).max(0.0));
                 saw_marker = true;
-                rest = &after[close + 1..];
+                cursor = close + 1;
+                next_close = None;
             }
             None => {
-                // Not a timing marker: keep the '<' as literal text.
+                // Not a timing marker: keep the '<' as literal text. The
+                // cached '>' stays valid for the next candidate.
                 text.push('<');
-                rest = after;
+                cursor += 1;
             }
         }
     }
-    text.push_str(rest);
     if !saw_marker {
         return None;
     }
@@ -459,30 +500,275 @@ fn enhanced_words(body: &str, offset: f64) -> Option<Vec<(String, Option<f64>)>>
     Some(segments)
 }
 
-#[derive(Deserialize)]
 struct LyricsFile {
-    #[serde(default)]
     lines: Vec<FileLine>,
 }
-#[derive(Deserialize)]
 struct FileLine {
     text: String,
     start_ms: f64,
     end_ms: f64,
-    #[serde(default)]
     words: Vec<FileWord>,
 }
-#[derive(Deserialize)]
 struct FileWord {
     text: String,
     start_ms: f64,
     end_ms: Option<f64>,
 }
 
+/// Expansion budgets for lyricsfile deserialization. YAML anchors and
+/// aliases are resolved by cloning the anchored value for every alias,
+/// so a 2 MB input can otherwise expand to hundreds of megabytes before
+/// `finish()` ever counts lines (measured: 100 KB in, 16 MB out). The
+/// visitors below charge every scalar and element as it materializes
+/// and abort past these budgets, bounding retention to roughly the
+/// input size plus one element.
+const MAX_EXPANDED_WORDS: usize = 1_000_000;
+
+#[derive(Default)]
+struct LyricsfileBudget {
+    scalar_bytes: usize,
+    lines: usize,
+    words: usize,
+}
+
+thread_local! {
+    static LYRICSFILE_BUDGET: std::cell::RefCell<LyricsfileBudget> =
+        const { std::cell::RefCell::new(LyricsfileBudget { scalar_bytes: 0, lines: 0, words: 0 }) };
+}
+
+fn charge_scalar(bytes: usize) -> Result<(), String> {
+    LYRICSFILE_BUDGET.with(|budget| {
+        let mut budget = budget.borrow_mut();
+        budget.scalar_bytes += bytes;
+        if budget.scalar_bytes > MAX_BYTES {
+            Err("lyricsfile expanded beyond the scalar budget".to_string())
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn charge_line() -> Result<(), String> {
+    LYRICSFILE_BUDGET.with(|budget| {
+        let mut budget = budget.borrow_mut();
+        budget.lines += 1;
+        if budget.lines > MAX_LINES {
+            Err("lyricsfile expanded beyond the line budget".to_string())
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn charge_word() -> Result<(), String> {
+    LYRICSFILE_BUDGET.with(|budget| {
+        let mut budget = budget.borrow_mut();
+        budget.words += 1;
+        if budget.words > MAX_EXPANDED_WORDS {
+            Err("lyricsfile expanded beyond the word budget".to_string())
+        } else {
+            Ok(())
+        }
+    })
+}
+
+struct CountedWords(Vec<FileWord>);
+struct CountedLines(Vec<FileLine>);
+
+impl<'de> serde::Deserialize<'de> for CountedWords {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CountedWords;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a lyricsfile word list")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<CountedWords, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut words = Vec::new();
+                while let Some(word) = seq.next_element::<FileWord>()? {
+                    charge_word().map_err(serde::de::Error::custom)?;
+                    words.push(word);
+                }
+                Ok(CountedWords(words))
+            }
+        }
+        deserializer.deserialize_seq(Visitor)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CountedLines {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CountedLines;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a lyricsfile line list")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<CountedLines, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut lines = Vec::new();
+                while let Some(line) = seq.next_element::<FileLine>()? {
+                    charge_line().map_err(serde::de::Error::custom)?;
+                    lines.push(line);
+                }
+                Ok(CountedLines(lines))
+            }
+        }
+        deserializer.deserialize_seq(Visitor)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for FileWord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = FileWord;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a lyricsfile word")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<FileWord, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut text = None;
+                let mut start_ms = None;
+                let mut end_ms = None;
+                while let Some(key) = access.next_key::<String>()? {
+                    charge_scalar(key.len()).map_err(serde::de::Error::custom)?;
+                    match key.as_str() {
+                        "text" => {
+                            let value = access.next_value::<String>()?;
+                            charge_scalar(value.len()).map_err(serde::de::Error::custom)?;
+                            text = Some(value);
+                        }
+                        "start_ms" => start_ms = Some(access.next_value()?),
+                        "end_ms" => end_ms = Some(access.next_value()?),
+                        _ => {
+                            access.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(FileWord {
+                    text: text.ok_or_else(|| serde::de::Error::missing_field("text"))?,
+                    start_ms: start_ms
+                        .ok_or_else(|| serde::de::Error::missing_field("start_ms"))?,
+                    end_ms: end_ms.unwrap_or(None),
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for FileLine {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = FileLine;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a lyricsfile line")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<FileLine, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut text = None;
+                let mut start_ms = None;
+                let mut end_ms = None;
+                let mut words = Vec::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    charge_scalar(key.len()).map_err(serde::de::Error::custom)?;
+                    match key.as_str() {
+                        "text" => {
+                            let value = access.next_value::<String>()?;
+                            charge_scalar(value.len()).map_err(serde::de::Error::custom)?;
+                            text = Some(value);
+                        }
+                        "start_ms" => start_ms = Some(access.next_value()?),
+                        "end_ms" => end_ms = Some(access.next_value()?),
+                        "words" => words = access.next_value::<CountedWords>()?.0,
+                        _ => {
+                            access.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(FileLine {
+                    text: text.ok_or_else(|| serde::de::Error::missing_field("text"))?,
+                    start_ms: start_ms
+                        .ok_or_else(|| serde::de::Error::missing_field("start_ms"))?,
+                    end_ms: end_ms.ok_or_else(|| serde::de::Error::missing_field("end_ms"))?,
+                    words,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LyricsFile {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = LyricsFile;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a lyricsfile document")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<LyricsFile, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut lines = Vec::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    charge_scalar(key.len()).map_err(serde::de::Error::custom)?;
+                    match key.as_str() {
+                        "lines" => lines = access.next_value::<CountedLines>()?.0,
+                        _ => {
+                            access.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(LyricsFile { lines })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
 pub(crate) fn parse_lyricsfile(text: &str) -> Option<Lyrics> {
     if text.len() > MAX_BYTES {
         return None;
     }
+    LYRICSFILE_BUDGET.with(|budget| *budget.borrow_mut() = LyricsfileBudget::default());
     let file: LyricsFile = serde_yaml::from_str(text).ok()?;
     let substantive_lines = file
         .lines
@@ -726,6 +1012,40 @@ mod tests {
         assert!(lyrics.lines[0].word_sync);
         assert_eq!(lyrics.lines[0].words[0].end, 2.3);
         assert_eq!(lyrics.lines[0].words[1].end, 4.0);
+    }
+
+    #[test]
+    fn yaml_alias_bomb_is_rejected() {
+        let anchor = "a".repeat(8192);
+        let mut input = format!(
+            "anchor: &a \"{anchor}\"\nlines:\n  - text: \"word\"\n    start_ms: 0\n    end_ms: 1000\n    words:\n"
+        );
+        for _ in 0..6000 {
+            input.push_str("      - text: *a\n        start_ms: 0\n");
+        }
+        assert!(input.len() < super::MAX_BYTES);
+        assert!(super::parse_lyricsfile(&input).is_none());
+    }
+
+    #[test]
+    fn enhanced_lrc_degenerate_input_is_linear() {
+        let input = format!("[00:01.00]{}", "<".repeat(400_000));
+        let started = std::time::Instant::now();
+        let _ = super::parse_lrc(&input);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "enhanced LRC scan took {:?}",
+            started.elapsed()
+        );
+        // A single distant '>' must not be rescanned for every '<' either.
+        let input = format!("[00:01.00]{}>", "<a".repeat(200_000));
+        let started = std::time::Instant::now();
+        let _ = super::parse_lrc(&input);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "enhanced LRC scan took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

@@ -38,6 +38,9 @@ pub(crate) enum CheckStatus {
     Error(String),
 }
 
+/// Download cap for the staged executable; the same bound caps hashing it.
+const STAGED_EXE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 const BUILD_TAG: Option<&str> = option_env!("HIYODYNA_BUILD_TAG");
 const BUILD_PUBLISHED_AT: Option<&str> = option_env!("HIYODYNA_BUILD_PUBLISHED_AT");
 
@@ -1013,7 +1016,7 @@ fn apply_staged_update_with_rename(
     public_blob: &[u8],
 ) -> Result<ApplyOutcome, String> {
     let manifest = read_manifest(&paths.manifest).ok_or("staged update has no valid manifest")?;
-    let digest = crate::sha256::hash_file(&paths.staged)?;
+    let digest = crate::sha256::hash_file(&paths.staged, STAGED_EXE_MAX_BYTES as u64)?;
     let actual = crate::sha256::to_hex(&digest);
     if !actual.eq_ignore_ascii_case(manifest.sha256.trim()) {
         // Remember the failed tag before the manifest is discarded; otherwise
@@ -1367,7 +1370,7 @@ fn stage_is_current(
     if manifest.tag != release.tag || manifest.channel != channel || !paths.staged.is_file() {
         return false;
     }
-    match crate::sha256::hash_file(&paths.staged) {
+    match crate::sha256::hash_file(&paths.staged, STAGED_EXE_MAX_BYTES as u64) {
         Ok(digest) => {
             crate::sha256::to_hex(&digest).eq_ignore_ascii_case(manifest.sha256.trim())
                 && verify_staged_signature(paths, &digest, public_blob)
@@ -1419,7 +1422,7 @@ fn download_and_stage(
         return Err("the update signature is invalid".to_string());
     }
 
-    let bytes = crate::net::get(&format!("{base}/HiyoDyna.exe"), 64 * 1024 * 1024)
+    let bytes = crate::net::get(&format!("{base}/HiyoDyna.exe"), STAGED_EXE_MAX_BYTES)
         .map_err(|error| format!("could not download the update: {error}"))?;
     let manifest = StageManifest {
         tag: release.tag.clone(),

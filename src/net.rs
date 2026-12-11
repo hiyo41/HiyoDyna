@@ -11,6 +11,7 @@ const TOTAL_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_REDIRECTS: usize = 10;
 const READ_BUFFER_BYTES: usize = 64 * 1024;
 
+#[derive(Debug)]
 pub(crate) struct HttpError {
     pub status: Option<u32>,
     pub message: String,
@@ -48,7 +49,7 @@ pub(crate) fn get_with_timeout(
     read_response(response, max_bytes)
 }
 
-fn redirect_is_safe(previous: &reqwest::Url, next: &reqwest::Url) -> bool {
+pub(crate) fn redirect_is_safe(previous: &reqwest::Url, next: &reqwest::Url) -> bool {
     previous.scheme() != "https" || next.scheme() == "https"
 }
 
@@ -112,6 +113,8 @@ impl std::fmt::Display for HttpError {
         formatter.write_str(&self.message)
     }
 }
+
+impl std::error::Error for HttpError {}
 
 #[cfg(test)]
 mod tests {

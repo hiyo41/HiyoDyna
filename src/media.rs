@@ -72,10 +72,7 @@ fn worker_reaper() -> std::io::Result<&'static WorkerReaper> {
 impl WorkerReaper {
     fn retain(&self, worker: std::thread::JoinHandle<()>) {
         let (pending, wake) = &*self.pending;
-        pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(worker);
+        lock_recover(pending).push(worker);
         wake.notify_one();
     }
 }
@@ -85,9 +82,7 @@ fn reap_workers(pending: PendingWorkers) {
     let mut retained = Vec::new();
     loop {
         {
-            let mut queued = pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut queued = lock_recover(pending);
             if queued.is_empty() && retained.is_empty() {
                 queued = wake
                     .wait(queued)
@@ -179,11 +174,15 @@ impl WorkerHandle {
             let _ = thread.join();
             return;
         }
-        let reaper = WORKER_REAPER
-            .get()
-            .and_then(|result| result.as_ref().ok())
-            .expect("worker reaper starts before every owned worker");
-        reaper.retain(thread);
+        match WORKER_REAPER.get().and_then(|result| result.as_ref().ok()) {
+            Some(reaper) => reaper.retain(thread),
+            None => {
+                // Unreachable through the safe API (spawn gates on the
+                // reaper), but Drop must never panic: detach instead.
+                debug_assert!(false, "worker reaper starts before every owned worker");
+                drop(thread);
+            }
+        }
     }
 }
 
@@ -224,7 +223,9 @@ fn acquire_manager<T, E>(
 ) -> Option<T> {
     while !stop.load(Ordering::Acquire) {
         if let Ok(manager) = request() {
-            return Some(manager);
+            // Stop may have landed while request() was in flight; do not
+            // hand out a manager to a caller that is already tearing down.
+            return (!stop.load(Ordering::Acquire)).then_some(manager);
         }
         if stop.load(Ordering::Acquire) {
             break;
@@ -346,24 +347,44 @@ impl<S: PartialEq, O> TransportGate<S, O> {
     }
 }
 
-/// Like [`IAsyncOperation::join`] but with a deadline.
+/// Like [`IAsyncOperation::join`] but with a deadline. Polls `stop`
+/// between status checks so shutdown cancels promptly instead of chaining
+/// full timeouts; a stopped wait returns `ERROR_OPERATION_ABORTED` (1223),
+/// distinct from the deadline's `ERROR_TIMEOUT` (1460).
 fn wait<T: windows_core::RuntimeType>(
     operation: &IAsyncOperation<T>,
     timeout: Duration,
+    stop: &AtomicBool,
 ) -> windows_core::Result<T> {
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = std::time::Instant::now().checked_add(timeout);
     loop {
+        if stop.load(Ordering::Acquire) {
+            let _ = operation.Cancel();
+            return Err(windows_core::WIN32_ERROR(1223).into());
+        }
         match operation.Status() {
             Ok(AsyncStatus::Completed) => return operation.GetResults(),
             Ok(AsyncStatus::Error | AsyncStatus::Canceled) => {
-                let code = operation.ErrorCode().unwrap_or_default();
+                // ErrorCode() itself can fail; fall back to that error, and
+                // never to S_OK inside an Err value.
+                let code = operation.ErrorCode().unwrap_or_else(|error| error.code());
+                let code = if code.0 == 0 {
+                    // E_FAIL (0x80004005) without depending on the constant's export.
+                    windows_core::HRESULT(0x8000_4005u32 as i32)
+                } else {
+                    code
+                };
+                eprintln!(
+                    "HiyoDyna media async operation failed (HRESULT {:#010x})",
+                    code.0 as u32
+                );
                 return Err(windows_core::Error::from_hresult(code));
             }
             // Started and any future status value: keep waiting until the deadline.
             Ok(_) => {}
             Err(error) => return Err(error),
         }
-        if std::time::Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
             let _ = operation.Cancel();
             // ERROR_TIMEOUT (1460) reads clearly in the auto-update-style logs.
             return Err(windows_core::WIN32_ERROR(1460).into());
@@ -381,7 +402,7 @@ fn dispatch_transport(
     start: impl FnOnce() -> windows::core::Result<IAsyncOperation<bool>>,
 ) -> TransportDispatch<bool, windows::core::Error> {
     gate.dispatch(session.clone(), stop, start, |operation| {
-        wait(operation, TRANSPORT_TIMEOUT).map_err(|error| {
+        wait(operation, TRANSPORT_TIMEOUT, stop).map_err(|error| {
             let timeout: windows::core::Error = windows_core::WIN32_ERROR(1460).into();
             if error.code() == timeout.code() {
                 TransportWait::Timeout
@@ -393,10 +414,15 @@ fn dispatch_transport(
 }
 
 fn transport_terminal(operation: &IAsyncOperation<bool>) -> bool {
-    matches!(
-        operation.Status(),
-        Ok(AsyncStatus::Completed | AsyncStatus::Error | AsyncStatus::Canceled)
-    )
+    // A Status() error means the operation is provably not normally
+    // completable; treating it as non-terminal would leak the pending
+    // entry (and its COM references) until worker exit.
+    match operation.Status() {
+        Ok(AsyncStatus::Started) => false,
+        Ok(AsyncStatus::Completed | AsyncStatus::Error | AsyncStatus::Canceled) => true,
+        Ok(_) => false,
+        Err(_) => true,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -445,15 +471,13 @@ fn load_artwork(
     stop: &AtomicBool,
     load: impl FnOnce() -> Option<Arc<image::RgbaImage>>,
 ) {
-    if stop.load(Ordering::Acquire) || !output.lock().is_ok_and(|s| s.generation == generation) {
+    if stop.load(Ordering::Acquire) || lock_recover(output).generation != generation {
         return;
     }
     let image = load();
     // A manual lyric choice cancels automatic lyrics, but the cover still belongs to this track.
-    if let Ok(mut s) = output.lock()
-        && s.generation == generation
-        && !stop.load(Ordering::Acquire)
-    {
+    let mut s = lock_recover(output);
+    if s.generation == generation && !stop.load(Ordering::Acquire) {
         s.artwork = image;
     }
 }
@@ -519,12 +543,16 @@ pub(crate) struct MediaWorker {
 }
 
 pub(crate) struct MediaShutdown {
-    thread: std::thread::JoinHandle<()>,
+    // None when the joiner spawn failed and the worker was handed to the
+    // background reaper instead (see MediaWorker::shutdown).
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl MediaShutdown {
-    pub(crate) fn join(self) {
-        let _ = self.thread.join();
+    pub(crate) fn join(mut self) {
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -591,6 +619,22 @@ impl CommandQueue {
 }
 
 type LyricRequest = (u64, String, String, String, f64, Option<Session>);
+static POISON_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Locks `mutex`, recovering the contents if a previous holder panicked.
+/// Decided policy (2026-12-11): recover + log once, in every media lock.
+fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            if !POISON_LOGGED.swap(true, Ordering::SeqCst) {
+                eprintln!("HiyoDyna media lock poisoned; recovering its contents");
+            }
+            poisoned.into_inner()
+        }
+    }
+}
+
 struct LyricMailbox {
     stop: Arc<AtomicBool>,
     request: Mutex<Option<LyricRequest>>,
@@ -609,16 +653,19 @@ impl LyricMailbox {
         if self.stop.load(Ordering::Acquire) {
             return;
         }
-        if let Ok(mut slot) = self.request.lock() {
-            *slot = Some(request);
-            self.wake.notify_one();
-        }
+        let mut slot = lock_recover(&self.request);
+        *slot = Some(request);
+        drop(slot);
+        self.wake.notify_one();
     }
 
     fn take(&self) -> Option<LyricRequest> {
-        let mut slot = self.request.lock().ok()?;
+        let mut slot = lock_recover(&self.request);
         while slot.is_none() && !self.stop.load(Ordering::Acquire) {
-            slot = self.wake.wait(slot).ok()?;
+            slot = self
+                .wake
+                .wait(slot)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         if self.stop.load(Ordering::Acquire) {
             None
@@ -628,7 +675,14 @@ impl LyricMailbox {
     }
 
     fn close(&self) {
-        self.stop.store(true, Ordering::Release);
+        // The stop predicate must change under the associated mutex:
+        // storing without the lock can lose the notify entirely between
+        // take()'s predicate check and its wait-enqueue, hanging the
+        // lyric thread (and the join in LyricWorker::drop) forever.
+        {
+            let _slot = lock_recover(&self.request);
+            self.stop.store(true, Ordering::Release);
+        }
         self.wake.notify_all();
     }
 }
@@ -639,14 +693,15 @@ struct LyricWorker {
 }
 
 impl LyricWorker {
-    fn new(stop: Arc<AtomicBool>, run: impl FnOnce(Arc<LyricMailbox>) + Send + 'static) -> Self {
+    fn new(
+        stop: Arc<AtomicBool>,
+        run: impl FnOnce(Arc<LyricMailbox>) + Send + 'static,
+    ) -> std::io::Result<Self> {
         let requests = Arc::new(LyricMailbox::new(stop));
         let worker_requests = requests.clone();
         let mut worker = WorkerHandle::default();
-        worker
-            .spawn("media-lyrics", move || run(worker_requests))
-            .expect("could not start media lyric worker");
-        Self { requests, worker }
+        worker.spawn("media-lyrics", move || run(worker_requests))?;
+        Ok(Self { requests, worker })
     }
 }
 
@@ -657,15 +712,17 @@ impl Drop for LyricWorker {
         self.worker.join();
         // A request left in the mailbox can contain an SMTC session. Drop it
         // while the owning media worker's apartment is still initialized.
-        if let Ok(mut request) = self.requests.request.lock() {
+        {
+            let mut request = lock_recover(&self.requests.request);
             request.take();
         }
     }
 }
 
 impl MediaWorker {
-    #[cfg(test)]
-    pub(crate) fn test_worker() -> Self {
+    /// Worker with no thread: commands queue and are never consumed;
+    /// snapshots stay at the default.
+    fn inert() -> Self {
         Self {
             commands: Arc::new(Mutex::new(CommandQueue::default())),
             state: Arc::new(Mutex::new(MediaSnapshot::default())),
@@ -673,22 +730,27 @@ impl MediaWorker {
             thread: WorkerHandle::default(),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_worker() -> Self {
+        Self::inert()
+    }
     #[cfg(test)]
     pub(crate) fn take_test_seek(&self) -> Option<f64> {
-        match self.commands.lock().ok()?.seek.take()?.command {
+        match lock_recover(&self.commands).seek.take()?.command {
             MediaCommand::Seek(seconds) => Some(seconds),
             _ => None,
         }
     }
     #[cfg(test)]
     pub(crate) fn set_test_snapshot(&self, snapshot: MediaSnapshot) {
-        *self.state.lock().unwrap() = snapshot;
+        *lock_recover(&self.state) = snapshot;
     }
     fn spawn_worker(
         run: impl FnOnce(Arc<Mutex<CommandQueue>>, Arc<Mutex<MediaSnapshot>>, Arc<AtomicBool>)
         + Send
         + 'static,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let commands = Arc::new(Mutex::new(CommandQueue::default()));
         let state = Arc::new(Mutex::new(MediaSnapshot::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -696,20 +758,18 @@ impl MediaWorker {
         let stopped = stop.clone();
         let input = commands.clone();
         let mut thread = WorkerHandle::default();
-        thread
-            .spawn("media", move || run(input, output, stopped))
-            .expect("could not start media worker");
-        Self {
+        thread.spawn("media", move || run(input, output, stopped))?;
+        Ok(Self {
             commands,
             state,
             stop,
             thread,
-        }
+        })
     }
 
     #[cfg(test)]
     fn spawn_with(run: impl FnOnce(Arc<AtomicBool>) + Send + 'static) -> Self {
-        Self::spawn_worker(move |_, _, stop| run(stop))
+        Self::spawn_worker(move |_, _, stop| run(stop)).unwrap_or_else(|_| Self::inert())
     }
 
     /// Starts coordinated teardown without joining on the caller. The returned
@@ -717,36 +777,63 @@ impl MediaWorker {
     pub(crate) fn shutdown(&mut self) -> MediaShutdown {
         self.stop.store(true, Ordering::Release);
         self.thread.unpark();
-        let mut thread = std::mem::take(&mut self.thread);
-        let thread = std::thread::Builder::new()
+        let thread = std::mem::take(&mut self.thread);
+        // The joiner receives the worker handle over the channel, so a
+        // spawn failure cannot drop (detach) it with the closure: the
+        // fallback hands it to the background reaper instead.
+        let (sender, receiver) = std::sync::mpsc::channel::<WorkerHandle>();
+        let joiner = std::thread::Builder::new()
             .name("media-shutdown".into())
-            .spawn(move || thread.join())
-            .expect("could not start media shutdown");
+            .spawn(move || {
+                if let Ok(mut worker) = receiver.recv() {
+                    // WorkerHandle::join takes &mut self.thread; join via a
+                    // local re-wrap to reuse the reap-on-finish path.
+                    let _ = worker.thread.take().map(|handle| handle.join());
+                }
+            });
+        let thread = match joiner {
+            Ok(joiner) => {
+                let _ = sender.send(thread);
+                Some(joiner)
+            }
+            Err(error) => {
+                eprintln!("HiyoDyna media shutdown joiner could not start: {error}");
+                let mut worker = thread;
+                if let Some(handle) = worker.thread.take() {
+                    match worker_reaper() {
+                        Ok(reaper) => reaper.retain(handle),
+                        Err(reaper_error) => {
+                            eprintln!(
+                                "HiyoDyna worker reaper unavailable ({reaper_error}); detaching media worker"
+                            );
+                            drop(handle);
+                        }
+                    }
+                }
+                None
+            }
+        };
         MediaShutdown { thread }
     }
 
     pub fn start() -> Self {
-        Self::spawn_worker(worker)
+        Self::spawn_worker(worker).unwrap_or_else(|error| {
+            eprintln!("HiyoDyna media worker could not start: {error}");
+            Self::inert()
+        })
     }
     pub fn command(&self, command: MediaCommand, snapshot: &MediaSnapshot) {
-        if let Ok(mut queue) = self.commands.lock() {
-            queue.push(command, snapshot);
-        }
+        lock_recover(&self.commands).push(command, snapshot);
         self.thread.unpark();
     }
     pub fn snapshot(&self) -> MediaSnapshot {
         // Poison recovery keeps the last published state visible instead of
         // flashing the UI empty after a (recovered) worker panic; the worker
         // itself republishes on its next pass.
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        lock_recover(&self.state).clone()
     }
     pub fn use_lyrics(&self, key: &str, generation: u64, lyrics: Arc<Lyrics>) -> bool {
-        let Ok(mut state) = self.state.lock() else {
-            return false;
-        };
+        let mut state = lock_recover(&self.state);
         if state.key != key
             || state.generation != generation
             || (!lyrics.is_synchronized() && !lyrics.instrumental)
@@ -768,15 +855,15 @@ impl Drop for MediaWorker {
     }
 }
 
-fn artwork(session: &Session) -> Option<Arc<image::RgbaImage>> {
+fn artwork(session: &Session, stop: &AtomicBool) -> Option<Arc<image::RgbaImage>> {
     use windows::Storage::Streams::{DataReader, InputStreamOptions};
     let properties = {
         let operation = session.TryGetMediaPropertiesAsync().ok()?;
-        wait(&operation, METADATA_TIMEOUT).ok()?
+        wait(&operation, METADATA_TIMEOUT, stop).ok()?
     };
     let stream = {
         let operation = properties.Thumbnail().ok()?.OpenReadAsync().ok()?;
-        wait(&operation, METADATA_TIMEOUT).ok()?
+        wait(&operation, METADATA_TIMEOUT, stop).ok()?
     };
     let length = stream.Size().ok()?;
     if length == 0 || length > 4_000_000 {
@@ -788,7 +875,7 @@ fn artwork(session: &Session) -> Option<Arc<image::RgbaImage>> {
         .ok()?;
     let loaded = {
         let operation = reader.LoadAsync(length as u32).ok()?;
-        wait(&operation, METADATA_TIMEOUT).ok()?
+        wait(&operation, METADATA_TIMEOUT, stop).ok()?
     };
     let mut bytes = vec![0; loaded as usize];
     reader.ReadBytes(&mut bytes).ok()?;
@@ -809,16 +896,35 @@ fn artwork(session: &Session) -> Option<Arc<image::RgbaImage>> {
     Some(Arc::new(image))
 }
 
-fn read_session(session: &Session, sources: Vec<String>) -> windows::core::Result<MediaSnapshot> {
+/// Length-prefixed track identity (same shape as the lyric cache key):
+/// metadata containing newlines cannot alias two distinct tracks.
+fn track_key(source: &str, title: &str, artist: &str, album: &str) -> String {
+    fn field(value: &str) -> String {
+        format!("{}:{value}", value.chars().count())
+    }
+    format!(
+        "{}\n{}\n{}\n{}",
+        field(source),
+        field(title),
+        field(artist),
+        field(album)
+    )
+}
+
+fn read_session(
+    session: &Session,
+    sources: Vec<String>,
+    stop: &AtomicBool,
+) -> windows::core::Result<MediaSnapshot> {
     let p = session
         .TryGetMediaPropertiesAsync()
-        .and_then(|op| wait(&op, METADATA_TIMEOUT))?;
+        .and_then(|op| wait(&op, METADATA_TIMEOUT, stop))?;
     let source = session.SourceAppUserModelId()?.to_string_lossy();
     let title = p.Title()?.to_string_lossy();
     let artist = p.Artist()?.to_string_lossy();
     let album = p.AlbumTitle()?.to_string_lossy();
     let mut snapshot = MediaSnapshot {
-        key: format!("{source}\n{title}\n{artist}\n{album}"),
+        key: track_key(&source, &title, &artist, &album),
         title,
         artist,
         album,
@@ -880,7 +986,6 @@ impl TrackCache {
 struct SessionWatch {
     session: Session,
     revision: Arc<AtomicU64>,
-    generation_revision: u64,
     token: Option<i64>,
     cache: TrackCache,
 }
@@ -899,19 +1004,19 @@ impl SessionWatch {
         Self {
             session,
             revision,
-            generation_revision: 0,
             token,
             cache: TrackCache::default(),
         }
     }
 
-    fn read(&mut self) -> windows::core::Result<Option<MediaSnapshot>> {
+    fn read(&mut self, stop: &AtomicBool) -> windows::core::Result<Option<MediaSnapshot>> {
         // If notifications are unavailable, retain full identity validation.
         if self.token.is_none() {
             self.cache.revision = None;
         }
-        self.cache
-            .read(&self.revision, || read_session(&self.session, Vec::new()))
+        self.cache.read(&self.revision, || {
+            read_session(&self.session, Vec::new(), stop)
+        })
     }
 }
 impl Drop for SessionWatch {
@@ -1032,28 +1137,21 @@ fn run_lyric_worker(
 ) {
     run_in_apartment(initialize_apartment, uninitialize_apartment, move || {
         while let Some((generation, title, artist, album, duration, session)) = requests.take() {
-            let is_artwork_current = || {
-                output
-                    .lock()
-                    .is_ok_and(|s| artwork_current(&s, generation, &stop))
-            };
-            let is_lyrics_current = || {
-                output
-                    .lock()
-                    .is_ok_and(|s| lyrics_current(&s, generation, &stop))
-            };
+            let is_artwork_current = || artwork_current(&lock_recover(&output), generation, &stop);
+            let is_lyrics_current = || lyrics_current(&lock_recover(&output), generation, &stop);
             if !is_artwork_current() {
                 continue;
             }
             // Artwork can await WinRT and decode images; keep it off the transport worker.
-            let image = session.as_ref().and_then(artwork);
+            let image = session.as_ref().and_then(|session| artwork(session, &stop));
             if !is_artwork_current() {
                 continue;
             }
-            if let Ok(mut s) = output.lock()
-                && s.generation == generation
             {
-                s.artwork = image;
+                let mut s = lock_recover(&output);
+                if s.generation == generation {
+                    s.artwork = image;
+                }
             }
             let lyrics = crate::lyric_provider::resolve(
                 &title,
@@ -1063,9 +1161,7 @@ fn run_lyric_worker(
                 is_lyrics_current,
             )
             .map(Arc::new);
-            if let Ok(mut s) = output.lock() {
-                apply_lyrics(&mut s, generation, lyrics);
-            }
+            apply_lyrics(&mut lock_recover(&output), generation, lyrics);
         }
     });
 }
@@ -1088,11 +1184,9 @@ fn worker_body(
     let manager = acquire_manager(
         &stop,
         || {
-            let result = Manager::RequestAsync().and_then(|op| wait(&op, MANAGER_TIMEOUT));
-            if result.is_err()
-                && let Ok(mut state) = output.lock()
-            {
-                state.unavailable = true;
+            let result = Manager::RequestAsync().and_then(|op| wait(&op, MANAGER_TIMEOUT, &stop));
+            if result.is_err() {
+                lock_recover(&output).unavailable = true;
             }
             result
         },
@@ -1101,14 +1195,21 @@ fn worker_body(
     let Some(manager) = manager else {
         return;
     };
-    if let Ok(mut state) = output.lock() {
-        state.unavailable = false;
-    }
+    lock_recover(&output).unavailable = false;
     let lyric_output = output.clone();
     let lyric_stop = stop.clone();
-    let lyric_worker = LyricWorker::new(stop.clone(), move |requests| {
+    let lyric_worker = match LyricWorker::new(stop.clone(), move |requests| {
         run_lyric_worker(requests, lyric_output, lyric_stop);
-    });
+    }) {
+        Ok(worker) => worker,
+        Err(error) => {
+            // Degrade like the manager-acquire failure above instead of
+            // panicking the media thread (and losing the failure silently).
+            eprintln!("HiyoDyna media lyric worker could not start: {error}");
+            lock_recover(&output).unavailable = true;
+            return;
+        }
+    };
     let requests = lyric_worker.requests.clone();
     let mut selected: Option<String> = None;
     let mut previous_key = String::new();
@@ -1167,7 +1268,7 @@ fn worker_body(
                     .is_none_or(|sessions| sessions.into_iter().any(|session| session == *pending))
             });
             if let Some(resynchronized) = transport.resynchronize(transport_terminal, |pending| {
-                read_session(pending, Vec::new()).is_ok()
+                read_session(pending, Vec::new(), &stop).is_ok()
             }) {
                 resolved.push(resynchronized);
             }
@@ -1182,7 +1283,7 @@ fn worker_body(
                 }
             }
         }
-        let pending = commands.lock().map(|mut q| q.take()).unwrap_or_default();
+        let pending = lock_recover(&commands).take();
         for queued in pending {
             match &queued.command {
                 MediaCommand::Source(id) => {
@@ -1199,7 +1300,7 @@ fn worker_body(
                 MediaCommand::RefreshLyrics => previous_key.clear(),
                 command => {
                     if let Some(s) = &session
-                        && let Ok(current) = read_session(s, Vec::new())
+                        && let Ok(current) = read_session(s, Vec::new(), &stop)
                     {
                         let matched = match command {
                             // Transport commands stay valid across metadata
@@ -1256,18 +1357,11 @@ fn worker_body(
             }
             watched = session.as_ref().cloned().map(SessionWatch::new);
         }
-        if let Some(watch) = watched.as_mut() {
-            let revision = watch.revision.load(Ordering::Acquire);
-            if revision != watch.generation_revision {
-                // MediaPropertiesChanged also fires for artwork/metadata
-                // updates of the same track. Record the revision only; the
-                // snapshot key comparison below decides whether this is a
-                // new track. Bumping the generation here used to wipe
-                // manual lyrics on every same-track notification.
-                watch.generation_revision = revision;
-            }
-        }
-        let read = watched.as_mut().map(SessionWatch::read);
+        // MediaPropertiesChanged also fires for artwork/metadata updates
+        // of the same track; the snapshot key comparison below decides
+        // whether this is a new track. Bumping the generation on every
+        // such notification used to wipe manual lyrics.
+        let read = watched.as_mut().map(|watch| watch.read(&stop));
         if matches!(read, Some(Ok(None))) {
             // A race invalidated the cached read; retry after the usual pause.
             std::thread::park_timeout(Duration::from_millis(350));
@@ -1288,7 +1382,7 @@ fn worker_body(
             }
             // The mailbox remains replaceable until identity validation has completed.
             // Only one seek may be in flight; arrivals during its await replace each other.
-            let seek = commands.lock().ok().and_then(|mut q| q.take_seek());
+            let seek = lock_recover(&commands).take_seek();
             if let Some(queued) = seek
                 && queued.matches(&snapshot, generation)
                 && snapshot.can_seek
@@ -1337,11 +1431,15 @@ fn worker_body(
                 snapshot.generation = generation;
                 previous_key = snapshot.key.clone();
             }
-            if let Ok(mut out) = output.lock()
-                && let Some(mut request) =
-                    publish_media_snapshot(&mut out, snapshot, changed, &mut requested_duration)
+            let mut out = lock_recover(&output);
+            if let Some(mut request) =
+                publish_media_snapshot(&mut out, snapshot, changed, &mut requested_duration)
             {
                 request.5 = changed.then(|| s.clone());
+                // Lock-order edge (F59): output -> mailbox request. Nothing
+                // takes output while holding the mailbox lock (the lyric
+                // worker checks output first, then waits on the mailbox),
+                // so the order stays acyclic.
                 requests.replace(request);
             }
         } else if session.is_none() {
@@ -1353,12 +1451,10 @@ fn worker_body(
                 generation = generation.wrapping_add(1);
             }
             previous_key.clear();
-            if let Ok(mut out) = output.lock() {
-                *out = MediaSnapshot {
-                    generation,
-                    ..Default::default()
-                };
-            }
+            *lock_recover(&output) = MediaSnapshot {
+                generation,
+                ..Default::default()
+            };
         }
         std::thread::park_timeout(Duration::from_millis(350));
     }
@@ -1555,7 +1651,7 @@ mod tests {
                 }
                 Err(error) => println!("thumbnail read failed: {error:?}"),
             }
-            let image = artwork(&session);
+            let image = artwork(&session, &AtomicBool::new(false));
             println!(
                 "production artwork={:?}",
                 image.as_ref().map(|image| image.dimensions())
@@ -2419,6 +2515,50 @@ mod tests {
     }
 
     #[test]
+    fn lyric_mailbox_close_never_loses_wakeup() {
+        for _ in 0..3000 {
+            let mailbox = Arc::new(LyricMailbox::new(Arc::new(AtomicBool::new(false))));
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let worker_mailbox = mailbox.clone();
+            let worker = std::thread::spawn(move || {
+                let taken = worker_mailbox.take();
+                done_tx.send(taken.is_none()).unwrap();
+            });
+            mailbox.close();
+            let stopped = done_rx
+                .recv_timeout(Duration::from_millis(250))
+                .expect("close() lost its wakeup; take() hung");
+            assert!(stopped);
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn track_key_distinguishes_newline_fields() {
+        assert_ne!(
+            track_key("A\nB", "C", "", ""),
+            track_key("A", "B\nC", "", "")
+        );
+        assert_ne!(
+            track_key("src", "A\nB", "C", ""),
+            track_key("src", "A", "B\nC", "")
+        );
+        assert_eq!(track_key("s", "t", "a", "b"), track_key("s", "t", "a", "b"));
+    }
+
+    #[test]
+    fn lock_recover_returns_contents_after_poison() {
+        let mutex = Arc::new(Mutex::new(7));
+        let holder = mutex.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            panic!("poison the media lock");
+        })
+        .join();
+        assert_eq!(*lock_recover(&mutex), 7);
+    }
+
+    #[test]
     fn lyric_mailbox_close_wakes_a_waiting_thread() {
         let mailbox = Arc::new(LyricMailbox::new(Arc::new(AtomicBool::new(false))));
         let worker_mailbox = mailbox.clone();
@@ -2434,10 +2574,13 @@ mod tests {
         });
         waiting_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         // Taking the mutex after the worker's handshake proves it has entered
-        // the condition-variable wait and released the mutex.
-        let slot = mailbox.request.lock().unwrap();
+        // the condition-variable wait and released the mutex. The guard is
+        // dropped before close(): close() takes the same mutex to store the
+        // stop predicate, so holding it here would deadlock.
+        {
+            let _handshake = mailbox.request.lock().unwrap();
+        }
         mailbox.close();
-        drop(slot);
         done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         worker.join().unwrap();
     }
@@ -2454,7 +2597,8 @@ mod tests {
                 std::thread::park();
             }
             worker_exited.store(true, Ordering::Release);
-        });
+        })
+        .unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         drop(worker);
         assert!(exited.load(Ordering::Acquire));

@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::Path;
 use std::ptr::null;
 
@@ -21,7 +22,8 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> Result<[u8; 32], String> {
         unsafe { BCryptOpenAlgorithmProvider(&mut algorithm, BCRYPT_SHA256_ALGORITHM, null(), 0) };
     if status < 0 {
         return Err(format!(
-            "could not open the SHA-256 provider (NTSTATUS {status:#x})"
+            "could not open the SHA-256 provider (NTSTATUS {:#010x})",
+            status as u32
         ));
     }
 
@@ -41,15 +43,38 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> Result<[u8; 32], String> {
     };
     // SAFETY: the algorithm handle is open at this point on every path and is closed exactly once
     // here.
-    unsafe { BCryptCloseAlgorithmProvider(algorithm, 0) };
+    let close_status = unsafe { BCryptCloseAlgorithmProvider(algorithm, 0) };
     if status < 0 {
-        return Err(format!("could not hash the data (NTSTATUS {status:#x})"));
+        return Err(format!(
+            "could not hash the data (NTSTATUS {:#010x})",
+            status as u32
+        ));
+    }
+    if close_status < 0 {
+        return Err(format!(
+            "could not close the SHA-256 provider (NTSTATUS {:#010x})",
+            close_status as u32
+        ));
     }
     Ok(digest)
 }
 
-pub(crate) fn hash_file(path: &Path) -> Result<[u8; 32], String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("could not read {path:?}: {error}"))?;
+/// Hashes a file only when it fits within `max_bytes`. The length comes from
+/// a capped read (one sentinel byte past the cap), never from trusting
+/// metadata alone, so a file swapped or grown after any check still cannot
+/// force an unbounded allocation.
+pub(crate) fn hash_file(path: &Path, max_bytes: u64) -> Result<[u8; 32], String> {
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("could not read {path:?}: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read {path:?}: {error}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "file {path:?} exceeds the {max_bytes}-byte hash limit"
+        ));
+    }
     hash_bytes(&bytes)
 }
 
@@ -76,11 +101,21 @@ mod tests {
     }
 
     #[test]
+    fn hash_file_rejects_oversized() {
+        let path =
+            std::env::temp_dir().join(format!("hiyodyna-sha-big-{}.bin", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        assert!(super::hash_file(&path, 2).is_err());
+        assert!(super::hash_file(&path, 3).is_ok());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn hashes_a_file() {
         let path = std::env::temp_dir().join(format!("hiyodyna-sha-{}.bin", std::process::id()));
         std::fs::write(&path, b"abc").unwrap();
         assert_eq!(
-            super::hash_file(&path).unwrap(),
+            super::hash_file(&path, 1024).unwrap(),
             super::hash_bytes(b"abc").unwrap()
         );
         let _ = std::fs::remove_file(path);

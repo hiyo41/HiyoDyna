@@ -28,10 +28,11 @@ pub(crate) fn clear_cache() {
     if let Some(dir) = cache_dir()
         && let Ok(entries) = std::fs::read_dir(dir)
     {
-        for entry in entries
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        {
+        for entry in entries.flatten().filter(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|x| x == "json" || x == "tmp")
+        }) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -44,6 +45,27 @@ fn cache_path(key: &str) -> Option<PathBuf> {
     });
     // Parsed timing semantics changed; leave old cache files untouched and refetch.
     Some(cache_dir()?.join(format!("v2-{hash:016x}.json")))
+}
+
+const MAX_RESPONSE_BYTES: usize = 2_000_000;
+const MAX_REDIRECTS: usize = 10;
+
+static PROVIDER_POISON_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Locks `mutex`, recovering the contents if a previous holder panicked
+/// (decided policy 2026-12-11, shared with media/accessibility): recover
+/// and log once per process instead of failing the provider for life.
+fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            if !PROVIDER_POISON_LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                eprintln!("HiyoDyna provider lock poisoned; recovering its contents");
+            }
+            poisoned.into_inner()
+        }
+    }
 }
 
 static COOLDOWN: OnceLock<Mutex<[Option<SystemTime>; 3]>> = OnceLock::new();
@@ -107,6 +129,19 @@ fn client() -> Result<Client, String> {
             env!("CARGO_PKG_VERSION"),
             " (https://github.com/hiyo41/HiyoDyna)"
         ))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                return attempt.error("too many redirects");
+            }
+            if attempt
+                .previous()
+                .last()
+                .is_some_and(|previous| !crate::net::redirect_is_safe(previous, attempt.url()))
+            {
+                return attempt.error("refusing to redirect from HTTPS to HTTP");
+            }
+            attempt.follow()
+        }))
         .build()
         .map_err(|e| e.to_string())
 }
@@ -128,13 +163,13 @@ fn read_json(mut reader: impl Read, current: &impl Fn() -> bool) -> Result<Value
         if len == 0 {
             break;
         }
-        if body.len() + len > 2_000_000 {
+        if body.len() + len > MAX_RESPONSE_BYTES {
             return Err("Provider response exceeds 2 MB".into());
         }
         body.extend_from_slice(&buffer[..len]);
     }
     check_current(current)?;
-    serde_json::from_slice(&body).map_err(|_| "Invalid provider JSON".into())
+    serde_json::from_slice(&body).map_err(|error| format!("Invalid provider JSON: {error}"))
 }
 
 fn retry_after_deadline(value: Option<&str>, now: SystemTime) -> Option<SystemTime> {
@@ -150,7 +185,7 @@ fn retry_after_deadline(value: Option<&str>, now: SystemTime) -> Option<SystemTi
 fn request(
     client: &Client,
     url: &str,
-    provider: usize,
+    provider: Provider,
     current: &impl Fn() -> bool,
 ) -> Result<Value, String> {
     request_optional(client, url, provider, current)?
@@ -160,25 +195,22 @@ fn request(
 fn request_optional(
     client: &Client,
     url: &str,
-    provider: usize,
+    provider: Provider,
     current: &impl Fn() -> bool,
 ) -> Result<Option<Value>, String> {
     check_current(current)?;
+    let index = provider as usize;
     let request_locks = REQUEST_LOCKS.get_or_init(|| std::array::from_fn(|_| Mutex::new(())));
-    let _request_guard = request_locks[provider]
-        .lock()
-        .map_err(|_| "Provider state unavailable")?;
+    let _request_guard = lock_recover(&request_locks[index]);
     check_current(current)?;
     let cooldown = COOLDOWN.get_or_init(|| Mutex::new([None; 3]));
-    if cooldown.lock().map_err(|_| "Provider state unavailable")?[provider]
-        .is_some_and(|until| until > SystemTime::now())
-    {
+    if lock_recover(cooldown)[index].is_some_and(|until| until > SystemTime::now()) {
         return Err("Provider temporarily rate limited".into());
     }
     let response = client.get(url).send().map_err(|e| e.to_string())?;
     check_current(current)?;
     if response.status().as_u16() == 429 || response.status().as_u16() == 503 {
-        cooldown.lock().map_err(|_| "Provider state unavailable")?[provider] = retry_after_deadline(
+        lock_recover(cooldown)[index] = retry_after_deadline(
             response
                 .headers()
                 .get("retry-after")
@@ -193,7 +225,10 @@ fn request_optional(
     if !response.status().is_success() {
         return Err(format!("Provider returned HTTP {}", response.status()));
     }
-    if response.content_length().is_some_and(|len| len > 2_000_000) {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+    {
         return Err("Provider response exceeds 2 MB".into());
     }
     read_json(response, current).map(Some)
@@ -308,27 +343,38 @@ fn rank_results(mut results: Vec<SearchResult>, title: &str, artist: &str) -> Ve
             .as_ref()
             .is_none_or(|lyrics| quality(lyrics).0 > 0)
     });
-    let rank = |result: &SearchResult| {
-        let exact_title = normalize(&result.title) == normalize(title);
-        let exact_artist =
-            !artist.trim().is_empty() && normalize(&result.artist) == normalize(artist);
-        let timing = match result.timing.as_str() {
-            "Words" => 3,
-            "Lines" => 2,
-            "Text" => 1,
-            _ => 0,
-        };
-        (u8::from(exact_title) * 2 + u8::from(exact_artist), timing)
-    };
-    results.sort_by(|a, b| {
-        rank(b)
-            .cmp(&rank(a))
+    // Normalize the query once and each candidate once; the comparator
+    // previously renormalized everything on every comparison.
+    let query_title = normalize(title);
+    let query_artist = normalize(artist);
+    let artist_present = !artist.trim().is_empty();
+    let mut keyed: Vec<((u8, u8), SearchResult)> = results
+        .into_iter()
+        .map(|result| {
+            let exact_title = normalize(&result.title) == query_title;
+            let exact_artist = artist_present && normalize(&result.artist) == query_artist;
+            let timing = match result.timing.as_str() {
+                "Words" => 3,
+                "Lines" => 2,
+                "Text" => 1,
+                _ => 0,
+            };
+            (
+                (u8::from(exact_title) * 2 + u8::from(exact_artist), timing),
+                result,
+            )
+        })
+        .collect();
+    keyed.sort_by(|(rank_a, a), (rank_b, b)| {
+        rank_b
+            .cmp(rank_a)
             .then_with(|| a.source.cmp(&b.source))
             .then_with(|| a.title.cmp(&b.title))
             .then_with(|| a.artist.cmp(&b.artist))
             .then_with(|| a.album.cmp(&b.album))
             .then_with(|| a.id.cmp(&b.id))
     });
+    results = keyed.into_iter().map(|(_, result)| result).collect();
     let mut seen = std::collections::HashSet::new();
     results.retain(|result| seen.insert((result.provider, result.id)));
     results.truncate(24);
@@ -420,7 +466,7 @@ pub(crate) fn search(
                     request(
                         client,
                         &search_url(provider, title, artist),
-                        provider as usize,
+                        provider,
                         current,
                     )
                     .and_then(|data| search_results(provider, &data))
@@ -504,7 +550,7 @@ fn fetch_with(
 fn fetch_using(
     result: &SearchResult,
     current: &impl Fn() -> bool,
-    mut request: impl FnMut(&str, usize) -> Result<Option<Value>, String>,
+    mut request: impl FnMut(&str, Provider) -> Result<Option<Value>, String>,
 ) -> Result<Lyrics, String> {
     check_current(current)?;
     if let Some(mut lyrics) = result.lyrics.clone() {
@@ -520,7 +566,7 @@ fn fetch_using(
             result.id
         ),
     };
-    let data = request(&url, result.provider as usize)?
+    let data = request(&url, result.provider)?
         .ok_or_else(|| format!("Provider returned HTTP {}", reqwest::StatusCode::NOT_FOUND))?;
     let lyrics = provider_lyrics(result.provider, &data).ok_or_else(|| {
         format!(
@@ -547,10 +593,21 @@ pub(crate) fn fetch(result: &SearchResult, current: impl Fn() -> bool) -> Result
     fetch_with(&client()?, result, &current)
 }
 
+#[cfg(test)]
 fn automatic_match(result: &SearchResult, title: &str, artist: &str, duration: f64) -> bool {
-    !title.trim().is_empty()
-        && !artist.trim().is_empty()
-        && matches_recording(title, artist, &result.title, &result.artist)
+    automatic_match_normalized(result, &normalize(title), &normalize(artist), duration)
+}
+
+fn automatic_match_normalized(
+    result: &SearchResult,
+    title: &str,
+    artist: &str,
+    duration: f64,
+) -> bool {
+    !title.is_empty()
+        && !artist.is_empty()
+        && normalize(&result.title) == title
+        && normalize(&result.artist) == artist
         && (duration <= 0.0 || (result.duration > 0.0 && (result.duration - duration).abs() <= 2.0))
 }
 
@@ -665,6 +722,22 @@ pub(crate) fn resolve(
     )
 }
 
+/// Reads at most `max_bytes + 1` bytes and errors on the sentinel, so a
+/// cache file replaced or grown after the metadata pre-check cannot force
+/// an unbounded allocation.
+fn read_cache_capped(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(std::io::Error::other(
+            "lyrics cache entry exceeds its bound",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn resolve_with(
     title: &str,
     artist: &str,
@@ -672,20 +745,20 @@ fn resolve_with(
     duration: f64,
     current: &impl Fn() -> bool,
     path: Option<PathBuf>,
-    mut request: impl FnMut(&str, usize) -> Result<Option<Value>, String>,
+    mut request: impl FnMut(&str, Provider) -> Result<Option<Value>, String>,
 ) -> Option<Lyrics> {
     if !current() {
         return None;
     }
     if let Some(path) = &path
         && let Ok(meta) = path.metadata()
-        && meta.len() <= 2_000_000
+        && meta.len() <= MAX_RESPONSE_BYTES as u64
         && meta
             .modified()
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age < Duration::from_secs(7 * 86400))
-        && let Ok(bytes) = std::fs::read(path)
+        && let Ok(bytes) = read_cache_capped(path)
         && let Ok(lyrics) = serde_json::from_slice::<Option<Lyrics>>(&bytes)
         && lyrics.as_ref().is_none_or(|lyrics| quality(lyrics).0 > 0)
     {
@@ -704,7 +777,7 @@ fn resolve_with(
     let mut get = |url: &str, provider| match request(url, provider) {
         Ok(data) => {
             // Only LRCLIB's direct recording lookup defines HTTP 404 as a miss.
-            if data.is_none() && provider != Provider::Lrclib as usize {
+            if data.is_none() && provider != Provider::Lrclib {
                 complete.set(false);
             }
             data
@@ -723,7 +796,7 @@ fn resolve_with(
             ("pageSize", "8".into()),
         ],
     );
-    if let Some(data) = get(&search, 0)
+    if let Some(data) = get(&search, Provider::Amll)
         && data["status"].as_u64() == Some(200)
         && let Some(items) = data["data"]["items"].as_array()
     {
@@ -754,7 +827,10 @@ fn resolve_with(
         if matches.len() == 1 {
             let item = matches[0];
             if let Some(id) = item["id"].as_u64()
-                && let Some(data) = get(&format!("https://api.amll.dev/v1/lyrics/get?id={id}"), 0)
+                && let Some(data) = get(
+                    &format!("https://api.amll.dev/v1/lyrics/get?id={id}"),
+                    Provider::Amll,
+                )
                 && data["status"].as_u64() == Some(200)
                 && let Some(mut lyrics) = data["data"]["lyrics"].as_str().and_then(parse_ttml)
             {
@@ -786,7 +862,7 @@ fn resolve_with(
         if (1.0..=3600.0).contains(&duration) {
             pairs.push(("duration", duration.round().to_string()));
         }
-        if let Some(data) = get(&url("https://lrclib.net/api/get", &pairs), 1) {
+        if let Some(data) = get(&url("https://lrclib.net/api/get", &pairs), Provider::Lrclib) {
             if !data["trackName"].is_string()
                 || !data["artistName"].is_string()
                 || !data["duration"]
@@ -828,7 +904,7 @@ fn resolve_with(
     if needs_fallback(best.as_ref()) {
         if let Some(data) = get(
             &search_url(Provider::Netease, title, artist),
-            Provider::Netease as usize,
+            Provider::Netease,
         ) && let Ok(mut results) = search_results(Provider::Netease, &data)
         {
             if data["result"]["songs"]
@@ -837,8 +913,21 @@ fn resolve_with(
             {
                 complete.set(false);
             }
-            results.retain(|result| automatic_match(result, title, artist, duration));
-            results.sort_by_key(|result| (normalize(&result.album) != normalize(album), result.id));
+            let query_title = normalize(title);
+            let query_artist = normalize(artist);
+            results.retain(|result| {
+                automatic_match_normalized(result, &query_title, &query_artist, duration)
+            });
+            let query_album = normalize(album);
+            let mut keyed: Vec<(bool, u64, SearchResult)> = results
+                .into_iter()
+                .map(|result| {
+                    let key = (normalize(&result.album) != query_album, result.id);
+                    (key.0, key.1, result)
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            results = keyed.into_iter().map(|(_, _, result)| result).collect();
             for result in results.into_iter().take(2) {
                 match fetch_using(&result, current, &mut request) {
                     Ok(lyrics) => choose_lyrics(&mut best, lyrics),
@@ -866,7 +955,11 @@ fn resolve_with(
             if let Ok(entries) = std::fs::read_dir(dir) {
                 let mut entries: Vec<_> = entries
                     .flatten()
-                    .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+                    .filter(|e| {
+                        e.path()
+                            .extension()
+                            .is_some_and(|x| x == "json" || x == "tmp")
+                    })
                     .collect();
                 entries.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
                 let excess = entries.len().saturating_sub(127);
@@ -876,7 +969,7 @@ fn resolve_with(
             }
         }
         if let Ok(bytes) = serde_json::to_vec(&best)
-            && bytes.len() <= 2_000_000
+            && bytes.len() <= MAX_RESPONSE_BYTES
         {
             // Write through a temp file so a crash mid-write cannot leave a
             // truncated entry that still counts against the 128-entry bound.
@@ -932,7 +1025,7 @@ mod tests {
         fn resolve(
             &self,
             current: &impl Fn() -> bool,
-            request: impl FnMut(&str, usize) -> Result<Option<Value>, String>,
+            request: impl FnMut(&str, Provider) -> Result<Option<Value>, String>,
         ) -> Option<Lyrics> {
             resolve_with(
                 "Title",
@@ -954,15 +1047,45 @@ mod tests {
         }
     }
 
-    fn no_match(provider: usize) -> Value {
+    #[test]
+    fn provider_client_refuses_downgrade_redirect() {
+        let https = reqwest::Url::parse("https://lrclib.net/api/get/1").unwrap();
+        let http = reqwest::Url::parse("http://127.0.0.1/asset").unwrap();
+        assert!(!crate::net::redirect_is_safe(&https, &http));
+        assert!(crate::net::redirect_is_safe(&https, &https));
+        // The provider client still follows an ordinary same-scheme redirect.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            stream
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+        });
+        let response = client()
+            .unwrap()
+            .get(format!("http://{address}/start"))
+            .send()
+            .unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(response.text().unwrap(), "{}");
+        server.join().unwrap();
+    }
+
+    fn no_match(provider: Provider) -> Value {
         match provider {
-            0 => serde_json::json!({"status": 200, "data": {"items": []}}),
-            1 => {
+            Provider::Amll => serde_json::json!({"status": 200, "data": {"items": []}}),
+            Provider::Lrclib => {
                 serde_json::json!({"trackName": "Title", "artistName": "Artist", "duration": 120.0,
                 "instrumental": false, "syncedLyrics": null, "plainLyrics": null})
             }
-            2 => serde_json::json!({"code": 200, "result": {"songCount": 0}}),
-            _ => panic!("unexpected provider {provider}"),
+            Provider::Netease => serde_json::json!({"code": 200, "result": {"songCount": 0}}),
         }
     }
 
@@ -986,7 +1109,7 @@ mod tests {
     #[test]
     fn automatic_resolution_does_not_cache_partial_outages_or_malformed_responses() {
         for malformed in [false, true] {
-            for failed_provider in 0..3 {
+            for failed_provider in [Provider::Amll, Provider::Lrclib, Provider::Netease] {
                 let cache = ResolutionCache::new();
                 assert!(
                     cache
@@ -1015,16 +1138,16 @@ mod tests {
     fn automatic_resolution_does_not_cache_silently_dropped_invalid_recordings() {
         for (malformed_provider, data) in [
             (
-                0,
+                Provider::Amll,
                 serde_json::json!({"status": 200, "data": {"items": [{}]}}),
             ),
             (
-                1,
+                Provider::Lrclib,
                 serde_json::json!({"trackName": "Title", "artistName": "Artist", "duration": 120.0,
                 "syncedLyrics": "[invalid]Broken timing", "plainLyrics": "First line"}),
             ),
             (
-                2,
+                Provider::Netease,
                 serde_json::json!({"code": 200, "result": {"songCount": 1, "songs": [{}]}}),
             ),
         ] {
@@ -1042,14 +1165,14 @@ mod tests {
             );
             assert!(
                 !cache.0.exists(),
-                "malformed recordings from provider {malformed_provider} cannot establish absence"
+                "malformed recordings from provider {malformed_provider:?} cannot establish absence"
             );
         }
     }
 
     #[test]
     fn automatic_resolution_does_not_cache_failed_matched_lyric_downloads() {
-        for failed_provider in [0, 2] {
+        for failed_provider in [Provider::Amll, Provider::Netease] {
             let cache = ResolutionCache::new();
             assert!(cache.resolve(&|| true, |url, provider| {
                 if provider != failed_provider {
@@ -1058,7 +1181,7 @@ mod tests {
                 if url.contains("/lyrics/get") || url.contains("/song/lyric") {
                     return Err("operation timed out".into());
                 }
-                Ok(Some(if provider == 0 {
+                Ok(Some(if provider == Provider::Amll {
                     serde_json::json!({"status": 200, "data": {"items": [{"id": 42, "musicNames": ["Title"], "artistNames": ["Artist"]}]}})
                 } else {
                     serde_json::json!({"code": 200, "result": {"songCount": 1, "songs": [{"id": 42, "name": "Title", "artists": [{"name": "Artist"}], "album": {"name": "Album"}, "duration": 120000}]}})
@@ -1091,7 +1214,11 @@ mod tests {
 
     #[test]
     fn automatic_resolution_only_caches_not_found_from_direct_lrclib_lookup() {
-        for (missing_provider, cacheable) in [(0, false), (1, true), (2, false)] {
+        for (missing_provider, cacheable) in [
+            (Provider::Amll, false),
+            (Provider::Lrclib, true),
+            (Provider::Netease, false),
+        ] {
             let cache = ResolutionCache::new();
             assert!(
                 cache
@@ -1103,7 +1230,7 @@ mod tests {
             assert_eq!(
                 cache.0.exists(),
                 cacheable,
-                "HTTP 404 from provider {missing_provider} has different absence semantics"
+                "HTTP 404 from provider {missing_provider:?} has different absence semantics"
             );
         }
     }
@@ -1130,8 +1257,8 @@ mod tests {
     fn automatic_resolution_caches_usable_lyrics_despite_fallback_outage() {
         let cache = ResolutionCache::new();
         let lyrics = cache.resolve(&|| true, |_, provider| match provider {
-            0 => Ok(Some(no_match(provider))),
-            1 => Ok(Some(serde_json::json!({"trackName": "Title", "artistName": "Artist", "duration": 120.0,
+            Provider::Amll => Ok(Some(no_match(provider))),
+            Provider::Lrclib => Ok(Some(serde_json::json!({"trackName": "Title", "artistName": "Artist", "duration": 120.0,
                 "syncedLyrics": "[00:01]First line\n[00:04]Next line"}))),
             _ => Err("offline".into()),
         }).unwrap();
@@ -1383,15 +1510,14 @@ mod tests {
         let first_client = client.clone();
         let first_url = url.clone();
         let first = std::thread::spawn(move || {
-            let result = request(&first_client, &first_url, Provider::Amll as usize, &|| true);
+            let result = request(&first_client, &first_url, Provider::Amll, &|| true);
             first_returned_tx.send(()).unwrap();
             result
         });
         first_connected_rx
             .recv_timeout(Duration::from_secs(2))
             .unwrap();
-        let second =
-            std::thread::spawn(move || request(&client, &url, Provider::Amll as usize, &|| true));
+        let second = std::thread::spawn(move || request(&client, &url, Provider::Amll, &|| true));
         let first_result = first.join().unwrap();
         let second_result = second.join().unwrap();
         server.join().unwrap();
@@ -1450,12 +1576,7 @@ mod tests {
         let first_client = client.clone();
         let first_url = url.clone();
         let first = std::thread::spawn(move || {
-            request(
-                &first_client,
-                &first_url,
-                Provider::Lrclib as usize,
-                &|| true,
-            )
+            request(&first_client, &first_url, Provider::Lrclib, &|| true)
         });
         first_connected_rx
             .recv_timeout(Duration::from_secs(2))
@@ -1473,7 +1594,7 @@ mod tests {
                 }
                 is_current
             };
-            request(&client, &url, Provider::Lrclib as usize, &current_check)
+            request(&client, &url, Provider::Lrclib, &current_check)
         });
         queued_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         current.store(false, Ordering::Release);
@@ -1607,7 +1728,7 @@ mod tests {
     fn netease_read_only_smoke() {
         let client = client().unwrap();
         let search_url = search_url(Provider::Netease, "Blinding Lights", "The Weeknd");
-        let data = request(&client, &search_url, Provider::Netease as usize, &|| true).unwrap();
+        let data = request(&client, &search_url, Provider::Netease, &|| true).unwrap();
         let results = search_results(Provider::Netease, &data).unwrap();
         let result = results
             .iter()
@@ -1753,7 +1874,7 @@ mod tests {
     fn lrclib_artist_only_read_only_smoke() {
         let client = client().unwrap();
         let url = search_url(Provider::Lrclib, "", "The Weeknd");
-        let data = request(&client, &url, Provider::Lrclib as usize, &|| true).unwrap();
+        let data = request(&client, &url, Provider::Lrclib, &|| true).unwrap();
         let results = search_results(Provider::Lrclib, &data).unwrap();
         assert!(!results.is_empty());
         println!("{url}\n{} LRCLIB results", results.len());
