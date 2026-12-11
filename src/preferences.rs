@@ -873,14 +873,16 @@ fn update_controls(
         state.shortcut.pending = None;
     }
     state.settings = settings;
+    let new_controls = controls_with_shortcut(&settings, autostart, state.shortcut_available);
+    debug_assert_eq!(
+        state.controls.len(),
+        new_controls.len(),
+        "control list shape is settings-independent"
+    );
     let mut updates: Vec<_> = state
         .controls
         .iter_mut()
-        .zip(controls_with_shortcut(
-            &settings,
-            autostart,
-            state.shortcut_available,
-        ))
+        .zip(new_controls)
         .filter_map(|(old, new)| {
             if old.action.is_some() {
                 return None;
@@ -908,6 +910,23 @@ fn update_controls(
         });
     }
     updates
+}
+
+/// Re-derives every choice control's native check state from the model.
+/// Clicking a BS_CHECKBOX toggles the native state before WM_COMMAND, so
+/// a command the model rejects (or that changes nothing) would otherwise
+/// leave the native check state diverged until the next real change.
+fn resync_choice_controls(state: &State) {
+    for control in state
+        .controls
+        .iter()
+        .filter(|c| c.is_choice() && !c.hwnd.is_null())
+    {
+        // SAFETY: hwnd is a live child button created in show(); BM_SETCHECK takes scalars only.
+        unsafe {
+            SendMessageW(control.hwnd, BM_SETCHECK, usize::from(control.selected), 0);
+        }
+    }
 }
 
 struct Popup {
@@ -1616,6 +1635,7 @@ pub(crate) fn update(settings: &Settings, shortcut_available: bool) {
             }
             InvalidateRect(update.hwnd, null(), 0);
         }
+        resync_choice_controls(&(*ptr).state.borrow());
         refresh_local(hwnd, &(*ptr).state);
         crate::lyric_search::refresh_accent(settings.accent_bgra());
         crate::window_chrome::set_accent(hwnd, settings.accent_bgra());
@@ -2479,7 +2499,9 @@ unsafe extern "system" fn proc(
             }
             WM_SIZE if wparam != SIZE_MINIMIZED as usize => {
                 // Reflow never changes the user's outer rectangle.
-                let _ = reflow(hwnd, &(*ptr).state);
+                if let Err(error) = reflow(hwnd, &(*ptr).state) {
+                    eprintln!("HiyoDyna settings reflow: {error}");
+                }
                 0
             }
             WM_DPICHANGED => {
@@ -2516,7 +2538,9 @@ unsafe extern "system" fn proc(
                         );
                     }
                 }
-                let _ = reflow(hwnd, &(*ptr).state);
+                if let Err(error) = reflow(hwnd, &(*ptr).state) {
+                    eprintln!("HiyoDyna settings reflow: {error}");
+                }
                 0
             }
             WM_COMMAND => {
@@ -2588,6 +2612,7 @@ unsafe extern "system" fn proc(
                         }
                     }
                     refresh_local(hwnd, state);
+                    resync_choice_controls(&state.borrow());
                     if let Some(url) = open {
                         let executed = windows_sys::Win32::UI::Shell::ShellExecuteW(
                             hwnd,
@@ -4135,6 +4160,53 @@ pub(crate) mod tests {
         assert_eq!(state.scroll, 60.0);
         assert!(!state.scroll_motion.moving());
         assert!(!state.frame_pump.is_active());
+    }
+
+    #[test]
+    fn rejected_command_resyncs_native_check_state() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{BM_GETCHECK, BM_SETCHECK};
+        let popup = HiddenPopup::new(1.0);
+        let hwnd = {
+            let mut state = popup.popup.state.borrow_mut();
+            let index = state
+                .controls
+                .iter()
+                .position(|c| c.is_choice())
+                .expect("a choice control exists");
+            state.controls[index].selected = true;
+            // SAFETY: popup.hwnd is the fixture's live hidden window.
+            let child = unsafe {
+                CreateWindowExW(
+                    0,
+                    wide("BUTTON").as_ptr(),
+                    wide("resync").as_ptr(),
+                    WS_CHILD
+                        | windows_sys::Win32::UI::WindowsAndMessaging::BS_CHECKBOX as u32
+                        | windows_sys::Win32::UI::WindowsAndMessaging::BS_PUSHLIKE as u32,
+                    0,
+                    0,
+                    1,
+                    1,
+                    popup.hwnd,
+                    (index + 100) as *mut _,
+                    GetModuleHandleW(null()),
+                    null(),
+                )
+            };
+            assert!(!child.is_null());
+            state.controls[index].hwnd = child;
+            child
+        };
+        // Simulate the native toggle a click already applied while the
+        // model rejected the command (selected stays true in the model).
+        // SAFETY: hwnd is the live button created above.
+        unsafe {
+            SendMessageW(hwnd, BM_SETCHECK, 0, 0);
+            assert_eq!(SendMessageW(hwnd, BM_GETCHECK, 0, 0), 0);
+        }
+        super::resync_choice_controls(&popup.popup.state.borrow());
+        // SAFETY: hwnd is still live; BST_CHECKED is 1.
+        assert_eq!(unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) }, 1);
     }
 
     #[test]
