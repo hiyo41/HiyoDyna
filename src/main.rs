@@ -47,6 +47,8 @@ mod quick_menu;
 #[cfg(any(windows, test))]
 mod render;
 #[cfg(any(windows, test))]
+mod report;
+#[cfg(any(windows, test))]
 mod settings;
 #[cfg(any(windows, test))]
 mod sha256;

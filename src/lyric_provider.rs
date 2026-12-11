@@ -61,7 +61,7 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         Ok(guard) => guard,
         Err(poisoned) => {
             if !PROVIDER_POISON_LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                eprintln!("HiyoDyna provider lock poisoned; recovering its contents");
+                crate::report::trouble("provider lock poisoned; recovered its contents");
             }
             poisoned.into_inner()
         }

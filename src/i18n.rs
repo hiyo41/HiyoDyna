@@ -269,6 +269,7 @@ catalog! {
     AboutInspiration => ("Inspired by Spicy Lyrics.", "Lấy cảm hứng từ Spicy Lyrics."),
     AboutScroll => ("Scroll settings to explore all controls.", "Cuộn trang cài đặt để xem tất cả tùy chọn."),
     AboutReturn => ("Press Escape or Close to return.", "Nhấn Escape hoặc Đóng để quay lại."),
+    ErrorsThisRun => ("Errors this run:", "Lỗi trong lần chạy này:"),
     AboutPaths => ("HiyoDyna {version}\n\nSettings: {settings_path}\nUpdate log: {log_path}", "HiyoDyna {version}\n\nCài đặt: {settings_path}\nNhật ký cập nhật: {log_path}"),
     AboutLocations => ("HiyoDyna {version}\n\nSettings: {settings}\nUpdate log: {log}", "HiyoDyna {version}\n\nCài đặt: {settings}\nNhật ký cập nhật: {log}"),
     Clock => ("Clock", "Đồng hồ"),

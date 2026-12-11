@@ -99,7 +99,7 @@ fn reap_workers(pending: PendingWorkers) {
         // prevent other retained handles from being joined as they finish.
         for worker in std::mem::take(&mut retained) {
             if worker.is_finished() {
-                let _ = worker.join();
+                join_worker(worker);
             } else {
                 retained.push(worker);
             }
@@ -120,6 +120,12 @@ pub(crate) struct WorkerHandle {
 pub(crate) static SPAWN_FAILURE_ARMED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+fn join_worker(thread: std::thread::JoinHandle<()>) {
+    if thread.join().is_err() {
+        crate::report::trouble("a worker thread stopped on an error");
+    }
+}
+
 impl WorkerHandle {
     pub(crate) fn spawn(
         &mut self,
@@ -135,7 +141,16 @@ impl WorkerHandle {
         if self.thread.is_some() {
             return Ok(false);
         }
-        self.thread = Some(std::thread::Builder::new().name(name.into()).spawn(work)?);
+        self.thread = Some(
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    let _gone = crate::report::OnPanic(|| {
+                        crate::report::trouble("a worker thread stopped on an error");
+                    });
+                    work();
+                })?,
+        );
         Ok(true)
     }
 
@@ -162,7 +177,7 @@ impl WorkerHandle {
 
     pub(crate) fn join(&mut self) {
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            join_worker(thread);
         }
     }
 
@@ -171,7 +186,7 @@ impl WorkerHandle {
             return;
         };
         if thread.is_finished() {
-            let _ = thread.join();
+            join_worker(thread);
             return;
         }
         match WORKER_REAPER.get().and_then(|result| result.as_ref().ok()) {
@@ -374,10 +389,10 @@ fn wait<T: windows_core::RuntimeType>(
                 } else {
                     code
                 };
-                eprintln!(
-                    "HiyoDyna media async operation failed (HRESULT {:#010x})",
+                crate::report::trouble(&format!(
+                    "media async operation failed (HRESULT {:#010x})",
                     code.0 as u32
-                );
+                ));
                 return Err(windows_core::Error::from_hresult(code));
             }
             // Started and any future status value: keep waiting until the deadline.
@@ -628,7 +643,7 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         Ok(guard) => guard,
         Err(poisoned) => {
             if !POISON_LOGGED.swap(true, Ordering::SeqCst) {
-                eprintln!("HiyoDyna media lock poisoned; recovering its contents");
+                crate::report::trouble("media lock poisoned; recovered its contents");
             }
             poisoned.into_inner()
         }
@@ -855,15 +870,15 @@ impl MediaWorker {
                 Some(joiner)
             }
             Err(error) => {
-                eprintln!("HiyoDyna media shutdown joiner could not start: {error}");
+                crate::report::trouble(&format!("media shutdown joiner could not start: {error}"));
                 let mut worker = thread;
                 if let Some(handle) = worker.thread.take() {
                     match worker_reaper() {
                         Ok(reaper) => reaper.retain(handle),
                         Err(reaper_error) => {
-                            eprintln!(
-                                "HiyoDyna worker reaper unavailable ({reaper_error}); detaching media worker"
-                            );
+                            crate::report::trouble(&format!(
+                                "worker reaper unavailable ({reaper_error}); media worker detached"
+                            ));
                             drop(handle);
                         }
                     }
@@ -876,7 +891,7 @@ impl MediaWorker {
 
     pub fn start() -> Self {
         Self::spawn_worker(worker).unwrap_or_else(|error| {
-            eprintln!("HiyoDyna media worker could not start: {error}");
+            crate::report::trouble(&format!("media worker could not start: {error}"));
             Self::inert()
         })
     }
@@ -1327,7 +1342,7 @@ fn worker_body(
         Err(error) => {
             // Degrade like the manager-acquire failure above instead of
             // panicking the media thread (and losing the failure silently).
-            eprintln!("HiyoDyna media lyric worker could not start: {error}");
+            crate::report::trouble(&format!("media lyric worker could not start: {error}"));
             lock_recover(&output).unavailable = true;
             return;
         }

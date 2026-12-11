@@ -2438,6 +2438,12 @@ fn about_prose() -> String {
         ]
         .map(|line| tr(line).to_string()),
     );
+    let troubles = crate::report::diagnostics();
+    if !troubles.is_empty() {
+        lines.push(String::new());
+        lines.push(tr("Errors this run:").to_string());
+        lines.extend(troubles);
+    }
     lines.join("\r\n")
 }
 
