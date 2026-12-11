@@ -2169,6 +2169,10 @@ fn timestamp() -> String {
     )
 }
 
+/// A named-mutex guard that must be released on the thread that acquired
+/// it: `ReleaseMutex` silently fails from any other thread, after which
+/// `CloseHandle` would abandon a still-owned mutex. Every acquirer here
+/// creates, holds, and drops the guard on its own worker thread.
 struct UpdateMutex {
     handle: HANDLE,
     owned: bool,

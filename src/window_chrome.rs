@@ -55,7 +55,9 @@ mod native {
     use crate::native_ui::{self, ButtonStyle};
     use std::cell::{Cell, RefCell};
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -64,7 +66,9 @@ mod native {
     pub(crate) const MINIMIZE: i32 = 0x7f10;
     pub(crate) const MAXIMIZE: i32 = 0x7f11;
     pub(crate) const CLOSE: i32 = 0x7f12;
-    const SUBCLASS: usize = 0x4844;
+    pub(crate) const SUBCLASS: usize = 0x4844;
+    /// Window property marking a window that already has chrome installed.
+    const CHROME_INSTALLED_PROP: &str = "HiyoDynaChromeInstalled";
     const SET_ACCENT: u32 = WM_APP + 46;
     // Undocumented messages UxTheme sends to paint the native caption/frame.
     const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
@@ -83,6 +87,9 @@ mod native {
         painter: RefCell<Painter>,
         motion: RefCell<Motion>,
         return_focus: HWND,
+        // The chrome lives on its window's UI thread (subclass proc,
+        // RefCells); moving it to another thread would be unsound.
+        _not_send: std::marker::PhantomData<*mut ()>,
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -106,8 +113,13 @@ mod native {
         minimize: bool,
     ) -> Result<(), String> {
         // SAFETY: hwnd is the caller's live utility window; the Chrome box's ownership passes to the
-        // subclass refdata and is reclaimed in WM_NCDESTROY.
+        // subclass refdata and is reclaimed in WM_NCDESTROY. Every failure after the subclass lands
+        // rolls back completely (buttons destroyed, subclass removed, box reclaimed, original
+        // styles restored), so an `Err` leaves the window exactly as it was found.
         unsafe {
+            if !GetPropW(hwnd, wide(CHROME_INSTALLED_PROP).as_ptr()).is_null() {
+                return Err("utility window chrome is already installed".into());
+            }
             let scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
             let settings = crate::settings::Settings::load();
             let chrome = Box::new(Chrome {
@@ -117,30 +129,99 @@ mod native {
                 painter: RefCell::new(Painter::new(scale)?),
                 motion: RefCell::new(Motion::default()),
                 return_focus: windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus(),
+                _not_send: std::marker::PhantomData,
             });
             let ptr = Box::into_raw(chrome);
             if SetWindowSubclass(hwnd, Some(frame_proc), SUBCLASS, ptr as usize) == 0 {
                 drop(Box::from_raw(ptr));
                 return Err("Could not create utility window chrome".into());
             }
+            // The marker doubles as the test seam's handle lookup: its value
+            // is the Chrome allocation, removed again in WM_NCDESTROY.
+            SetPropW(hwnd, wide(CHROME_INSTALLED_PROP).as_ptr(), ptr as *mut _);
+            let original_ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let original_style = GetWindowLongW(hwnd, GWL_STYLE);
+            let fail = |created: &[HWND]| {
+                for button in created {
+                    DestroyWindow(*button);
+                }
+                RemovePropW(hwnd, wide(CHROME_INSTALLED_PROP).as_ptr());
+                RemoveWindowSubclass(hwnd, Some(frame_proc), SUBCLASS);
+                drop(Box::from_raw(ptr));
+                SetWindowLongW(hwnd, GWL_EXSTYLE, original_ex);
+                SetWindowLongW(hwnd, GWL_STYLE, original_style);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            };
             native_ui::style_window(hwnd);
+            SetLastError(0);
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            SetWindowLongW(
+            if ex == 0 && GetLastError() != 0 {
+                fail(&[]);
+                return Err("Could not read utility window styles".into());
+            }
+            SetLastError(0);
+            if SetWindowLongW(
                 hwnd,
                 GWL_EXSTYLE,
                 ((ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW) as i32,
-            );
+            ) == 0
+                && GetLastError() != 0
+            {
+                fail(&[]);
+                return Err("Could not style utility window".into());
+            }
+            SetLastError(0);
             let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            if style == 0 && GetLastError() != 0 {
+                fail(&[]);
+                return Err("Could not read utility window styles".into());
+            }
             let mut style = (style & !(WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) | WS_POPUP;
             // Keep the box style for real minimize support, including the
             // system menu and Win+Down, not only the custom title button.
             style |= if minimize { WS_MINIMIZEBOX } else { 0 };
             style |= if resizable { WS_MAXIMIZEBOX } else { 0 };
-            SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+            SetLastError(0);
+            if SetWindowLongW(hwnd, GWL_STYLE, style as i32) == 0 && GetLastError() != 0 {
+                fail(&[]);
+                return Err("Could not style utility window".into());
+            }
+            let mut created: Vec<HWND> = Vec::new();
             for (id, enabled) in [(MINIMIZE, minimize), (MAXIMIZE, resizable), (CLOSE, true)] {
                 if !enabled {
                     continue;
                 }
+                #[cfg(test)]
+                let button = if FAIL_BUTTON_FOR.load(std::sync::atomic::Ordering::SeqCst)
+                    == hwnd as usize
+                    && FAIL_BUTTON_FOR.swap(0, std::sync::atomic::Ordering::SeqCst) == hwnd as usize
+                {
+                    null_mut()
+                } else {
+                    CreateWindowExW(
+                        0,
+                        wide("BUTTON").as_ptr(),
+                        null(),
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+                        0,
+                        0,
+                        1,
+                        1,
+                        hwnd,
+                        id as usize as *mut _,
+                        null_mut(),
+                        null(),
+                    )
+                };
+                #[cfg(not(test))]
                 let button = CreateWindowExW(
                     0,
                     wide("BUTTON").as_ptr(),
@@ -156,8 +237,10 @@ mod native {
                     null(),
                 );
                 if button.is_null() {
+                    fail(&created);
                     return Err("Could not create utility title controls".into());
                 }
+                created.push(button);
                 SetWindowSubclass(button, Some(native_ui::hover_proc), 2, 0);
             }
             refresh(hwnd);
@@ -171,6 +254,34 @@ mod native {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
             Ok(())
+        }
+    }
+
+    /// Test seam: makes the next title-button creation in `install` fail
+    /// for one specific window (tests run in parallel, so a bare flag
+    /// would be consumed by an unrelated test's install).
+    #[cfg(test)]
+    static FAIL_BUTTON_FOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(test)]
+    pub(crate) fn arm_button_failure_for_test(hwnd: HWND) {
+        FAIL_BUTTON_FOR.store(hwnd as usize, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) unsafe fn chrome_ptr_for_test(hwnd: HWND) -> usize {
+        // SAFETY: callers pass a chrome-installed live window; install
+        // stored the Chrome pointer as the marker property's value.
+        unsafe { GetPropW(hwnd, wide(CHROME_INSTALLED_PROP).as_ptr()) as usize }
+    }
+
+    #[cfg(test)]
+    pub(crate) unsafe fn toggle_for_test(hwnd: HWND, chrome: usize) -> bool {
+        // SAFETY: callers pass the installed chrome pointer for a live window.
+        unsafe {
+            let chrome = &*(chrome as *const Chrome);
+            toggle(hwnd, chrome);
+            chrome.motion.borrow().expanded
         }
     }
 
@@ -226,7 +337,9 @@ mod native {
         unsafe {
             let scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
             let mut rect = RECT::default();
-            GetClientRect(hwnd, &mut rect);
+            if GetClientRect(hwnd, &mut rect) == 0 {
+                return;
+            }
             let mut right = rect.right as f32 / scale - 12.0;
             for (id, present) in [
                 (CLOSE, true),
@@ -237,44 +350,50 @@ mod native {
                     continue;
                 }
                 right -= 32.0;
-                SetWindowPos(
-                    GetDlgItem(hwnd, id),
-                    null_mut(),
-                    (right * scale).round() as i32,
-                    (14.0 * scale).round() as i32,
-                    (32.0 * scale).round() as i32,
-                    (30.0 * scale).round() as i32,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                let button = GetDlgItem(hwnd, id);
+                if !button.is_null() {
+                    SetWindowPos(
+                        button,
+                        null_mut(),
+                        (right * scale).round() as i32,
+                        (14.0 * scale).round() as i32,
+                        (32.0 * scale).round() as i32,
+                        (30.0 * scale).round() as i32,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
             }
             let mut window = RECT::default();
-            GetWindowRect(hwnd, &mut window);
-            // An expanded window fills the work area; clipping it with a
-            // rounded region would cut the screen corners, so it goes without.
-            let region = if expanded(hwnd) {
-                null_mut()
-            } else {
-                CreateRoundRectRgn(
-                    0,
-                    0,
-                    window.right - window.left + 1,
-                    window.bottom - window.top + 1,
-                    (2.0 * crate::island_surface::radius(
-                        window.right as f32 / scale - window.left as f32 / scale,
-                        window.bottom as f32 / scale - window.top as f32 / scale,
-                    ) * scale)
-                        .round() as i32,
-                    (2.0 * crate::animation::EXPANDED.radius * scale).round() as i32,
-                )
-            };
-            if SetWindowRgn(hwnd, region, 1) == 0 && !region.is_null() {
-                DeleteObject(region);
+            if GetWindowRect(hwnd, &mut window) != 0 {
+                // An expanded window fills the work area; clipping it with a
+                // rounded region would cut the screen corners, so it goes without.
+                if expanded(hwnd) {
+                    SetWindowRgn(hwnd, null_mut(), 1);
+                } else {
+                    let region = CreateRoundRectRgn(
+                        0,
+                        0,
+                        window.right - window.left + 1,
+                        window.bottom - window.top + 1,
+                        (2.0 * crate::island_surface::radius(
+                            window.right as f32 / scale - window.left as f32 / scale,
+                            window.bottom as f32 / scale - window.top as f32 / scale,
+                        ) * scale)
+                            .round() as i32,
+                        (2.0 * crate::animation::EXPANDED.radius * scale).round() as i32,
+                    );
+                    // A null region must not reach SetWindowRgn: it would
+                    // clear the previous rounding instead of keeping it.
+                    if !region.is_null() && SetWindowRgn(hwnd, region, 1) == 0 {
+                        DeleteObject(region);
+                    }
+                }
             }
             refresh(hwnd);
         }
     }
 
-    unsafe extern "system" fn frame_proc(
+    pub(crate) unsafe extern "system" fn frame_proc(
         hwnd: HWND,
         message: u32,
         wparam: WPARAM,
@@ -285,6 +404,11 @@ mod native {
         // SAFETY: data is the Chrome pointer installed by install(); WM_NCDESTROY reclaims it before
         // default processing.
         unsafe {
+            if data == 0 {
+                // Forming a reference from a null refdata would be UB even
+                // for fall-through arms; without chrome there is no frame.
+                return DefSubclassProc(hwnd, message, wparam, lparam);
+            }
             if message == WM_NCDESTROY {
                 // Own the allocation before the final default processing and
                 // free it only after every field has been copied out.
@@ -297,6 +421,7 @@ mod native {
                     && GetWindowLongW(owner, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0;
                 let focus = chrome.return_focus;
                 RemovePropW(hwnd, wide("HiyoDynaExpanded").as_ptr());
+                RemovePropW(hwnd, wide(CHROME_INSTALLED_PROP).as_ptr());
                 RemoveWindowSubclass(hwnd, Some(frame_proc), SUBCLASS);
                 drop(chrome);
                 let result = DefSubclassProc(hwnd, message, wparam, lparam);
@@ -380,13 +505,6 @@ mod native {
                     }
                     let command = match (wparam & 0xffff) as i32 {
                         MINIMIZE => SC_MINIMIZE,
-                        MAXIMIZE => {
-                            if IsZoomed(hwnd) != 0 {
-                                SC_RESTORE
-                            } else {
-                                SC_MAXIMIZE
-                            }
-                        }
                         _ => SC_CLOSE,
                     };
                     PostMessageW(hwnd, WM_SYSCOMMAND, command as usize, 0);
@@ -398,10 +516,10 @@ mod native {
                 {
                     let item = &*(lparam as *const DRAWITEMSTRUCT);
                     let size = (
-                        (item.rcItem.right - item.rcItem.left).max(0) as u32,
-                        (item.rcItem.bottom - item.rcItem.top).max(0) as u32,
+                        item.rcItem.right.saturating_sub(item.rcItem.left).max(0) as u32,
+                        item.rcItem.bottom.saturating_sub(item.rcItem.top).max(0) as u32,
                     );
-                    let mut pixels = vec![0; (size.0 * size.1 * 4) as usize];
+                    let mut pixels = vec![0; (size.0 as usize) * (size.1 as usize) * 4];
                     let hovered = native_ui::pointer_inside(item.hwndItem);
                     {
                         let mut painter = chrome.painter.borrow_mut();
@@ -494,8 +612,11 @@ mod native {
                         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                         ..Default::default()
                     };
-                    if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
-                        != 0
+                    if lparam != 0
+                        && GetMonitorInfoW(
+                            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                            &mut info,
+                        ) != 0
                     {
                         let bounds = &mut *(lparam as *mut MINMAXINFO);
                         bounds.ptMaxPosition = POINT {
@@ -518,7 +639,9 @@ mod native {
 
     unsafe fn toggle(hwnd: HWND, chrome: &Chrome) {
         // SAFETY: chrome is the installed Chrome for this live window; the motion borrow ends before
-        // SetWindowPos below.
+        // SetWindowPos below. State flips tentatively and rolls back when
+        // the move fails, so the property and `expanded` never claim a
+        // geometry the window did not actually take.
         unsafe {
             if !chrome.resizable {
                 return;
@@ -526,21 +649,27 @@ mod native {
             let mut current = RECT::default();
             GetWindowRect(hwnd, &mut current);
             let work = crate::island_surface::work_area(current);
-            let to = {
+            // What a failed SetWindowPos must undo.
+            enum Rollback {
+                Expand { captured: bool },
+                Collapse { restore: RECT },
+            }
+            let (to, rollback) = {
                 let mut motion = chrome.motion.borrow_mut();
                 if motion.expanded {
                     motion.expanded = false;
                     RemovePropW(hwnd, wide("HiyoDynaExpanded").as_ptr());
-                    let restore = motion
-                        .restore
-                        .take()
-                        .expect("expanded chrome retains its restore rectangle");
-                    crate::island_surface::fit_rect(restore, work)
+                    let restore = motion.restore.take().unwrap_or(current);
+                    (
+                        crate::island_surface::fit_rect(restore, work),
+                        Rollback::Collapse { restore },
+                    )
                 } else {
                     motion.expanded = true;
                     // A reversal reuses the original rectangle. Only a new
                     // expansion after a settled restore captures a new one.
-                    if motion.restore.is_none() {
+                    let captured = motion.restore.is_none();
+                    if captured {
                         motion.restore = Some(current);
                     }
                     SetPropW(
@@ -550,10 +679,10 @@ mod native {
                     );
                     // Expanded means the full work area, matching a maximized
                     // native window on the destination monitor.
-                    work
+                    (work, Rollback::Expand { captured })
                 }
             };
-            SetWindowPos(
+            if SetWindowPos(
                 hwnd,
                 null_mut(),
                 to.left,
@@ -561,7 +690,29 @@ mod native {
                 to.right - to.left,
                 to.bottom - to.top,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-            );
+            ) == 0
+            {
+                let mut motion = chrome.motion.borrow_mut();
+                match rollback {
+                    Rollback::Expand { captured } => {
+                        motion.expanded = false;
+                        if captured {
+                            motion.restore = None;
+                        }
+                        RemovePropW(hwnd, wide("HiyoDynaExpanded").as_ptr());
+                    }
+                    Rollback::Collapse { restore } => {
+                        motion.expanded = true;
+                        motion.restore = Some(restore);
+                        SetPropW(
+                            hwnd,
+                            wide("HiyoDynaExpanded").as_ptr(),
+                            std::ptr::dangling_mut(),
+                        );
+                    }
+                }
+                return;
+            }
             refresh(hwnd);
         }
     }
@@ -583,6 +734,11 @@ mod native {
 #[cfg(windows)]
 pub(crate) use native::{
     CLOSE, MAXIMIZE, MINIMIZE, install, is_button, maximize, refresh, set_accent,
+};
+
+#[cfg(all(windows, test))]
+pub(crate) use native::{
+    SUBCLASS, arm_button_failure_for_test, chrome_ptr_for_test, frame_proc, toggle_for_test,
 };
 
 #[cfg(test)]
@@ -840,5 +996,125 @@ mod tests {
             hit_test(220.0, 25.0, 360.0, 400.0, true, false, false),
             Hit::Caption
         );
+    }
+
+    #[cfg(windows)]
+    fn fixture_window() -> windows_sys::Win32::Foundation::HWND {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        // SAFETY: the fixture window is created offscreen and destroyed by the caller.
+        unsafe {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                null(),
+                WS_OVERLAPPEDWINDOW,
+                -32000,
+                -32000,
+                500,
+                400,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        }
+    }
+
+    #[test]
+    fn frame_proc_with_null_data_is_safe() {
+        use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        // SAFETY: the fixture window is live for the call; the crafted
+        // DRAWITEMSTRUCT names a real button id, so the pre-guard code
+        // would dereference the null Chrome through the painter.
+        unsafe {
+            let window = fixture_window();
+            assert!(!window.is_null());
+            install(window, true, true).unwrap();
+            let item = DRAWITEMSTRUCT {
+                CtlID: MINIMIZE as u32,
+                ..Default::default()
+            };
+            let _ = frame_proc(
+                window,
+                WM_DRAWITEM,
+                0,
+                &item as *const DRAWITEMSTRUCT as isize,
+                SUBCLASS,
+                0,
+            );
+            assert_ne!(IsWindow(window), 0, "null refdata must not crash the proc");
+            DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn toggle_failure_rolls_back_expanded_state() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        // SAFETY: fixture windows are live; the destroyed handle is only
+        // passed to failing Win32 calls that tolerate invalid handles.
+        unsafe {
+            let window = fixture_window();
+            assert!(!window.is_null());
+            install(window, true, true).unwrap();
+            let chrome = chrome_ptr_for_test(window);
+            assert_ne!(chrome, 0, "installed chrome must be discoverable");
+            assert!(
+                toggle_for_test(window, chrome),
+                "a successful move expands the chrome"
+            );
+
+            let dead = fixture_window();
+            assert!(!dead.is_null());
+            DestroyWindow(dead);
+            assert!(
+                toggle_for_test(dead, chrome),
+                "a failed move must roll back to the expanded state"
+            );
+            assert!(
+                !toggle_for_test(window, chrome),
+                "the live window still toggles back afterwards"
+            );
+            DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn install_failure_leaves_no_subclass() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        // SAFETY: fixture window is live; the failure seam only forces the
+        // button-creation failure branch inside install.
+        unsafe {
+            let window = fixture_window();
+            assert!(!window.is_null());
+            let original_style = GetWindowLongW(window, GWL_STYLE);
+            arm_button_failure_for_test(window);
+            assert!(
+                install(window, true, true).is_err(),
+                "forced button failure must fail the install"
+            );
+            let marker: Vec<u16> = "HiyoDynaChromeInstalled\0".encode_utf16().collect();
+            assert!(
+                GetPropW(window, marker.as_ptr()).is_null(),
+                "a failed install must leave no chrome marker (hence no subclass) behind"
+            );
+            assert_eq!(
+                GetWindowLongW(window, GWL_STYLE),
+                original_style,
+                "a failed install must restore the original styles"
+            );
+            assert!(
+                GetDlgItem(window, CLOSE).is_null(),
+                "a failed install must destroy buttons it created"
+            );
+            install(window, true, true).unwrap();
+            assert!(
+                install(window, true, true).is_err(),
+                "double-install must be rejected while chrome is present"
+            );
+            DestroyWindow(window);
+        }
     }
 }

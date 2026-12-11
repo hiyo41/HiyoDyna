@@ -8,6 +8,8 @@ use windows_sys::Win32::Foundation::{HWND, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{HBITMAP, HDC, HGDIOBJ};
 
 /// A persistent, top-down BGRA DIB selected into its own memory DC.
+/// The DC/bitmap handles belong to the creating UI thread; the surface
+/// is `!Send` so it cannot migrate to a thread that would invalidate them.
 pub(crate) struct WindowSurface {
     dc: HDC,
     bitmap: HBITMAP,
@@ -15,6 +17,7 @@ pub(crate) struct WindowSurface {
     pixels: *mut u8,
     size: (u32, u32),
     len: usize,
+    _not_send: std::marker::PhantomData<*mut ()>,
     #[cfg(test)]
     pub(crate) presents: usize,
 }
@@ -34,6 +37,7 @@ impl WindowSurface {
             pixels: std::ptr::null_mut(),
             size: (0, 0),
             len: 0,
+            _not_send: std::marker::PhantomData,
             #[cfg(test)]
             presents: 0,
         })
@@ -175,11 +179,15 @@ enum FrameSource {
     Window(usize),
 }
 
+/// Drives frame wakeups for one window from its UI thread. The scroll
+/// counter it maintains is thread-local, so the pump is `!Send`: moving
+/// it would decrement the wrong thread's counter.
 pub(crate) struct FramePump {
     wakeup: Box<FrameWakeup>,
     source: Option<FrameSource>,
     last_draw: Option<Instant>,
     scrolling: bool,
+    _not_send: std::marker::PhantomData<*mut ()>,
 }
 
 unsafe extern "system" fn frame_callback(_: u32, _: u32, user: usize, _: usize, _: usize) {
@@ -215,6 +223,7 @@ impl FramePump {
             source: None,
             last_draw: None,
             scrolling: false,
+            _not_send: std::marker::PhantomData,
         }
     }
 
@@ -460,9 +469,15 @@ pub(crate) unsafe fn style_window(hwnd: windows_sys::Win32::Foundation::HWND) {
     // SAFETY: hwnd is the caller's live utility window; style get/set failures are tolerated by
     // design (see fn).
     unsafe {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        SetLastError(0);
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_COMPOSITED as isize));
+        // A zero style with an error set means the read failed; writing
+        // back would silently clear every extended style.
+        if style != 0 || GetLastError() == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_COMPOSITED as isize));
+        }
         let dark = 1_i32;
         let dark_result = DwmSetWindowAttribute(
             hwnd,
@@ -480,8 +495,9 @@ pub(crate) unsafe fn style_window(hwnd: windows_sys::Win32::Foundation::HWND) {
 }
 
 /// Apply group opacity after composing overlapping rounded fills.
+/// The first shape bounds the group; an empty group paints nothing.
 fn composite_rects(c: &mut Canvas<'_>, shapes: &[(Rect, f32, [u8; 3])]) {
-    if c.opacity <= 0.0 {
+    if shapes.is_empty() || c.opacity <= 0.0 {
         return;
     }
     if c.opacity >= 1.0 {
@@ -894,8 +910,12 @@ pub(crate) unsafe extern "system" fn hover_proc(
             if track.dwFlags & TME_LEAVE == 0 {
                 track.dwFlags = TME_LEAVE;
                 track.hwndTrack = hwnd;
-                TrackMouseEvent(&mut track);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                // Only repaint on entry when leave tracking actually
+                // armed; a persistent failure must not invalidate (and
+                // repaint) on every mouse move.
+                if TrackMouseEvent(&mut track) != 0 {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
             }
         } else if message == WM_MOUSELEAVE {
             InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -981,6 +1001,17 @@ pub(crate) unsafe fn blit(
     size: (u32, u32),
 ) {
     use windows_sys::Win32::Graphics::Gdi::*;
+    let expected = (size.0 as usize)
+        .checked_mul(size.1 as usize)
+        .and_then(|n| n.checked_mul(4));
+    debug_assert_eq!(
+        expected,
+        Some(pixels.len()),
+        "blit pixels must fill size.0*size.1*4 exactly"
+    );
+    if expected != Some(pixels.len()) || size.0 > i32::MAX as u32 || size.1 > i32::MAX as u32 {
+        return;
+    }
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -1020,7 +1051,9 @@ mod notices {
     use crate::i18n::tr;
     use std::cell::{Cell, RefCell};
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
@@ -1230,7 +1263,11 @@ mod notices {
                     let dc = wparam as HDC;
                     SetTextColor(dc, crate::theme::colorref(crate::theme::TEXT));
                     SetBkColor(dc, crate::theme::colorref(BACKGROUND));
-                    (*ptr).brush as isize
+                    if (*ptr).brush.is_null() {
+                        GetStockObject(NULL_BRUSH) as isize
+                    } else {
+                        (*ptr).brush as isize
+                    }
                 }
                 WM_PAINT => {
                     let mut ps = PAINTSTRUCT::default();
@@ -1238,7 +1275,7 @@ mod notices {
                     let mut rect = RECT::default();
                     GetClientRect(hwnd, &mut rect);
                     let size = (rect.right.max(0) as u32, rect.bottom.max(0) as u32);
-                    let mut pixels = vec![0; (size.0 * size.1 * 4) as usize];
+                    let mut pixels = vec![0; (size.0 as usize) * (size.1 as usize) * 4];
                     {
                         let mut painter = (*ptr).painter.borrow_mut();
                         let mut c = Canvas::new(&mut pixels, size, &mut painter);
@@ -1256,14 +1293,14 @@ mod notices {
                     EndPaint(hwnd, &ps);
                     0
                 }
-                WM_DRAWITEM => {
+                WM_DRAWITEM if lparam != 0 => {
                     let item = &*(lparam as *const DRAWITEMSTRUCT);
                     let size = (
-                        (item.rcItem.right - item.rcItem.left).max(0) as u32,
-                        (item.rcItem.bottom - item.rcItem.top).max(0) as u32,
+                        item.rcItem.right.saturating_sub(item.rcItem.left).max(0) as u32,
+                        item.rcItem.bottom.saturating_sub(item.rcItem.top).max(0) as u32,
                     );
                     let hovered = pointer_inside(item.hwndItem);
-                    let mut pixels = vec![0; (size.0 * size.1 * 4) as usize];
+                    let mut pixels = vec![0; (size.0 as usize) * (size.1 as usize) * 4];
                     {
                         let mut painter = (*ptr).painter.borrow_mut();
                         let mut c = Canvas::new(&mut pixels, size, &mut painter);
@@ -1292,15 +1329,23 @@ mod notices {
                         *(*ptr).painter.borrow_mut() = painter;
                     }
                     set_font(hwnd);
+                    if lparam == 0 {
+                        return 0;
+                    }
                     let rect = *(lparam as *const RECT);
                     let mut monitor = MONITORINFO {
                         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                         ..Default::default()
                     };
-                    GetMonitorInfoW(
+                    if GetMonitorInfoW(
                         MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST),
                         &mut monitor,
-                    );
+                    ) == 0
+                    {
+                        // No work area known: clamp against the requested
+                        // rect itself instead of a zeroed rcWork.
+                        monitor.rcWork = rect;
+                    }
                     let width = (rect.right - rect.left)
                         .min(monitor.rcWork.right - monitor.rcWork.left)
                         .max(1);
@@ -1365,13 +1410,18 @@ mod notices {
         unsafe {
             let instance = GetModuleHandleW(null());
             let class = wide("HiyoDynaNotice");
-            RegisterClassW(&WNDCLASSW {
+            if RegisterClassW(&WNDCLASSW {
                 lpfnWndProc: Some(proc),
                 hInstance: instance,
                 lpszClassName: class.as_ptr(),
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
                 ..Default::default()
-            });
+            }) == 0
+                && GetLastError() != ERROR_CLASS_ALREADY_EXISTS
+            {
+                eprintln!("{title}: could not register the notice window class");
+                return;
+            }
             let hwnd = CreateWindowExW(
                 WS_EX_CONTROLPARENT | WS_EX_TOOLWINDOW,
                 class.as_ptr(),
@@ -1395,18 +1445,20 @@ mod notices {
                 DestroyWindow(hwnd);
                 return;
             };
-            SetWindowLongPtrW(
-                hwnd,
-                GWLP_USERDATA,
-                Box::into_raw(Box::new(Notice {
-                    title: title.into(),
-                    message: copy,
-                    painter: RefCell::new(painter),
-                    accent: Cell::new(crate::settings::Settings::load().accent_bgra()),
-                    font: Cell::new(null_mut()),
-                    brush: CreateSolidBrush(crate::theme::colorref(BACKGROUND)),
-                })) as isize,
-            );
+            let notice = Box::into_raw(Box::new(Notice {
+                title: title.into(),
+                message: copy,
+                painter: RefCell::new(painter),
+                accent: Cell::new(crate::settings::Settings::load().accent_bgra()),
+                font: Cell::new(null_mut()),
+                brush: CreateSolidBrush(crate::theme::colorref(BACKGROUND)),
+            }));
+            SetLastError(0);
+            if SetWindowLongPtrW(hwnd, GWLP_USERDATA, notice as isize) == 0 && GetLastError() != 0 {
+                drop(Box::from_raw(notice));
+                DestroyWindow(hwnd);
+                return;
+            }
             if crate::window_chrome::install(hwnd, false, false).is_err() {
                 DestroyWindow(hwnd);
                 return;
