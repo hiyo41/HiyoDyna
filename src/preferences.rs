@@ -321,7 +321,9 @@ unsafe extern "system" fn button_proc(
                 0
             }
             WM_PRINTCLIENT => {
-                draw_button(hwnd, wparam as HDC);
+                if wparam != 0 {
+                    draw_button(hwnd, wparam as HDC);
+                }
                 0
             }
             WM_ERASEBKGND => 1,
@@ -489,6 +491,40 @@ struct ButtonRaster {
     pixels: std::sync::Arc<[u8]>,
 }
 
+/// Next index in the Tab order, or `None` when the order is empty (every
+/// control failed to create or is disabled): the caller then leaves Tab
+/// unhandled instead of dividing by zero.
+fn next_tab_index(len: usize, current: Option<usize>, reverse: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match (current, reverse) {
+        (Some(i), true) => (i + len - 1) % len,
+        (Some(i), false) => (i + 1) % len,
+        (None, true) => len - 1,
+        (None, false) => 0,
+    })
+}
+
+/// Maps a WM_COMMAND id to a controls index. Footer ids (1-3) and every
+/// other id below 100 must never reach the controls table.
+fn control_index_for_id(id: usize, len: usize) -> Option<usize> {
+    if id < 100 {
+        return None;
+    }
+    let index = id - 100;
+    (index < len).then_some(index)
+}
+
+/// Clamped pixel extent of a draw rect: saturating subtraction plus an
+/// 8192 cap, so a crafted WM_DRAWITEM cannot force a huge allocation.
+fn raster_extent(rc: &RECT) -> (u32, u32) {
+    (
+        rc.right.saturating_sub(rc.left).clamp(0, 8192) as u32,
+        rc.bottom.saturating_sub(rc.top).clamp(0, 8192) as u32,
+    )
+}
+
 fn button_raster(state: &mut State, item: &DRAWITEMSTRUCT, enabled: bool) -> std::sync::Arc<[u8]> {
     // Only real setting controls live at CtlID >= 100; the footer buttons use
     // low ids and must not borrow the first control's flags.
@@ -514,10 +550,7 @@ fn button_raster(state: &mut State, item: &DRAWITEMSTRUCT, enabled: bool) -> std
     };
     let key = ButtonRasterKey {
         id: item.CtlID,
-        size: (
-            (item.rcItem.right - item.rcItem.left).max(0) as u32,
-            (item.rcItem.bottom - item.rcItem.top).max(0) as u32,
-        ),
+        size: raster_extent(&item.rcItem),
         scale: state.scale.to_bits(),
         text_scale: SettingsLayout::new(state.width, state.height)
             .text_scale()
@@ -1351,7 +1384,16 @@ pub(crate) fn show(
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             ..Default::default()
         };
-        RegisterClassW(&class);
+        if RegisterClassW(&class) == 0 {
+            let error = std::io::Error::last_os_error();
+            // ERROR_CLASS_ALREADY_EXISTS (1410): a previous popup's class is
+            // still registered; creation below reuses it.
+            if error.raw_os_error() != Some(1410) {
+                return Err(format!(
+                    "Could not register the settings window class: {error}"
+                ));
+            }
+        }
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT,
             class_name.as_ptr(),
@@ -1367,8 +1409,9 @@ pub(crate) fn show(
             null(),
         );
         if hwnd.is_null() {
+            let error = std::io::Error::last_os_error();
             UnregisterClassW(class_name.as_ptr(), instance);
-            return Err("Could not create settings window".into());
+            return Err(format!("Could not create settings window: {error}"));
         }
         // Creating on the cursor's monitor establishes this window's effective DPI,
         // independently of the owner's monitor in our per-monitor-aware process.
@@ -1384,6 +1427,7 @@ pub(crate) fn show(
         };
         let Some(surface) = WindowSurface::new() else {
             DestroyWindow(hwnd);
+            UnregisterClassW(class_name.as_ptr(), instance);
             return Err("Could not create Settings surface".into());
         };
         let popup = Box::new(Popup {
@@ -1419,10 +1463,17 @@ pub(crate) fn show(
         });
         let ptr = Box::into_raw(popup);
         let state = &(*ptr).state;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        if SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize) == 0 {
+            let error = std::io::Error::last_os_error();
+            drop(Box::from_raw(ptr));
+            DestroyWindow(hwnd);
+            UnregisterClassW(class_name.as_ptr(), instance);
+            return Err(format!("Could not attach settings state: {error}"));
+        }
         WINDOW.with(|window| window.set(hwnd));
         if let Err(error) = crate::window_chrome::install(hwnd, true, true) {
             DestroyWindow(hwnd);
+            UnregisterClassW(class_name.as_ptr(), instance);
             return Err(error);
         }
         let buttons: Vec<_> = state
@@ -1464,10 +1515,21 @@ pub(crate) fn show(
                 instance,
                 null(),
             );
+            if button.is_null() {
+                let error = std::io::Error::last_os_error();
+                DestroyWindow(hwnd);
+                UnregisterClassW(class_name.as_ptr(), instance);
+                return Err(format!("Could not create settings control: {error}"));
+            }
             state.borrow_mut().controls[i].hwnd = button;
-            if !status {
-                SetWindowSubclass(button, Some(button_proc), 1, 0);
-                SetWindowSubclass(button, Some(crate::native_ui::hover_proc), 2, 0);
+            if !status
+                && (SetWindowSubclass(button, Some(button_proc), 1, 0) == 0
+                    || SetWindowSubclass(button, Some(crate::native_ui::hover_proc), 2, 0) == 0)
+            {
+                eprintln!(
+                    "HiyoDyna could not subclass a settings button: {}",
+                    std::io::Error::last_os_error()
+                );
             }
             if choice {
                 SendMessageW(button, BM_SETCHECK, usize::from(selected), 0);
@@ -1488,8 +1550,20 @@ pub(crate) fn show(
                 instance,
                 null(),
             );
-            SetWindowSubclass(button, Some(button_proc), 1, 0);
-            SetWindowSubclass(button, Some(crate::native_ui::hover_proc), 2, 0);
+            if button.is_null() {
+                let error = std::io::Error::last_os_error();
+                DestroyWindow(hwnd);
+                UnregisterClassW(class_name.as_ptr(), instance);
+                return Err(format!("Could not create settings control: {error}"));
+            }
+            if SetWindowSubclass(button, Some(button_proc), 1, 0) == 0
+                || SetWindowSubclass(button, Some(crate::native_ui::hover_proc), 2, 0) == 0
+            {
+                eprintln!(
+                    "HiyoDyna could not subclass a settings button: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
         }
         install_navigation(hwnd);
         if let Err(error) = initial_layout(hwnd, state, anchor) {
@@ -1502,7 +1576,12 @@ pub(crate) fn show(
         crate::window_chrome::maximize(hwnd);
         refresh_local(hwnd, state);
         ShowWindow(hwnd, SW_SHOW);
-        SetTimer(hwnd, UPDATE_POLL, 100, None);
+        if SetTimer(hwnd, UPDATE_POLL, 100, None) == 0 {
+            eprintln!(
+                "HiyoDyna settings update poll: {}",
+                std::io::Error::last_os_error()
+            );
+        }
         SetForegroundWindow(hwnd);
         SetFocus(GetDlgItem(hwnd, crate::window_chrome::CLOSE));
         Ok(())
@@ -1713,8 +1792,21 @@ unsafe fn install_navigation(hwnd: HWND) {
                 GetModuleHandleW(null()),
                 null(),
             );
-            SetWindowSubclass(button, Some(button_proc), 1, 0);
-            SetWindowSubclass(button, Some(crate::native_ui::hover_proc), 2, 0);
+            if button.is_null() {
+                eprintln!(
+                    "HiyoDyna could not create a navigation button: {}",
+                    std::io::Error::last_os_error()
+                );
+                continue;
+            }
+            if SetWindowSubclass(button, Some(button_proc), 1, 0) == 0
+                || SetWindowSubclass(button, Some(crate::native_ui::hover_proc), 2, 0) == 0
+            {
+                eprintln!(
+                    "HiyoDyna could not subclass a navigation button: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
         }
     }
 }
@@ -1842,11 +1934,10 @@ pub(crate) fn translate_message(message: &MSG) -> bool {
                         != 0
             });
             let current = order.iter().position(|c| *c == GetFocus());
-            let next = match (current, GetKeyState(VK_SHIFT as i32) < 0) {
-                (Some(i), true) => (i + order.len() - 1) % order.len(),
-                (Some(i), false) => (i + 1) % order.len(),
-                (None, true) => order.len() - 1,
-                (None, false) => 0,
+            let next = match next_tab_index(order.len(), current, GetKeyState(VK_SHIFT as i32) < 0)
+            {
+                Some(next) => next,
+                None => return false,
             };
             let index = state
                 .borrow()
@@ -2061,7 +2152,11 @@ unsafe fn position_in_work_area(hwnd: HWND, rect: RECT, work: RECT, dpi: u32) {
     // SAFETY: userdata is the heap Popup attached in show() and cleared in WM_NCDESTROY before the
     // box is freed; accessed only on the creating UI thread.
     unsafe {
-        let popup = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Popup);
+        let popup_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Popup;
+        if popup_ptr.is_null() {
+            return;
+        }
+        let popup = &*popup_ptr;
         // SetWindowPos asks for tracking limits synchronously, possibly before
         // the HWND has adopted the destination monitor's DPI or location.
         let previous = popup.placement.replace(Some((work, dpi)));
@@ -2279,8 +2374,9 @@ unsafe fn position_controls(hwnd: HWND, state: &RefCell<State>) {
                     // scratch region and transfer a copy only when clipping changes.
                     SetRectRgn(region, 0, clip_top, width, clip_bottom);
                     let owned = CreateRectRgn(0, 0, 0, 0);
-                    CombineRgn(owned, region, null_mut(), RGN_COPY);
-                    if SetWindowRgn(button, owned, 0) == 0 {
+                    if CombineRgn(owned, region, null_mut(), RGN_COPY) == 0
+                        || SetWindowRgn(button, owned, 0) == 0
+                    {
                         DeleteObject(owned);
                     } else {
                         entry.clip = clip;
@@ -2374,7 +2470,9 @@ unsafe extern "system" fn proc(
                         )
                     })
                 });
-                if let Some((work, dpi)) = destination {
+                if let Some((work, dpi)) = destination
+                    && lparam != 0
+                {
                     (*(lparam as *mut MINMAXINFO)).ptMinTrackSize = tracking_minimum(dpi, work);
                 }
                 0
@@ -2454,11 +2552,8 @@ unsafe extern "system" fn proc(
                     DestroyWindow(hwnd);
                     return 0;
                 }
-                let action = state
-                    .borrow()
-                    .controls
-                    .get(id.saturating_sub(100))
-                    .and_then(|c| c.action);
+                let action = control_index_for_id(id, state.borrow().controls.len())
+                    .and_then(|index| state.borrow().controls.get(index).and_then(|c| c.action));
                 if let Some(action) = action {
                     let mut send = None;
                     let mut open = None;
@@ -2494,7 +2589,7 @@ unsafe extern "system" fn proc(
                     }
                     refresh_local(hwnd, state);
                     if let Some(url) = open {
-                        windows_sys::Win32::UI::Shell::ShellExecuteW(
+                        let executed = windows_sys::Win32::UI::Shell::ShellExecuteW(
                             hwnd,
                             wide("open").as_ptr(),
                             wide(&url).as_ptr(),
@@ -2502,10 +2597,19 @@ unsafe extern "system" fn proc(
                             null(),
                             SW_SHOWNORMAL,
                         );
+                        if executed as usize <= 32 {
+                            eprintln!(
+                                "HiyoDyna could not open the release page: {}",
+                                std::io::Error::last_os_error()
+                            );
+                        }
                     }
                     if let Some(command) = send {
                         COMMANDS.with(|commands| commands.borrow_mut().push(command));
-                        PostMessageW((*ptr).owner, MESSAGE, 0, 0);
+                        if PostMessageW((*ptr).owner, MESSAGE, 0, 0) == 0 {
+                            state.borrow_mut().shortcut.feedback = "This shortcut is unavailable. Your previous shortcut is unchanged.";
+                            refresh_local(hwnd, state);
+                        }
                     }
                     return 0;
                 }
@@ -2513,11 +2617,8 @@ unsafe extern "system" fn proc(
                     1 => Some(TrayCommand::About),
                     2 => Some(TrayCommand::Restart),
                     3 => Some(TrayCommand::Exit),
-                    _ => state
-                        .borrow()
-                        .controls
-                        .get(id.saturating_sub(100))
-                        .map(|c| c.command),
+                    _ => control_index_for_id(id, state.borrow().controls.len())
+                        .and_then(|index| state.borrow().controls.get(index).map(|c| c.command)),
                 };
                 if let Some(command) = command {
                     if command == TrayCommand::About {
@@ -2545,7 +2646,12 @@ unsafe extern "system" fn proc(
                         InvalidateRect(hwnd, null(), 0);
                     } else {
                         COMMANDS.with(|commands| commands.borrow_mut().push(command));
-                        PostMessageW((*ptr).owner, MESSAGE, 0, 0);
+                        if PostMessageW((*ptr).owner, MESSAGE, 0, 0) == 0 {
+                            eprintln!(
+                                "HiyoDyna could not notify the island window: {}",
+                                std::io::Error::last_os_error()
+                            );
+                        }
                     }
                 }
                 0
@@ -2706,13 +2812,11 @@ unsafe extern "system" fn proc(
                 0
             }
             WM_DRAWITEM => {
+                if lparam == 0 {
+                    return 0;
+                }
                 let item = &*(lparam as *const DRAWITEMSTRUCT);
-                // A negative extent would wrap to a huge allocation; the
-                // notice window's twin handler already clamps the same value.
-                let size = (
-                    (item.rcItem.right - item.rcItem.left).max(0) as u32,
-                    (item.rcItem.bottom - item.rcItem.top).max(0) as u32,
-                );
+                let size = raster_extent(&item.rcItem);
                 let enabled =
                     windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(item.hwndItem)
                         != 0;
@@ -5936,6 +6040,47 @@ pub(crate) mod tests {
             700,
         );
         assert_eq!((p.x, p.y), (-360, 340));
+    }
+
+    #[test]
+    fn tab_with_empty_order_returns_unhandled() {
+        assert_eq!(super::next_tab_index(0, None, false), None);
+        assert_eq!(super::next_tab_index(0, None, true), None);
+        assert_eq!(super::next_tab_index(0, Some(0), false), None);
+        assert_eq!(super::next_tab_index(3, None, false), Some(0));
+        assert_eq!(super::next_tab_index(3, None, true), Some(2));
+        assert_eq!(super::next_tab_index(3, Some(2), false), Some(0));
+        assert_eq!(super::next_tab_index(3, Some(0), true), Some(2));
+    }
+
+    #[test]
+    fn footer_ids_do_not_reach_controls_lookup() {
+        assert_eq!(super::control_index_for_id(0, 5), None);
+        assert_eq!(super::control_index_for_id(1, 5), None);
+        assert_eq!(super::control_index_for_id(2, 5), None);
+        assert_eq!(super::control_index_for_id(3, 5), None);
+        assert_eq!(super::control_index_for_id(99, 5), None);
+        assert_eq!(super::control_index_for_id(100, 5), Some(0));
+        assert_eq!(super::control_index_for_id(104, 5), Some(4));
+        assert_eq!(super::control_index_for_id(105, 5), None);
+    }
+
+    #[test]
+    fn raster_extent_is_clamped() {
+        let hostile = RECT {
+            left: i32::MIN,
+            right: i32::MAX,
+            top: -5,
+            bottom: 5,
+        };
+        assert_eq!(super::raster_extent(&hostile), (8192, 10));
+        let normal = RECT {
+            left: 10,
+            right: 110,
+            top: 20,
+            bottom: 70,
+        };
+        assert_eq!(super::raster_extent(&normal), (100, 50));
     }
 
     #[test]
