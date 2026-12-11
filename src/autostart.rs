@@ -32,7 +32,14 @@ pub(crate) fn is_enabled() -> bool {
     let Some(target) = autostart_target() else {
         return false;
     };
-    read_value().is_some_and(|value| matches_target(&value, &target))
+    match read_value() {
+        Ok(Some(value)) => matches_target(&value, &target),
+        Ok(None) => false,
+        Err(error) => {
+            eprintln!("HiyoDyna could not read autostart state: {error}");
+            false
+        }
+    }
 }
 
 pub(crate) fn set_enabled(enabled: bool) -> Result<(), String> {
@@ -45,7 +52,16 @@ pub(crate) fn set_enabled(enabled: bool) -> Result<(), String> {
 }
 
 pub(crate) fn toggle() -> Result<bool, String> {
-    let enabled = !is_enabled();
+    // A failed read must not be treated as "disabled": overwriting the
+    // value would silently clobber an existing autostart entry.
+    let enabled = match read_value() {
+        Ok(Some(value)) => {
+            let target = autostart_target().ok_or("Could not resolve the HiyoDyna executable")?;
+            !matches_target(&value, &target)
+        }
+        Ok(None) => true,
+        Err(error) => return Err(error),
+    };
     set_enabled(enabled)?;
     Ok(enabled)
 }
@@ -73,7 +89,15 @@ fn format_value(target: &Path) -> String {
     format!("\"{}\"", target.display())
 }
 
-fn read_value() -> Option<String> {
+/// Word count for the `ERROR_MORE_DATA` retry buffer, capped so a
+/// corrupt or hostile registry value cannot force a multi-gigabyte
+/// allocation on every autostart check.
+fn retry_buffer_words(size_bytes: u32) -> Option<usize> {
+    let needed = size_bytes as usize / 2 + 1;
+    (needed <= 64 * 1024 + 1).then_some(needed)
+}
+
+fn read_value() -> Result<Option<String>, String> {
     let subkey = wide(RUN_KEY);
     let name = wide(VALUE_NAME);
     let mut buffer: Box<[u16]> = vec![0; 1024].into_boxed_slice();
@@ -93,8 +117,13 @@ fn read_value() -> Option<String> {
     if status == ERROR_MORE_DATA {
         // The existing value is longer than the default buffer (a long
         // install path); retry with the size the registry reported instead of
-        // reporting autostart as off.
-        let needed = size as usize / 2 + 1;
+        // reporting autostart as off. The reported size is capped: it is
+        // attacker/corruption-controlled input to an allocation.
+        let Some(needed) = retry_buffer_words(size) else {
+            return Err(format!(
+                "autostart value is unexpectedly large ({size} bytes)"
+            ));
+        };
         buffer = vec![0; needed].into_boxed_slice();
         size = (buffer.len() * 2) as u32;
         // SAFETY: The pointers are valid for the duration of the call and the buffer is writable.
@@ -110,15 +139,18 @@ fn read_value() -> Option<String> {
             )
         };
     }
-    if status != ERROR_SUCCESS {
-        return None;
+    match status {
+        ERROR_SUCCESS => {
+            let characters = (size as usize / 2).min(buffer.len());
+            let end = buffer[..characters]
+                .iter()
+                .position(|&value| value == 0)
+                .unwrap_or(characters);
+            Ok(Some(String::from_utf16_lossy(&buffer[..end])))
+        }
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        other => Err(format!("RegGetValueW failed (Windows error {other})")),
     }
-    let characters = (size as usize / 2).min(buffer.len());
-    let end = buffer[..characters]
-        .iter()
-        .position(|&value| value == 0)
-        .unwrap_or(characters);
-    Some(String::from_utf16_lossy(&buffer[..end]))
 }
 
 fn write_value(value: &str) -> Result<(), String> {
@@ -164,7 +196,7 @@ fn wide(text: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{choose_target, format_value, matches_target, normalize_path};
+    use super::{choose_target, format_value, matches_target, normalize_path, retry_buffer_words};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -210,6 +242,14 @@ mod tests {
         }
         let portable = Path::new(r"C:\Portable\target\custom-folder\release\HiyoDyna.exe");
         assert_eq!(choose_target(Some(installed), portable), portable);
+    }
+
+    #[test]
+    fn retry_buffer_words_caps_oversized_registry_value() {
+        assert_eq!(retry_buffer_words(2048), Some(1025));
+        assert_eq!(retry_buffer_words(2 * 65536), Some(65537));
+        assert_eq!(retry_buffer_words(2 * 65537), None);
+        assert_eq!(retry_buffer_words(u32::MAX), None);
     }
 
     #[test]

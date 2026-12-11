@@ -21,15 +21,20 @@ pub(crate) fn radius(width: f32, height: f32) -> f32 {
         .radius
         .min(width * 0.5)
         .min(height * 0.5)
+        .max(0.0)
 }
 
 pub(crate) fn fit_rect(rect: RECT, work: RECT) -> RECT {
-    let width = (rect.right - rect.left)
+    let width = rect
+        .right
+        .saturating_sub(rect.left)
         .max(1)
-        .min((work.right - work.left).max(1));
-    let height = (rect.bottom - rect.top)
+        .min(work.right.saturating_sub(work.left).max(1));
+    let height = rect
+        .bottom
+        .saturating_sub(rect.top)
         .max(1)
-        .min((work.bottom - work.top).max(1));
+        .min(work.bottom.saturating_sub(work.top).max(1));
     let left = rect
         .left
         .clamp(work.left, (work.right - width).max(work.left));
@@ -39,26 +44,29 @@ pub(crate) fn fit_rect(rect: RECT, work: RECT) -> RECT {
     RECT {
         left,
         top,
-        right: left + width,
-        bottom: top + height,
+        right: left.saturating_add(width),
+        bottom: top.saturating_add(height),
     }
 }
 
 pub(crate) fn adjacent_rect(body: RECT, work: RECT, size: (i32, i32), gap: i32) -> RECT {
-    let left = body.left + (body.right - body.left - size.0) / 2;
-    let top = if body.bottom + gap + size.1 <= work.bottom {
-        body.bottom + gap
-    } else if body.top - gap - size.1 >= work.top {
-        body.top - gap - size.1
+    let left = body
+        .left
+        .saturating_add(body.right.saturating_sub(body.left).saturating_sub(size.0) / 2);
+    let below = body.bottom.saturating_add(gap);
+    let top = if below.saturating_add(size.1) <= work.bottom {
+        below
+    } else if body.top.saturating_sub(gap).saturating_sub(size.1) >= work.top {
+        body.top.saturating_sub(gap).saturating_sub(size.1)
     } else {
-        body.bottom + gap
+        below
     };
     fit_rect(
         RECT {
             left,
             top,
-            right: left + size.0,
-            bottom: top + size.1,
+            right: left.saturating_add(size.0),
+            bottom: top.saturating_add(size.1),
         },
         work,
     )
@@ -89,15 +97,31 @@ pub(crate) unsafe fn place(hwnd: HWND, owner: HWND, size: (f32, f32)) {
     unsafe {
         let mut body = RECT::default();
         if !owner.is_null() && IsWindow(owner) != 0 {
-            GetWindowRect(owner, &mut body);
-            if let Some((known, bounds)) = BODY.with(Cell::get)
+            if GetWindowRect(owner, &mut body) == 0 {
+                eprintln!(
+                    "HiyoDyna could not read the owner window rect; using the cursor position"
+                );
+                let mut point = windows_sys::Win32::Foundation::POINT::default();
+                GetCursorPos(&mut point);
+                body = RECT {
+                    left: point.x,
+                    top: point.y,
+                    right: point.x,
+                    bottom: point.y,
+                };
+            } else if let Some((known, bounds)) = BODY.with(Cell::get)
                 && known == owner
             {
                 body = bounds;
             }
         } else {
+            // A dead cached owner must not resurrect its bounds if the
+            // handle value is later reused by another window.
+            BODY.with(|cached| cached.set(None));
             let mut point = windows_sys::Win32::Foundation::POINT::default();
-            GetCursorPos(&mut point);
+            if GetCursorPos(&mut point) == 0 {
+                eprintln!("HiyoDyna could not read the cursor position for placement");
+            }
             body = RECT {
                 left: point.x,
                 top: point.y,

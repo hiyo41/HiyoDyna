@@ -81,24 +81,29 @@ struct HotkeyGuard {
     shortcut: crate::hotkey::Shortcut,
 }
 impl HotkeyGuard {
-    /// Registers `shortcut`. NOTE: when `registration` short-circuits because
-    /// `current` already owns the requested binding, the returned guard owns no
-    /// OS registration; assigning it over `current` would unregister the live
-    /// binding. Callers must check `shortcut` equality first.
+    /// Registers `shortcut`. Returns `None` when the binding needs no new
+    /// OS registration (`Registration::Existing` — the live binding stays
+    /// owned by `current`, and a guard created for it would unregister
+    /// that binding on drop), is invalid, or registration fails.
     fn register(
         hwnd: HWND,
         shortcut: crate::hotkey::Shortcut,
         current: Option<&Self>,
     ) -> Option<Self> {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey};
-        let (id, shortcut) = crate::hotkey::registration(
+        let (id, shortcut) = match crate::hotkey::registration(
             current.map(|c| (c.id, c.shortcut)),
             shortcut,
             // SAFETY: hwnd is the live island window; id/key come from the registered shortcut.
             |id, key| unsafe {
                 RegisterHotKey(hwnd, id, key.modifiers | MOD_NOREPEAT, key.key) != 0
             },
-        )?;
+        ) {
+            crate::hotkey::Registration::Created(pair) => pair,
+            crate::hotkey::Registration::Existing(_)
+            | crate::hotkey::Registration::Invalid
+            | crate::hotkey::Registration::RegisterFailed => return None,
+        };
         Some(Self { hwnd, id, shortcut })
     }
 }

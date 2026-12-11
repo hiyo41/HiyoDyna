@@ -77,23 +77,40 @@ impl Shortcut {
     }
 }
 
+/// Outcome of [`registration`]. `Existing` is distinct from `Created`
+/// because a caller that stores the result in a drop-guarded
+/// registration must not unregister a binding it does not own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Registration {
+    Existing((i32, Shortcut)),
+    Created((i32, Shortcut)),
+    Invalid,
+    RegisterFailed,
+}
+
 pub(crate) fn registration(
     current: Option<(i32, Shortcut)>,
     requested: Shortcut,
     mut register: impl FnMut(i32, Shortcut) -> bool,
-) -> Option<(i32, Shortcut)> {
+) -> Registration {
     if !requested.is_valid() {
-        return None;
+        return Registration::Invalid;
     }
-    if current.is_some_and(|(_, shortcut)| shortcut == requested) {
-        return current;
+    if let Some(existing @ (_, shortcut)) = current
+        && shortcut == requested
+    {
+        return Registration::Existing(existing);
     }
     let id = if current.is_some_and(|(id, _)| id == 73) {
         74
     } else {
         73
     };
-    register(id, requested).then_some((id, requested))
+    if register(id, requested) {
+        Registration::Created((id, requested))
+    } else {
+        Registration::RegisterFailed
+    }
 }
 
 #[cfg(test)]
@@ -125,22 +142,36 @@ mod tests {
         };
         let mut current = old;
         let failed = registration(current, requested, |_, _| false);
-        if let Some(next) = failed {
+        assert!(matches!(failed, super::Registration::RegisterFailed));
+        if let super::Registration::Created(next) = failed {
             current = Some(next);
         }
         assert_eq!(current, old);
-        let next = registration(current, requested, |id, key| {
+        let next = match registration(current, requested, |id, key| {
             assert_eq!(id, 74);
             assert_eq!(key, requested);
             true
-        })
-        .unwrap();
+        }) {
+            super::Registration::Created(pair) => pair,
+            other => panic!("expected Created, got {other:?}"),
+        };
         assert_eq!(next, (74, requested));
         assert_eq!(
             registration(Some(next), requested, |_, _| panic!(
                 "unchanged bindings need no re-registration"
             )),
-            Some(next)
+            super::Registration::Existing(next)
+        );
+        assert_eq!(
+            registration(
+                None,
+                Shortcut {
+                    modifiers: 0,
+                    key: 0
+                },
+                |_, _| true
+            ),
+            super::Registration::Invalid
         );
     }
 }

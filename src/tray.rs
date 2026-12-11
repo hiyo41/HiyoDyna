@@ -58,23 +58,30 @@ impl Tray {
         data.uID = 1;
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         data.uCallbackMessage = TRAY_CALLBACK_MESSAGE;
-        data.hIcon = icon.handle();
+        // SAFETY: handle() only reads the icon owned by `icon`, which lives in the Tray on success.
+        data.hIcon = unsafe { icon.handle() };
         let tip: Vec<u16> = "HiyoDyna".encode_utf16().chain(Some(0)).collect();
         data.szTip[..tip.len()].copy_from_slice(&tip);
         // SAFETY: data is fully initialized above (cbSize, hwnd, icon, tip) for the synchronous call.
         if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
-            return Err("Shell_NotifyIconW(NIM_ADD) failed".into());
+            let error = std::io::Error::last_os_error();
+            return Err(format!("Shell_NotifyIconW(NIM_ADD) failed: {error}"));
         }
         Ok(Self { data, _icon: icon })
     }
     pub fn set_accent(&mut self, accent: AccentPreset) {
-        if let Some(icon) = TrayIcon::create(32, accent.bgra()) {
-            self.data.hIcon = icon.handle();
-            self._icon = icon;
+        let Some(icon) = TrayIcon::create(32, accent.bgra()) else {
+            return;
+        };
+        let accepted = swap_icon(&mut self.data, &mut self._icon, icon, |data| {
             // SAFETY: data is this tray icon's initialized persistent NOTIFYICONDATAW.
-            unsafe {
-                Shell_NotifyIconW(NIM_MODIFY, &self.data);
-            }
+            (unsafe { Shell_NotifyIconW(NIM_MODIFY, data) }) != 0
+        });
+        if !accepted {
+            eprintln!(
+                "HiyoDyna could not update the tray icon: {}",
+                std::io::Error::last_os_error()
+            );
         }
     }
 
@@ -84,17 +91,46 @@ impl Tray {
         copy_wide(&mut self.data.szInfoTitle, title);
         copy_wide(&mut self.data.szInfo, text);
         // SAFETY: data is this tray icon's initialized persistent NOTIFYICONDATAW.
-        unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &self.data);
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data) } == 0 {
+            eprintln!(
+                "HiyoDyna could not show the tray notification: {}",
+                std::io::Error::last_os_error()
+            );
         }
         self.data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     }
 }
+/// Swaps in `icon` only when the shell accepts it: the old icon stays
+/// alive in a local until `modify` succeeds, and both the stored icon
+/// and `data.hIcon` roll back on failure — the shell must never be left
+/// referencing a destroyed HICON.
+fn swap_icon(
+    data: &mut NOTIFYICONDATAW,
+    current: &mut TrayIcon,
+    icon: TrayIcon,
+    modify: impl FnOnce(&NOTIFYICONDATAW) -> bool,
+) -> bool {
+    let old = std::mem::replace(current, icon);
+    // SAFETY: handle() only reads; both icons stay owned (current/old) for the whole swap.
+    data.hIcon = unsafe { current.handle() };
+    if modify(data) {
+        true
+    } else {
+        // SAFETY: as above.
+        data.hIcon = unsafe { old.handle() };
+        *current = old;
+        false
+    }
+}
+
 impl Drop for Tray {
     fn drop(&mut self) {
         // SAFETY: same persistent data; the shell identity (hwnd + uID) is unchanged since NIM_ADD.
-        unsafe {
-            Shell_NotifyIconW(NIM_DELETE, &self.data);
+        if unsafe { Shell_NotifyIconW(NIM_DELETE, &self.data) } == 0 {
+            eprintln!(
+                "HiyoDyna could not remove the tray icon: {}",
+                std::io::Error::last_os_error()
+            );
         }
     }
 }
@@ -105,5 +141,45 @@ fn copy_wide<const N: usize>(target: &mut [u16; N], text: &str) {
     // the buffer would otherwise leave the field unterminated.
     for (slot, value) in target[..N - 1].iter_mut().zip(text.encode_utf16()) {
         *slot = value;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swap_icon_keeps_old_icon_until_modify_succeeds() {
+        // SAFETY: zeroed NOTIFYICONDATAW is valid POD; fields are set by swap_icon's caller path.
+        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        let mut current = TrayIcon::system().expect("system tray icon");
+        // SAFETY: handles are only read and compared here, never destroyed.
+        let old_handle = unsafe { current.handle() };
+        data.hIcon = old_handle;
+        let replacement = TrayIcon::create(32, [10, 20, 30]).expect("replacement tray icon");
+        // SAFETY: as above.
+        let new_handle = unsafe { replacement.handle() };
+        assert_ne!(old_handle as usize, new_handle as usize);
+        assert!(!super::swap_icon(
+            &mut data,
+            &mut current,
+            replacement,
+            |_| false
+        ));
+        // SAFETY: as above.
+        assert_eq!(unsafe { current.handle() } as usize, old_handle as usize);
+        assert_eq!(data.hIcon as usize, old_handle as usize);
+        let replacement = TrayIcon::create(32, [40, 50, 60]).expect("second tray icon");
+        // SAFETY: as above.
+        let new_handle = unsafe { replacement.handle() };
+        assert!(super::swap_icon(
+            &mut data,
+            &mut current,
+            replacement,
+            |_| true
+        ));
+        // SAFETY: as above.
+        assert_eq!(unsafe { current.handle() } as usize, new_handle as usize);
+        assert_eq!(data.hIcon as usize, new_handle as usize);
     }
 }

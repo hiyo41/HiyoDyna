@@ -39,7 +39,11 @@ pub(crate) struct Menu {
 }
 
 impl Menu {
-    pub(crate) fn handle(&self) -> HMENU {
+    /// # Safety
+    /// The caller must not destroy the returned handle; `Menu` owns it
+    /// and destroys it exactly once in Drop (handle reuse would otherwise
+    /// let a second DestroyMenu kill an unrelated live menu).
+    pub(crate) unsafe fn handle(&self) -> HMENU {
         self.menu
     }
 
@@ -47,6 +51,14 @@ impl Menu {
     /// Resolve it lazily so a slow first frame cannot make the menu look closed.
     fn window(&self) -> Option<HWND> {
         let mut window = self.window.get();
+        // A cached popup handle whose window has closed must not be
+        // reused: the value may already belong to an unrelated window.
+        // SAFETY: window is the cached #32768 popup handle from
+        // find_menu_window() or null; IsWindow re-validates it here.
+        if !window.is_null() && unsafe { IsWindow(window) } == 0 {
+            window = std::ptr::null_mut();
+            self.window.set(window);
+        }
         if window.is_null() {
             window = find_menu_window();
             self.window.set(window);
@@ -85,8 +97,11 @@ impl Menu {
             // A modeless menu closes on Escape. WM_CANCELMODE on the owner is
             // ignored while the menu is modeless.
             // SAFETY: window is the live popup; the VK_ESCAPE key message carries no pointers.
-            unsafe {
-                PostMessageW(window, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+            if unsafe { PostMessageW(window, WM_KEYDOWN, VK_ESCAPE as usize, 0) } == 0 {
+                eprintln!(
+                    "HiyoDyna could not dismiss the quick menu: {}",
+                    std::io::Error::last_os_error()
+                );
             }
         }
     }
@@ -395,7 +410,8 @@ mod tests {
     #[test]
     fn menu_ownership_keeps_native_handle_alive_until_drop() {
         let menu = create(false, false, false, Some("Ctrl+Alt+D")).unwrap();
-        let handle = menu.handle();
+        // SAFETY: the handle is only queried with IsMenu here, never destroyed by the test.
+        let handle = unsafe { menu.handle() };
         unsafe {
             assert_ne!(IsMenu(handle), 0);
         }

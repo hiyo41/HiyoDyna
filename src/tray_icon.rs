@@ -21,7 +21,7 @@ pub(crate) struct TrayIcon {
 
 impl TrayIcon {
     pub(crate) fn create(size: u32, accent: [u8; 3]) -> Option<Self> {
-        if size == 0 {
+        if !(1..=256).contains(&size) {
             return None;
         }
         let pixels = render_tray_pixels(size, accent);
@@ -98,7 +98,12 @@ impl TrayIcon {
         }
     }
 
-    pub(crate) fn handle(&self) -> HICON {
+    /// # Safety
+    /// The caller must not destroy the returned handle; `TrayIcon` owns
+    /// it (when `owned`) and destroys it exactly once in Drop. Handing
+    /// the raw handle to safe code would allow a double-destroy whose
+    /// second call can kill an unrelated reused handle.
+    pub(crate) unsafe fn handle(&self) -> HICON {
         self.handle
     }
 }
@@ -113,10 +118,10 @@ impl Drop for TrayIcon {
 }
 
 pub(crate) fn render_tray_pixels(size: u32, accent: [u8; 3]) -> Vec<u8> {
-    let mut pixels = vec![0_u8; size as usize * size as usize * 4];
-    if size == 0 {
-        return pixels;
+    if !(1..=256).contains(&size) {
+        return Vec::new();
     }
+    let mut pixels = vec![0_u8; size as usize * size as usize * 4];
     let scale = size as f32 / ICON_SIZE as f32;
     let state = ShapeState {
         width: 28.0 * scale,
@@ -176,6 +181,12 @@ mod tests {
     #[test]
     fn creates_an_icon_handle() {
         assert!(super::TrayIcon::create(32, crate::theme::ICE).is_some());
+    }
+
+    #[test]
+    fn tray_icon_rejects_absurd_size() {
+        assert!(super::TrayIcon::create(u32::MAX, crate::theme::ICE).is_none());
+        assert!(render_tray_pixels(u32::MAX, crate::theme::ICE).is_empty());
     }
 
     #[test]
