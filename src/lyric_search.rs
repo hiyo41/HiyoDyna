@@ -31,6 +31,16 @@ struct Job<R, L> {
     mailbox: Arc<Mailbox<R, L>>,
 }
 
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
 impl<R, L> Job<R, L> {
     fn current(&self) -> bool {
         self.mailbox.revision.load(Ordering::Acquire) == self.revision
@@ -76,12 +86,31 @@ impl<R, L> Session<R, L> {
         }
     }
 
+    #[cfg(test)]
     fn begin(&mut self) -> Job<R, L> {
         self.close();
+        self.peek_job()
+    }
+
+    /// A job pinned to the current revision without closing it. The
+    /// caller commits via `close()` only after its spawn succeeds, so a
+    /// failed spawn leaves the live generation and its results untouched.
+    fn peek_job(&self) -> Job<R, L> {
         Job {
             revision: self.mailbox.revision.load(Ordering::Acquire),
             mailbox: self.mailbox.clone(),
         }
+    }
+
+    fn peek_select(&self, index: usize) -> Option<(R, Job<R, L>)>
+    where
+        R: Clone,
+    {
+        if self.target.key.is_empty() {
+            return None;
+        }
+        let result = self.results.get(index)?.clone();
+        Some((result, self.peek_job()))
     }
 
     fn replace(&mut self, target: Target) {
@@ -90,6 +119,7 @@ impl<R, L> Session<R, L> {
         self.results.clear();
     }
 
+    #[cfg(test)]
     fn select(&mut self, index: usize) -> Option<(R, Job<R, L>)>
     where
         R: Clone,
@@ -143,13 +173,14 @@ impl<R, L> Drop for Session<R, L> {
     }
 }
 
-fn begin_search<R, L>(session: &mut Session<R, L>, worker: &mut WorkerHandle) -> Option<Job<R, L>> {
+fn peek_search<R, L>(session: &Session<R, L>, worker: &mut WorkerHandle) -> Option<Job<R, L>> {
     // Reap first, but leave the live revision and its results untouched when
-    // no replacement can start. The caller spawns in the same state borrow.
+    // no replacement can start. The caller spawns in the same state borrow
+    // and commits (close) only on spawn success.
     if !worker.available() {
         return None;
     }
-    Some(session.begin())
+    Some(session.peek_job())
 }
 
 #[cfg(windows)]
@@ -232,6 +263,10 @@ mod native {
         results_syncing: bool,
         results_timer: bool,
         row_cache: VecDeque<RowRaster>,
+        // Bumped whenever the session results are replaced (see
+        // clear_results) so row-cache keys never outlive the result set
+        // they were rasterized from, even for title-only changes.
+        results_epoch: u64,
     }
 
     #[derive(PartialEq, Eq)]
@@ -245,6 +280,7 @@ mod native {
         selected: bool,
         focused: bool,
         accent: [u8; 3],
+        epoch: u64,
     }
 
     struct RowRaster {
@@ -278,12 +314,11 @@ mod native {
             selected: style.selected,
             focused: style.focused,
             accent: style.accent,
+            epoch: state.results_epoch,
         };
-        if let Some(position) = state.row_cache.iter().position(|row| row.key == key) {
-            let row = state
-                .row_cache
-                .remove(position)
-                .expect("row_cache position came from position()");
+        if let Some(position) = state.row_cache.iter().position(|row| row.key == key)
+            && let Some(row) = state.row_cache.remove(position)
+        {
             let pixels = row.pixels.clone();
             state.row_cache.push_back(row);
             return pixels;
@@ -364,17 +399,17 @@ mod native {
             // wide() buffer living through both calls.
             unsafe {
                 let name = wide(label);
+                let Some(service) = self.service.as_ref() else {
+                    return Err(windows::core::HRESULT(0x8000_FFFF_u32 as i32).into());
+                };
                 for property in [PROPID_ACC_NAME, Name_Property_GUID] {
-                    self.service
-                        .as_ref()
-                        .expect("ResultsName::new initialized the accessibility service")
-                        .SetHwndPropStr(
-                            windows::Win32::Foundation::HWND(self.list),
-                            OBJID_CLIENT as u32,
-                            0,
-                            property,
-                            windows::core::PCWSTR(name.as_ptr()),
-                        )?;
+                    service.SetHwndPropStr(
+                        windows::Win32::Foundation::HWND(self.list),
+                        OBJID_CLIENT as u32,
+                        0,
+                        property,
+                        windows::core::PCWSTR(name.as_ptr()),
+                    )?;
                 }
                 Ok(())
             }
@@ -1014,7 +1049,8 @@ mod native {
             if ptr.is_null() {
                 return None;
             }
-            Some(f(&mut (*ptr).borrow_mut()))
+            let mut borrowed = (*ptr).try_borrow_mut().ok()?;
+            Some(f(&mut borrowed))
         }
     }
 
@@ -1211,6 +1247,7 @@ mod native {
             access(hwnd, |state| {
                 state.results_scroll.jump(0.0);
                 state.row_cache.clear();
+                state.results_epoch = state.results_epoch.wrapping_add(1);
             });
             SendMessageW(results(hwnd), LB_RESETCONTENT, 0, 0);
             position_results(hwnd);
@@ -1285,12 +1322,11 @@ mod native {
                 return;
             }
             let worker = access(hwnd, move |state| {
-                let Some(job) = begin_search(&mut state.session, &mut state.search_worker) else {
+                let Some(job) = peek_search(&state.session, &mut state.search_worker) else {
                     return Ok(false);
                 };
                 state.fetching = false;
-                state.session.results.clear();
-                state.search_worker.spawn("lyric-search", move || {
+                let spawned = state.search_worker.spawn("lyric-search", move || {
                     // A worker panic must not leave the window "Searching"
                     // forever; an error completion still unlocks the UI.
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1304,11 +1340,21 @@ mod native {
                             }
                         }
                         Ok(Err(error)) => job.deliver(Completion::Search(Err(error))),
-                        Err(_) => job.deliver(Completion::Search(Err(
-                            "The lyric search stopped unexpectedly. Please try again.".into(),
-                        ))),
+                        Err(payload) => {
+                            eprintln!("lyric search worker panicked: {}", panic_message(payload));
+                            job.deliver(Completion::Search(Err(
+                                "The lyric search stopped unexpectedly. Please try again.".into(),
+                            )))
+                        }
                     }
-                })
+                });
+                match spawned {
+                    Ok(true) => {
+                        state.session.close();
+                        Ok(true)
+                    }
+                    other => other,
+                }
             });
             match worker {
                 Some(Ok(true)) => {
@@ -1321,7 +1367,6 @@ mod native {
                     "The previous search is still stopping. Please try again.",
                 ),
                 Some(Err(error)) => {
-                    clear_results(hwnd);
                     eprintln!("Could not start lyric search: {error}");
                     text(
                         hwnd,
@@ -1354,7 +1399,7 @@ mod native {
                 if state.fetching {
                     return None;
                 }
-                let work = state.session.select(index as usize)?;
+                let work = state.session.peek_select(index as usize)?;
                 state.fetching = true;
                 Some(work)
             })
@@ -1365,16 +1410,27 @@ mod native {
             apply_enabled(hwnd, false);
             text(hwnd, STATUS, "Fetching selected lyrics...");
             let worker = access(hwnd, move |state| {
-                state.fetch_worker.spawn("lyric-selection", move || {
-                    let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let spawned = state.fetch_worker.spawn("lyric-selection", move || {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         lyric_provider::fetch(&result, || job.current())
-                    }))
-                    .unwrap_or(Err(
-                        "The lyric fetch stopped unexpectedly. Please try again.".into(),
-                    ))
+                    }));
+                    let response = match outcome {
+                        Ok(response) => response,
+                        Err(payload) => {
+                            eprintln!("lyric fetch worker panicked: {}", panic_message(payload));
+                            Err("The lyric fetch stopped unexpectedly. Please try again.".into())
+                        }
+                    }
                     .map(Arc::new);
                     job.deliver(Completion::Fetch(response));
-                })
+                });
+                match spawned {
+                    Ok(true) => {
+                        state.session.close();
+                        Ok(true)
+                    }
+                    other => other,
+                }
             });
             match worker {
                 Some(Ok(false)) => {
@@ -1453,7 +1509,10 @@ mod native {
                         SendMessageW(list, WM_SETREDRAW, 0, 0);
                         for label in labels {
                             let row = wide(&label);
-                            SendMessageW(list, LB_ADDSTRING, 0, row.as_ptr() as isize);
+                            if SendMessageW(list, LB_ADDSTRING, 0, row.as_ptr() as isize) < 0 {
+                                eprintln!("HiyoDyna could not add a lyric search result row");
+                                break;
+                            }
                         }
                         SendMessageW(list, WM_SETREDRAW, 1, 0);
                         // Result replacement changes every row even when the
@@ -1892,8 +1951,11 @@ mod native {
             let row = SendMessageW(list, LB_GETITEMHEIGHT, 0, 0).max(1) as f32;
             let s = dpi_scale as f32;
             access(hwnd, |state| {
-                if let Ok(painter) = Painter::new(s) {
-                    state.painter = painter;
+                match Painter::new(s) {
+                    Ok(painter) => state.painter = painter,
+                    Err(error) => {
+                        eprintln!("HiyoDyna could not rebuild the search painter: {error}");
+                    }
                 }
                 state.background = None;
                 state.row_cache.clear();
@@ -2284,6 +2346,11 @@ mod native {
             }
             let Ok(painter) = Painter::new(scale(hwnd) as f32) else {
                 DestroyWindow(hwnd);
+                native_ui::notice(
+                    owner,
+                    "Search lyrics",
+                    "Could not create the lyrics search controls.",
+                );
                 return None;
             };
             let state = Box::new(RefCell::new(State {
@@ -2299,6 +2366,11 @@ mod native {
                     Some(surface) => surface,
                     None => {
                         DestroyWindow(hwnd);
+                        native_ui::notice(
+                            owner,
+                            "Search lyrics",
+                            "Could not create the lyrics search controls.",
+                        );
                         return None;
                     }
                 },
@@ -2325,6 +2397,7 @@ mod native {
                 results_syncing: false,
                 results_timer: false,
                 row_cache: VecDeque::new(),
+                results_epoch: 0,
             }));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
             WINDOW.with(|window| window.set(hwnd));
@@ -2411,7 +2484,7 @@ mod native {
                     );
                 }
             }
-            if !install_results_viewport(hwnd) || !name_results(hwnd, tr("Search results")) {
+            if !install_results_viewport(hwnd) {
                 DestroyWindow(hwnd);
                 native_ui::notice(
                     owner,
@@ -2419,6 +2492,11 @@ mod native {
                     "Could not create the lyrics search controls.",
                 );
                 return None;
+            }
+            if !name_results(hwnd, tr("Search results")) {
+                // The plain-text name was already set; a COM annotation
+                // failure is cosmetic and must not lose the whole dialog.
+                eprintln!("HiyoDyna could not set the lyrics result accessible name");
             }
             // 160 UTF-16 units can never exceed the provider's 500-byte
             // query limit, even for CJK text (3 bytes per BMP unit) or emoji
@@ -3273,6 +3351,7 @@ mod native {
                     results_syncing: false,
                     results_timer: false,
                     row_cache: VecDeque::new(),
+                    results_epoch: 0,
                 };
                 SetWindowLongPtrW(
                     hwnd,
@@ -4750,6 +4829,72 @@ mod native {
         }
 
         #[test]
+        fn spawn_failure_preserves_previous_results() {
+            unsafe {
+                let windows = hidden_results();
+                let hwnd = windows.owner;
+                for (id, text_value) in [(super::TITLE, "Recording"), (super::ARTIST, "Artist")] {
+                    let edit = CreateWindowExW(
+                        0,
+                        wide("EDIT").as_ptr(),
+                        null(),
+                        WS_CHILD | WS_VISIBLE,
+                        0,
+                        0,
+                        100,
+                        20,
+                        hwnd,
+                        id as *mut _,
+                        GetModuleHandleW(null()),
+                        null(),
+                    );
+                    assert!(!edit.is_null());
+                    access(hwnd, |state| state.suppress_edits = true).unwrap();
+                    SetWindowTextW(edit, wide(text_value).as_ptr());
+                    access(hwnd, |state| state.suppress_edits = false).unwrap();
+                }
+                let before = access(hwnd, |state| state.session.results.len()).unwrap();
+                assert!(before > 0);
+                crate::media::SPAWN_FAILURE_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+                super::search(hwnd);
+                let (after_len, status) = access(hwnd, |state| {
+                    (state.session.results.len(), state.status.clone())
+                })
+                .unwrap();
+                assert_eq!(
+                    after_len, before,
+                    "spawn failure must preserve live results"
+                );
+                assert_eq!(status, "Could not start lyric search. Please try again.");
+            }
+        }
+
+        #[test]
+        fn title_only_change_misses_row_cache() {
+            unsafe {
+                let windows = hidden_results();
+                let hwnd = windows.owner;
+                let first = access(hwnd, |state| {
+                    result_raster(state, 0, (440, 64), ButtonStyle::default())
+                })
+                .unwrap();
+                access(hwnd, |state| {
+                    state.session.results[0].title = "A different recording".into();
+                    state.results_epoch = state.results_epoch.wrapping_add(1);
+                })
+                .unwrap();
+                let changed = access(hwnd, |state| {
+                    result_raster(state, 0, (440, 64), ButtonStyle::default())
+                })
+                .unwrap();
+                assert_ne!(
+                    first, changed,
+                    "title-only change must not reuse stale text"
+                );
+            }
+        }
+
+        #[test]
         fn search_row_cache_tracks_provider_duration_timing_width_and_dpi() {
             unsafe {
                 let windows = hidden_results();
@@ -5798,6 +5943,23 @@ mod tests {
     }
 
     #[test]
+    fn poisoned_mailbox_still_delivers_and_polls() {
+        let mut session = Session::<u32, String>::new(target("original", 7));
+        let job = session.begin();
+        let mailbox = session.mailbox.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = mailbox.responses.lock().unwrap();
+            panic!("poison the mailbox lock");
+        });
+        assert!(holder.join().is_err());
+        job.deliver(Completion::Search(Ok(vec![42])));
+        let events = session.poll();
+        assert!(matches!(&events[..], [Event::Results(1)]));
+        assert_eq!(session.results, vec![42]);
+        session.close();
+    }
+
+    #[test]
     fn newer_query_ignores_late_search_response() {
         let mut session = Session::<u32, String>::new(target("original", 7));
         let old = session.begin();
@@ -6019,7 +6181,7 @@ mod tests {
             .unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
-        assert!(begin_search(&mut session, &mut worker).is_none());
+        assert!(peek_search(&session, &mut worker).is_none());
         assert_eq!(session.mailbox.revision.load(Ordering::Acquire), revision);
         assert_eq!(session.results, vec![10]);
         assert!(live.current(), "rejection must not cancel the live search");
@@ -6030,7 +6192,8 @@ mod tests {
             assert!(Instant::now() < deadline, "worker was not reaped");
             std::thread::yield_now();
         }
-        assert!(begin_search(&mut session, &mut worker).is_some());
+        assert!(peek_search(&session, &mut worker).is_some());
+        session.close();
         assert!(!live.current());
     }
 }

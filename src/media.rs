@@ -119,12 +119,22 @@ pub(crate) struct WorkerHandle {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Test seam: when armed, the next `spawn` fails once with an injected
+/// error so callers' failure paths can be exercised deterministically.
+#[cfg(test)]
+pub(crate) static SPAWN_FAILURE_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl WorkerHandle {
     pub(crate) fn spawn(
         &mut self,
         name: &str,
         work: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<bool> {
+        #[cfg(test)]
+        if SPAWN_FAILURE_ARMED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected spawn failure"));
+        }
         worker_reaper()?;
         self.reap();
         if self.thread.is_some() {
