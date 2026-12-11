@@ -1390,6 +1390,35 @@ fn download_and_stage(
         return Ok(paths);
     }
     discard_stage(&paths);
+    // One retry: a download cut off mid-transfer (asleep machine, network
+    // change) fails its SHA-256 check, and starting again usually lands
+    // the whole file. Deterministic local errors are not retried.
+    let mut attempt = 0_u32;
+    loop {
+        match download_and_stage_once(release, channel, installed) {
+            Ok(staged) => return Ok(staged),
+            Err(error) => {
+                if !should_retry_download(attempt, &error) {
+                    return Err(error);
+                }
+                attempt += 1;
+                discard_stage(&paths);
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
+/// Whether a failed staging attempt earns one more try.
+fn should_retry_download(attempt: u32, error: &str) -> bool {
+    attempt == 0 && !error.starts_with("install directory")
+}
+
+fn download_and_stage_once(
+    release: &Release,
+    channel: UpdateChannel,
+    installed: &Path,
+) -> Result<ApplyPaths, String> {
     // encode_tag keeps the asset URL canonical even if a future tag gains
     // reserved characters; classify() already uses it for the release page.
     let base = format!(
@@ -2713,6 +2742,26 @@ mod tests {
         assert_eq!(std::fs::read(&paths.installed).unwrap(), b"new");
         assert_eq!(std::fs::read(&old).unwrap(), b"previous");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn download_retry_policy_retries_transient_failures_once() {
+        assert!(super::should_retry_download(
+            0,
+            "SHA-256 mismatch for v1.2.3"
+        ));
+        assert!(super::should_retry_download(
+            0,
+            "could not download the update: timed out"
+        ));
+        assert!(!super::should_retry_download(
+            0,
+            "install directory \"C:\\\\missing\" does not exist"
+        ));
+        assert!(!super::should_retry_download(
+            1,
+            "SHA-256 mismatch for v1.2.3"
+        ));
     }
 
     #[test]
