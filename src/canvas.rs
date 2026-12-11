@@ -31,19 +31,34 @@ impl Rect {
     }
 }
 
+const MAX_MASK_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WIDTH_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
 pub(crate) struct Painter {
     text: TextLayer,
     masks: HashMap<(String, u32, bool), Mask>,
     widths: HashMap<(String, u32, bool), f32>,
+    mask_bytes: usize,
+    width_bytes: usize,
     artwork_columns: Vec<(usize, f32)>,
     pub scale: f32,
 }
 impl Painter {
     pub fn new(scale: f32) -> Result<Self, String> {
+        // One sanitized scale feeds both painter geometry and text
+        // supersampling; previously the two diverged below 0.5 (and for
+        // non-finite input), silently misrendering.
+        let scale = if scale.is_finite() && scale > 0.5 {
+            scale
+        } else {
+            1.0
+        };
         Ok(Self {
             text: TextLayer::new(scale)?,
             masks: HashMap::new(),
             widths: HashMap::new(),
+            mask_bytes: 0,
+            width_bytes: 0,
             artwork_columns: Vec::new(),
             scale,
         })
@@ -51,11 +66,14 @@ impl Painter {
     fn mask(&mut self, text: &str, size: f32, bold: bool) -> Option<&Mask> {
         let key = (text.to_owned(), size.to_bits(), bold);
         if !self.masks.contains_key(&key) {
-            if self.masks.len() > 800 {
+            let mask = self.text.label_mask(text, size, bold)?;
+            let bytes = key.0.len() + mask.coverage.len();
+            if self.masks.len() > 800 || self.mask_bytes + bytes > MAX_MASK_CACHE_BYTES {
                 self.masks.clear();
+                self.mask_bytes = 0;
             }
-            self.masks
-                .insert(key.clone(), self.text.label_mask(text, size, bold)?);
+            self.mask_bytes += bytes;
+            self.masks.insert(key.clone(), mask);
         }
         self.masks.get(&key)
     }
@@ -65,10 +83,17 @@ impl Painter {
             return *width;
         }
         let width = self.text.label_advance(text, size, bold);
-        if self.widths.len() > 4000 {
-            self.widths.clear();
+        // A zero advance is either empty text or a failed measurement;
+        // caching it would poison later layout until eviction.
+        if width > 0.0 {
+            let bytes = key.0.len() + std::mem::size_of::<f32>();
+            if self.widths.len() > 4000 || self.width_bytes + bytes > MAX_WIDTH_CACHE_BYTES {
+                self.widths.clear();
+                self.width_bytes = 0;
+            }
+            self.width_bytes += bytes;
+            self.widths.insert(key, width);
         }
-        self.widths.insert(key, width);
         width
     }
 }
@@ -448,6 +473,24 @@ mod tests {
             draw();
         }
         start.elapsed() / frames
+    }
+
+    #[test]
+    fn painter_sanitizes_scale_below_half_and_nonfinite() {
+        assert_eq!(Painter::new(0.25).unwrap().scale, 1.0);
+        assert_eq!(Painter::new(f32::NAN).unwrap().scale, 1.0);
+        assert_eq!(Painter::new(f32::INFINITY).unwrap().scale, 1.0);
+        assert_eq!(Painter::new(2.0).unwrap().scale, 2.0);
+    }
+
+    #[test]
+    fn width_failure_is_not_cached() {
+        let mut painter = Painter::new(1.0).unwrap();
+        assert_eq!(painter.width("", 13.0, false), 0.0);
+        assert!(
+            painter.widths.is_empty(),
+            "zero widths must not poison the cache"
+        );
     }
 
     #[test]

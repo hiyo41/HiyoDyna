@@ -571,6 +571,10 @@ impl TextLayer {
     }
 
     fn update_in(&mut self, clock: &ClockSnapshot, format: ClockFormat, language: Language) {
+        // The cache key advances only when every section attempted above
+        // actually drew; otherwise the next call retries the failed draw
+        // instead of blanking the clock until the next minute boundary.
+        let mut complete = true;
         if self.key.is_none_or(|(previous, old_format, old_language)| {
             (previous.hour, previous.minute, old_format, old_language)
                 != (clock.hour, clock.minute, format, language)
@@ -591,6 +595,9 @@ impl TextLayer {
                 self.fonts.expanded_time,
                 self.fonts.expanded_suffix,
             );
+            if self.compact.is_none() || self.expanded.is_none() {
+                complete = false;
+            }
         }
         if self
             .key
@@ -601,6 +608,9 @@ impl TextLayer {
             self.compact_seconds = self.draw_seconds(&seconds, self.fonts.compact_seconds);
             self.clear();
             self.expanded_seconds = self.draw_seconds(&seconds, self.fonts.expanded_seconds);
+            if self.compact_seconds.is_none() || self.expanded_seconds.is_none() {
+                complete = false;
+            }
         }
         if self.key.is_none_or(|(previous, _, old_language)| {
             (previous.weekday, previous.month, previous.day, old_language)
@@ -608,8 +618,13 @@ impl TextLayer {
         }) {
             self.clear();
             self.date = self.draw_date(&clock_date_in(clock, language).to_uppercase());
+            if self.date.is_none() {
+                complete = false;
+            }
         }
-        self.key = Some((*clock, format, language));
+        if complete {
+            self.key = Some((*clock, format, language));
+        }
     }
 
     #[cfg(test)]
@@ -1687,6 +1702,24 @@ mod tests {
         assert!(caught.is_err());
         assert_eq!(selected(&layer) as usize, before as usize);
         unsafe { DeleteObject(other) };
+    }
+
+    #[test]
+    #[ignore = "Run with --release -- --ignored: in debug builds the null-DC fault trips the text helpers' debug_asserts before the key logic runs"]
+    fn update_in_failure_does_not_advance_key() {
+        let mut layer = layer(1.0);
+        let dc = layer.dc;
+        layer.dc = std::ptr::null_mut();
+        layer.update_in(
+            &snapshot(),
+            crate::clock::ClockFormat::TwentyFourHour,
+            crate::i18n::Language::English,
+        );
+        layer.dc = dc;
+        assert!(
+            layer.key.is_none(),
+            "a failed draw must not advance the cache key"
+        );
     }
 
     #[test]
