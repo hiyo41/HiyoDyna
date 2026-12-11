@@ -142,6 +142,8 @@ jobs:
       - name: Package
         if: env.RELEASE_NEEDS_BUILD == 'true'
         shell: pwsh
+        env:
+          HIYODYNA_SIGNING_KEY: ${{ secrets.HIYODYNA_SIGNING_KEY }}
         run: |
           New-Item -ItemType Directory -Force dist/package | Out-Null
           Copy-Item target/release/hiyodyna.exe dist/package/HiyoDyna.exe
@@ -151,6 +153,18 @@ jobs:
           Compress-Archive -Path dist/package/* -DestinationPath $zip -Force
           $hash = (Get-FileHash -LiteralPath dist/package/HiyoDyna.exe -Algorithm SHA256).Hash
           $hash | Set-Content -LiteralPath dist/HiyoDyna.exe.sha256 -Encoding ASCII
+          if ([string]::IsNullOrWhiteSpace($env:HIYODYNA_SIGNING_KEY)) {
+            throw "HIYODYNA_SIGNING_KEY secret is required to sign the release"
+          }
+          $ecdsa = [System.Security.Cryptography.ECDsa]::Create()
+          $ecdsa.ImportFromPem($env:HIYODYNA_SIGNING_KEY)
+          try {
+            $digest = [System.Security.Cryptography.SHA256]::HashData([System.IO.File]::ReadAllBytes("dist/package/HiyoDyna.exe"))
+            $signature = $ecdsa.SignHash($digest, [System.Security.Cryptography.DSASignatureFormat]::IeeeP1363FixedFieldConcatenation)
+            [Convert]::ToHexString($signature).ToLowerInvariant() | Set-Content -LiteralPath dist/HiyoDyna.exe.sig -Encoding ASCII
+          } finally {
+            $ecdsa.Dispose()
+          }
 
       - name: Prepare release notes
         shell: pwsh
@@ -230,7 +244,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:RELEASE_TAG $env:RELEASE_ASSET dist/package/HiyoDyna.exe dist/HiyoDyna.exe.sha256 --target $env:GITHUB_SHA --title $env:RELEASE_TITLE --notes-file release-notes/release-notes.md --prerelease
+          gh release create $env:RELEASE_TAG $env:RELEASE_ASSET dist/package/HiyoDyna.exe dist/HiyoDyna.exe.sha256 dist/HiyoDyna.exe.sig --target $env:GITHUB_SHA --title $env:RELEASE_TITLE --notes-file release-notes/release-notes.md --prerelease
 
       - name: Update pre-release changelog
         if: github.event_name == 'push' && needs.build.outputs.update_only == 'true'
@@ -246,4 +260,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:RELEASE_TAG $env:RELEASE_ASSET dist/package/HiyoDyna.exe dist/HiyoDyna.exe.sha256 --target $env:GITHUB_SHA --title $env:RELEASE_TITLE --notes-file release-notes/release-notes.md --latest
+          gh release create $env:RELEASE_TAG $env:RELEASE_ASSET dist/package/HiyoDyna.exe dist/HiyoDyna.exe.sha256 dist/HiyoDyna.exe.sig --target $env:GITHUB_SHA --title $env:RELEASE_TITLE --notes-file release-notes/release-notes.md --latest
