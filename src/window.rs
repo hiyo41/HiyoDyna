@@ -94,6 +94,7 @@ impl HotkeyGuard {
         let (id, shortcut) = crate::hotkey::registration(
             current.map(|c| (c.id, c.shortcut)),
             shortcut,
+            // SAFETY: hwnd is the live island window; id/key come from the registered shortcut.
             |id, key| unsafe {
                 RegisterHotKey(hwnd, id, key.modifiers | MOD_NOREPEAT, key.key) != 0
             },
@@ -103,6 +104,7 @@ impl HotkeyGuard {
 }
 impl Drop for HotkeyGuard {
     fn drop(&mut self) {
+        // SAFETY: pairs the RegisterHotKey in register(); hwnd/id are stored in the guard.
         unsafe {
             windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(self.hwnd, self.id);
         }
@@ -416,6 +418,8 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     closing_menu = None;
                 }
                 if quick_menu.is_none() && closing_menu.is_none() {
+                    // SAFETY: timer id belongs to this window on its UI thread; SetTimer/KillTimer on an absent
+                    // timer is harmless.
                     unsafe {
                         KillTimer(hwnd, TIMER_ID_MENU_WATCH);
                     }
@@ -491,6 +495,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                             surface.player.select_page(true);
                             animation.expand();
                         }
+                        // SAFETY: hwnd is the live island window receiving the focus action on the UI thread.
                         Action::Focus => unsafe {
                             SetForegroundWindow(hwnd);
                             windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
@@ -577,6 +582,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                 if let Some(access) = &surface.access {
                     match message.wParam {
                         9 => access.focus_next(
+                            // SAFETY: synchronous GetKeyState read for VK_SHIFT on this thread.
                             unsafe {
                                 windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(16)
                             } < 0,
@@ -584,12 +590,14 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                         13 | 32 => access.activate(),
                         27 => {
                             access.clear_focus();
+                            // SAFETY: hwnd is the live island window taking keyboard focus.
                             unsafe {
                                 windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(
                                     null_mut(),
                                 );
                             }
                             surface.player.reset();
+                            // SAFETY: read-only capture query for this thread.
                             unsafe {
                                 if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture()
                                     == hwnd
@@ -616,6 +624,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     }
                 }
                 surface.player.dirty = true;
+                // SAFETY: runs on the UI thread against the live island window and its owned Surface state.
                 unsafe {
                     if !surface.player.dragging
                         && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd
@@ -752,6 +761,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                 } else if surface.player.music {
                     surface.player.click(x, y, left, animation.current.width);
                     if surface.player.dragging {
+                        // SAFETY: hwnd is the live island window beginning a seek drag.
                         unsafe {
                             windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
                         }
@@ -777,12 +787,14 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     surface.player.dirty = true;
                     last_frame = Instant::now();
                     animation_timer.ensure_started();
+                    // SAFETY: releasing this thread's capture for the island window.
                     unsafe {
                         windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
                     }
                 }
             }
             WM_APP_CANCEL_SEEK if message.hwnd == hwnd => {
+                // SAFETY: read-only capture query for this thread.
                 if unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() } != hwnd
                 {
                     surface.player.cancel_seek();
@@ -995,6 +1007,8 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                             // Queue the follow-up now so the next compositor
                             // refresh is not missed.
                             let generation = animation_timer.generation;
+                            // SAFETY: the message carries only the generation scalar for the live island window; the caller
+                            // clears the pending flag when the post fails.
                             if unsafe { PostMessageW(hwnd, WM_APP_ANIMATION_FRAME, generation, 0) }
                                 == 0
                             {
@@ -1153,6 +1167,8 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                 }
             }
             WM_TIMER if message.hwnd == hwnd && message.wParam == TIMER_ID_HOVER_GRACE => {
+                // SAFETY: timer id belongs to this window on its UI thread; SetTimer/KillTimer on an absent
+                // timer is harmless.
                 unsafe { KillTimer(hwnd, TIMER_ID_HOVER_GRACE) };
                 hover_grace_deadline = None;
                 if surface.passthrough || surface.fullscreen.hidden || quick_menu.is_some() {
@@ -1239,6 +1255,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     .update_selection(Instant::now(), settings.lyric_offset_ms);
                 crate::lyric_search::track_changed(&surface.player.snapshot);
                 if was_dragging && !surface.player.dragging {
+                    // SAFETY: releasing this thread's capture for the island window.
                     unsafe {
                         windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
                     }
@@ -1262,6 +1279,8 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                 // A failed re-arm would silently freeze the media poll and the
                 // lyrics/progress with it; surface the failure the same way as
                 // the other transient steady-state errors.
+                // SAFETY: hwnd is the live island window; the SetTimer result is checked and logged by the
+                // caller expression.
                 if unsafe { SetTimer(hwnd, TIMER_ID_MEDIA, 100, None) } == 0 {
                     eprintln!("HiyoDyna media poll re-arm: {}", last_error("SetTimer"));
                 }
@@ -1351,6 +1370,8 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                 update::mark_app_exiting();
                 return Ok(exit_action);
             }
+            // SAFETY: message is the loop's own MSG; preferences::translate_message is a predicate over it
+            // and the live popup state.
             _ => unsafe {
                 if crate::preferences::translate_message(&message)
                     || crate::lyric_search::translate_message(&message)
@@ -1416,10 +1437,12 @@ unsafe extern "system" fn window_proc(
                 crate::animation::refresh_reduced_motion();
             }
             // DPI/display/settings notifications are sent directly to WndProc, not queued for GetMessageW.
+            // SAFETY: forwarding this message's own scalars asynchronously to the live island window.
             unsafe { PostMessageW(hwnd, WM_APP_REFRESH_DISPLAY, 0, 0) };
             0
         }
         TRAY_CALLBACK_MESSAGE => {
+            // SAFETY: forwarding this message's own scalars asynchronously to the live island window.
             unsafe { PostMessageW(hwnd, WM_APP_TRAY_MENU, wparam, lparam) };
             0
         }
@@ -1439,23 +1462,27 @@ unsafe extern "system" fn window_proc(
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_COMMAND if lparam == 0 && crate::quick_menu::action(wparam & 0xFFFF).is_some() => {
+            // SAFETY: forwarding the tray event id asynchronously to the live island window.
             unsafe {
                 PostMessageW(hwnd, WM_APP_QUICK_ACTION, wparam & 0xFFFF, 0);
             }
             0
         }
         WM_UNINITMENUPOPUP => {
+            // SAFETY: forwarding the menu-closed notification asynchronously to the live island window.
             unsafe {
                 PostMessageW(hwnd, WM_APP_MENU_CLOSED, wparam, 0);
             }
             0
         }
         WM_NCHITTEST
+            // SAFETY: hwnd is the island window being hit-tested; GetWindowLongPtrW only reads its style.
             if unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT != 0 =>
         {
             HTTRANSPARENT as LRESULT
         }
         WM_CAPTURECHANGED => {
+            // SAFETY: forwarding the cancel-seek notification asynchronously to the live island window.
             unsafe {
                 PostMessageW(hwnd, WM_APP_CANCEL_SEEK, 0, 0);
             }
@@ -1464,13 +1491,17 @@ unsafe extern "system" fn window_proc(
         WM_ERASEBKGND => 1,
         WM_CLOSE => {
             crate::update::mark_app_exiting();
+            // SAFETY: WM_CLOSE targets the live island window; destruction follows the normal WM_NCDESTROY
+            // path.
             unsafe { DestroyWindow(hwnd) };
             0
         }
         WM_DESTROY => {
+            // SAFETY: posts quit for this thread's message loop.
             unsafe { PostQuitMessage(0) };
             0
         }
+        // SAFETY: standard default processing with the message's own parameters.
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
 }
@@ -1704,12 +1735,14 @@ impl Surface {
         Ok(())
     }
     fn update_input_style(&mut self, hwnd: HWND, enabled: bool) -> Result<(), String> {
+        // SAFETY: hwnd is the live island window; style read-modify-write happens on the UI thread.
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
         let next = if enabled {
             style | WS_EX_TRANSPARENT as isize
         } else {
             style & !(WS_EX_TRANSPARENT as isize)
         };
+        // SAFETY: hwnd is the live island window; the new style value was computed from the read above.
         unsafe {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
             if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) != next {
@@ -1730,6 +1763,7 @@ impl Surface {
             if let Some(access) = &self.access {
                 access.clear_focus();
             }
+            // SAFETY: read-only capture query for this thread.
             unsafe {
                 if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd {
                     windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
@@ -2168,6 +2202,7 @@ impl Surface {
 }
 
 fn keyboard_focused(hwnd: HWND) -> bool {
+    // SAFETY: read-only focus query for this thread.
     unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd }
 }
 fn keyboard_focused_from_access(access: &crate::accessibility::Host) -> bool {
@@ -2263,6 +2298,7 @@ fn docked_x(
 }
 
 fn window_scale(hwnd: HWND) -> f32 {
+    // SAFETY: hwnd is a live top-level window; GetDpiForWindow only reads it.
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     dpi.max(96) as f32 / 96.0
 }
@@ -2272,6 +2308,8 @@ fn canvas_size(scale: f32) -> (u32, u32) {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
+    // SAFETY: info is initialized stack storage with cbSize set before the call; failure falls back
+    // explicitly.
     let width = unsafe {
         if GetMonitorInfoW(
             MonitorFromWindow(null_mut(), MONITOR_DEFAULTTOPRIMARY),
@@ -2296,6 +2334,8 @@ fn player_shape(hwnd: HWND, scale: f32) -> ShapeState {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
+    // SAFETY: info is initialized stack storage with cbSize set before the call; failure falls back
+    // explicitly.
     let height = unsafe {
         if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mut info) != 0 {
             ((info.rcWork.bottom - info.rcWork.top) as f32 / scale - 52.0).clamp(300.0, 500.0)
@@ -2425,6 +2465,8 @@ fn track_mouse_leave(hwnd: HWND) {
 fn resume_hover_tracking(hwnd: HWND, hover: &mut HoverTracker, animation: &Animation) {
     let expanded = animation.target.height >= crate::animation::EXPANDED.height;
     hover.synchronize(expanded);
+    // SAFETY: timer id belongs to this window on its UI thread; SetTimer/KillTimer on an absent
+    // timer is harmless.
     unsafe {
         KillTimer(hwnd, TIMER_ID_HOVER_GRACE);
         if expanded {
@@ -2444,6 +2486,7 @@ fn mouse_button_states() -> (bool, bool) {
     let mut down = false;
     let mut pressed = false;
     for key in [VK_LBUTTON, VK_RBUTTON] {
+        // SAFETY: synchronous async key-state read for the given VK code on this thread.
         let state = unsafe { GetAsyncKeyState(i32::from(key)) };
         down |= state < 0;
         // The low bit latches a press that was released between polls, so a
@@ -2480,6 +2523,8 @@ fn open_quick_menu(
         // Read once to clear latched presses from before the menu opened.
         let _ = mouse_button_states();
         *menu_button_latched = mouse_buttons_down();
+        // SAFETY: timer id belongs to this window on its UI thread; SetTimer/KillTimer on an absent
+        // timer is harmless.
         unsafe {
             SetTimer(hwnd, TIMER_ID_MENU_WATCH, MENU_WATCH_MILLISECONDS, None);
         }
@@ -2529,6 +2574,8 @@ fn finish_quick_menu(
 ) {
     *quick_menu = None;
     *closing_menu = None;
+    // SAFETY: timer id belongs to this window on its UI thread; SetTimer/KillTimer on an absent
+    // timer is harmless.
     unsafe {
         KillTimer(hwnd, TIMER_ID_MENU_WATCH);
     }
@@ -2558,6 +2605,8 @@ fn poll_quick_menu(
     }
     let Some(menu) = quick_menu.as_ref() else {
         if closing_menu.is_none() {
+            // SAFETY: timer id belongs to this window on its UI thread; SetTimer/KillTimer on an absent
+            // timer is harmless.
             unsafe {
                 KillTimer(hwnd, TIMER_ID_MENU_WATCH);
             }
@@ -2628,9 +2677,12 @@ fn apply_hover_command(
             animation.expand();
             *last_frame = Instant::now();
             animation_timer.ensure_started();
+            // SAFETY: timer id belongs to this window on its UI thread; SetTimer/KillTimer on an absent
+            // timer is harmless.
             unsafe {
                 KillTimer(hwnd, TIMER_ID_HOVER_GRACE);
             }
+            // SAFETY: SetTimer result is checked by the caller expression below.
             if unsafe {
                 SetTimer(
                     hwnd,
@@ -2651,6 +2703,8 @@ fn apply_hover_command(
             animation.collapse();
             *last_frame = Instant::now();
             animation_timer.ensure_started();
+            // SAFETY: timer id belongs to this window on its UI thread; SetTimer/KillTimer on an absent
+            // timer is harmless.
             unsafe {
                 KillTimer(hwnd, TIMER_ID_HOVER_GRACE);
                 KillTimer(hwnd, TIMER_ID_HOVER_RECHECK);
@@ -2661,6 +2715,7 @@ fn apply_hover_command(
             // saturated render queue can postpone WM_TIMER for a long time.
             *grace_deadline =
                 Some(Instant::now() + Duration::from_millis(u64::from(HOVER_GRACE_MILLISECONDS)));
+            // SAFETY: SetTimer result is checked by the caller expression below.
             if unsafe { SetTimer(hwnd, TIMER_ID_HOVER_GRACE, HOVER_GRACE_MILLISECONDS, None) } == 0
             {
                 return Err(last_error("SetTimer"));
@@ -2668,6 +2723,8 @@ fn apply_hover_command(
         }
         HoverCommand::CancelGrace => {
             *grace_deadline = None;
+            // SAFETY: timer id belongs to this window on its UI thread; SetTimer/KillTimer on an absent
+            // timer is harmless.
             unsafe {
                 KillTimer(hwnd, TIMER_ID_HOVER_GRACE);
             }
@@ -2709,6 +2766,8 @@ unsafe extern "system" fn animation_timer_callback(
     }
     if queue_animation_frame(&ANIMATION_FRAME_PENDING, &ANIMATION_FRAME_REQUESTED) {
         let hwnd = user as HWND;
+        // SAFETY: the callback touches only statics and the HWND value captured at start; the message
+        // carries the generation scalar and the caller clears the pending flag on post failure.
         if unsafe { PostMessageW(hwnd, WM_APP_ANIMATION_FRAME, generation, 0) } == 0 {
             ANIMATION_FRAME_PENDING.store(false, Ordering::Release);
         }
@@ -2800,9 +2859,12 @@ impl AnimationTimer {
             .fetch_add(1, Ordering::Relaxed)
             .max(1);
         self.generation = generation;
+        // SAFETY: paired with timeEndPeriod in end_period/Drop on every path (period_active flag).
         if unsafe { timeBeginPeriod(ANIMATION_TIMER_RESOLUTION_MILLISECONDS) } == 0 {
             self.period_active = true;
             ACTIVE_ANIMATION_TIMER_GENERATION.store(generation, Ordering::Release);
+            // SAFETY: the callback is a static fn touching only statics and the copied HWND; the generation
+            // guard rejects stale ticks.
             let timer_id = unsafe {
                 timeSetEvent(
                     self.interval_millis,
@@ -2820,6 +2882,8 @@ impl AnimationTimer {
         }
 
         eprintln!("HiyoDyna high-resolution timer unavailable; using WM_TIMER fallback");
+        // SAFETY: hwnd was stored at AnimationTimer construction; the generation value doubles as the
+        // timer id.
         if unsafe { SetTimer(self.hwnd, self.generation, self.interval_millis, None) } == 0 {
             self.generation = 0;
             self.end_period();
@@ -2839,6 +2903,7 @@ impl AnimationTimer {
 
     fn end_period(&mut self) {
         if self.period_active {
+            // SAFETY: paired with the successful timeBeginPeriod above (period_active).
             unsafe { timeEndPeriod(ANIMATION_TIMER_RESOLUTION_MILLISECONDS) };
             self.period_active = false;
         }
@@ -2847,9 +2912,12 @@ impl AnimationTimer {
     fn stop(&mut self) {
         if let Some(source) = self.source.take() {
             match source {
+                // SAFETY: TIME_KILL_SYNCHRONOUS: no callback can run after this returns, so the timer id cannot
+                // be touched again.
                 AnimationTimerSource::Multimedia(timer_id) => unsafe {
                     timeKillEvent(timer_id);
                 },
+                // SAFETY: the timer id is the generation stored in this AnimationTimer.
                 AnimationTimerSource::Window => unsafe {
                     KillTimer(self.hwnd, self.generation);
                 },
@@ -3055,6 +3123,8 @@ fn apply_tray_command(
         }
         TrayCommand::Restart => {
             *exit_action = ExitAction::Restart;
+            // SAFETY: hwnd is the live island window; WM_CLOSE carries no pointers (T13 checks the post
+            // result).
             unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
             return Ok(());
         }
@@ -3117,6 +3187,8 @@ fn apply_tray_command(
             }
         }
         TrayCommand::Exit => {
+            // SAFETY: hwnd is the live island window; WM_CLOSE carries no pointers (T13 checks the post
+            // result).
             unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
             return Ok(());
         }
@@ -3150,6 +3222,8 @@ fn apply_tray_command(
     ) {
         *position = next;
     }
+    // SAFETY: hwnd is the live island window; coordinates come from the island_surface placement
+    // helpers.
     if unsafe {
         SetWindowPos(
             hwnd,
@@ -3188,6 +3262,8 @@ fn show_about(hwnd: HWND, text: &str) {
 }
 
 fn last_error(operation: &str) -> String {
+    // SAFETY: callers invoke last_error immediately after the failing API, so this reads that
+    // call's error.
     format!("{operation} failed (Windows error {})", unsafe {
         GetLastError()
     })

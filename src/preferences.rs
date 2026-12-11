@@ -309,6 +309,8 @@ unsafe extern "system" fn button_proc(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
+    // SAFETY: subclass proc for button children of the live settings popup; state is reached via
+    // the thread-local WINDOW, not refdata.
     unsafe {
         match message {
             WM_PAINT => {
@@ -352,7 +354,11 @@ unsafe extern "system" fn button_proc(
     }
 }
 
+/// # Safety
+/// `hwnd`/`state` must be the live settings popup and its state; see the module-level ownership notes.
 unsafe fn draw_button(hwnd: HWND, dc: HDC) {
+    // SAFETY: item points at the stack DRAWITEMSTRUCT the system guarantees for the synchronous
+    // WM_DRAWITEM dispatch.
     unsafe {
         let mut rect = RECT::default();
         GetClientRect(hwnd, &mut rect);
@@ -397,6 +403,8 @@ fn reveal_control(state: &mut State, index: usize) {
     }
     state.scroll = state.scroll.clamp(0.0, layout.max_scroll());
     state.scroll_motion.jump(state.scroll);
+    // SAFETY: frame_pump.stop() calls only timer APIs and a thread-local counter (no dispatch while
+    // the state borrow is held).
     unsafe {
         state.frame_pump.stop();
     }
@@ -440,6 +448,7 @@ struct PlacedControl {
 impl Drop for PositionCache {
     fn drop(&mut self) {
         for region in &self.regions {
+            // SAFETY: region is the owned HRGN from position_controls, deleted exactly once.
             unsafe {
                 DeleteObject(*region);
             }
@@ -1302,6 +1311,7 @@ fn popup_geometry(anchor: POINT, work: RECT, dpi: u32) -> PopupGeometry {
 pub(crate) fn is_visible() -> bool {
     WINDOW.with(|window| {
         let hwnd = window.get();
+        // SAFETY: hwnd comes from the thread-local WINDOW slot and is null-checked before the call.
         !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0
     })
 }
@@ -1311,6 +1321,8 @@ pub(crate) fn show(
     settings: &Settings,
     shortcut_available: bool,
 ) -> Result<(), String> {
+    // SAFETY: existing is the live singleton popup handle or null; all creation happens on this UI
+    // thread.
     unsafe {
         let existing = WINDOW.with(Cell::get);
         if !existing.is_null() && IsWindow(existing) != 0 {
@@ -1502,6 +1514,7 @@ pub(crate) fn take_commands() -> Vec<TrayCommand> {
 }
 
 pub(crate) fn update(settings: &Settings, shortcut_available: bool) {
+    // SAFETY: WINDOW is the thread-local live popup handle, null-checked inside.
     unsafe {
         let hwnd = WINDOW.with(Cell::get);
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Popup;
@@ -1554,6 +1567,7 @@ pub(crate) fn update(settings: &Settings, shortcut_available: bool) {
 }
 
 pub(crate) fn capturing_shortcut() -> bool {
+    // SAFETY: WINDOW is the thread-local live popup handle, null-checked inside.
     unsafe {
         let hwnd = WINDOW.with(Cell::get);
         if hwnd.is_null() {
@@ -1565,6 +1579,7 @@ pub(crate) fn capturing_shortcut() -> bool {
 }
 
 pub(crate) fn shortcut_error() {
+    // SAFETY: WINDOW is the thread-local live popup handle, null-checked inside.
     unsafe {
         let hwnd = WINDOW.with(Cell::get);
         if hwnd.is_null() {
@@ -1609,6 +1624,8 @@ fn release_url(status: &crate::update::CheckStatus) -> Option<&str> {
     }
 }
 
+/// # Safety
+/// `hwnd`/`state` must be the live settings popup and its state; see the module-level ownership notes.
 unsafe fn refresh_local(hwnd: HWND, state: &RefCell<State>) {
     let updates = {
         let mut state = state.borrow_mut();
@@ -1658,6 +1675,8 @@ unsafe fn refresh_local(hwnd: HWND, state: &RefCell<State>) {
             })
             .collect::<Vec<_>>()
     };
+    // SAFETY: updates were collected under the state borrow and released before these native calls;
+    // hwnds are live children.
     unsafe {
         for (control, name, enabled) in updates {
             if control.is_null() {
@@ -1674,7 +1693,10 @@ unsafe fn refresh_local(hwnd: HWND, state: &RefCell<State>) {
     }
 }
 
+/// # Safety
+/// `hwnd`/`state` must be the live settings popup and its state; see the module-level ownership notes.
 unsafe fn install_navigation(hwnd: HWND) {
+    // SAFETY: hwnd is the live popup; child ids are the constants created in show().
     unsafe {
         for section in SettingsSection::ALL {
             let button = CreateWindowExW(
@@ -1697,6 +1719,8 @@ unsafe fn install_navigation(hwnd: HWND) {
     }
 }
 
+/// # Safety
+/// `hwnd`/`state` must be the live settings popup and its state; see the module-level ownership notes.
 unsafe fn select_section(hwnd: HWND, state: &RefCell<State>, section: SettingsSection) {
     let target = {
         let mut state = state.borrow_mut();
@@ -1705,6 +1729,7 @@ unsafe fn select_section(hwnd: HWND, state: &RefCell<State>, section: SettingsSe
             .section_rect(section.index())
             .y
     };
+    // SAFETY: hwnd is the live popup; child ids are the constants created in show().
     unsafe {
         for index in 0..5 {
             InvalidateRect(GetDlgItem(hwnd, (NAV_FIRST + index) as i32), null(), 0);
@@ -1715,6 +1740,7 @@ unsafe fn select_section(hwnd: HWND, state: &RefCell<State>, section: SettingsSe
 
 // Called by the application's ordinary message loop before Translate/Dispatch.
 pub(crate) fn translate_message(message: &MSG) -> bool {
+    // SAFETY: WINDOW is the thread-local live popup handle, null-checked inside.
     unsafe {
         let hwnd = WINDOW.with(Cell::get);
         if hwnd.is_null() {
@@ -1881,6 +1907,8 @@ pub(crate) fn translate_message(message: &MSG) -> bool {
     }
 }
 
+/// # Safety
+/// `hwnd`/`state` must be the live settings popup and its state; see the module-level ownership notes.
 unsafe fn queue_scroll(hwnd: HWND, state: &RefCell<State>, target: f32) {
     {
         let mut state = state.borrow_mut();
@@ -1891,6 +1919,8 @@ unsafe fn queue_scroll(hwnd: HWND, state: &RefCell<State>, target: f32) {
         }
         let max = SettingsLayout::new(state.width, state.height).max_scroll();
         state.scroll_motion.scroll_to(target, max, Instant::now());
+        // SAFETY: state is the popup RefCell; queue_scroll's native calls dispatch nothing
+        // synchronously (see fn).
         unsafe {
             if state.scroll_motion.moving() {
                 state.frame_pump.start(hwnd);
@@ -1904,12 +1934,15 @@ unsafe fn queue_scroll(hwnd: HWND, state: &RefCell<State>, target: f32) {
         }
     }
     if !state.borrow().scroll_motion.moving() {
+        // SAFETY: same no-dispatch discipline while the state borrow is held.
         unsafe {
             advance_scroll(hwnd, state, Instant::now());
         }
     }
 }
 
+/// # Safety
+/// `hwnd`/`state` must be the live settings popup and its state; see the module-level ownership notes.
 unsafe fn advance_scroll(hwnd: HWND, state: &RefCell<State>, now: Instant) {
     let (changed, moving) = {
         let mut state = state.borrow_mut();
@@ -1921,6 +1954,7 @@ unsafe fn advance_scroll(hwnd: HWND, state: &RefCell<State>, now: Instant) {
         state.frame_pump.set_scrolling(moving);
         (changed, moving)
     };
+    // SAFETY: scroll targets are clamped via scroll_to before any native positioning.
     unsafe {
         if changed {
             position_controls(hwnd, state);
@@ -1954,13 +1988,18 @@ unsafe fn advance_scroll(hwnd: HWND, state: &RefCell<State>, now: Instant) {
     }
 }
 
+/// # Safety
+/// No obligations: pure arithmetic, marked `unsafe` only for uniformity with its callers.
 unsafe fn client_outer_size(width: i32, height: i32, dpi: u32) -> (i32, i32) {
     let _ = dpi;
     // The shared frame makes the entire outer rectangle client space.
     (width, height)
 }
 
+/// # Safety
+/// `hwnd`/`state` must be the live settings popup and its state; see the module-level ownership notes.
 unsafe fn initial_layout(hwnd: HWND, state: &RefCell<State>, anchor: POINT) -> Result<(), String> {
+    // SAFETY: hwnd is the live popup; the monitor query falls back to the window rect on failure.
     unsafe {
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
@@ -2004,6 +2043,8 @@ fn tracking_minimum(dpi: u32, work: RECT) -> POINT {
     }
 }
 
+/// # Safety
+/// `hwnd`/`state` must be the live settings popup and its state; see the module-level ownership notes.
 unsafe fn position_in_work_area(hwnd: HWND, rect: RECT, work: RECT, dpi: u32) {
     let minimum = tracking_minimum(dpi, work);
     let width = (rect.right - rect.left).clamp(minimum.x, (work.right - work.left).max(1));
@@ -2017,6 +2058,8 @@ unsafe fn position_in_work_area(hwnd: HWND, rect: RECT, work: RECT, dpi: u32) {
         width,
         height,
     );
+    // SAFETY: userdata is the heap Popup attached in show() and cleared in WM_NCDESTROY before the
+    // box is freed; accessed only on the creating UI thread.
     unsafe {
         let popup = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Popup);
         // SetWindowPos asks for tracking limits synchronously, possibly before
@@ -2035,7 +2078,11 @@ unsafe fn position_in_work_area(hwnd: HWND, rect: RECT, work: RECT, dpi: u32) {
     }
 }
 
+/// # Safety
+/// `hwnd`/`state` must be the live settings popup and its state; see the module-level ownership notes.
 unsafe fn reflow(hwnd: HWND, state: &RefCell<State>) -> Result<(), String> {
+    // SAFETY: rect is initialized stack storage; the temporary placement Cell answers the
+    // synchronous WM_GETMINMAXINFO during SetWindowPos (see fn).
     unsafe {
         let mut rect = RECT::default();
         GetClientRect(hwnd, &mut rect);
@@ -2075,6 +2122,8 @@ unsafe fn reflow(hwnd: HWND, state: &RefCell<State>) -> Result<(), String> {
     }
 }
 
+/// # Safety
+/// `hwnd`/`state` must be the live settings popup and its state; see the module-level ownership notes.
 unsafe fn position_controls(hwnd: HWND, state: &RefCell<State>) {
     let started = trace_start();
     let (mut positions, scale, layout, about, scroll_px) = {
@@ -2103,6 +2152,8 @@ unsafe fn position_controls(hwnd: HWND, state: &RefCell<State>) {
             (state.scroll * state.scale).round() as i32,
         )
     };
+    // SAFETY: the region cache is taken out before native calls and restored after; hwnds are live
+    // children created in show().
     unsafe {
         for section in SettingsSection::ALL {
             positions.push((
@@ -2280,6 +2331,8 @@ unsafe extern "system" fn proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // SAFETY: the State is heap-owned by the window and freed once in WM_NCDESTROY after the slot
+    // is cleared; this proc runs on the creating UI thread.
     unsafe {
         if message == WM_NCDESTROY {
             KillTimer(hwnd, UPDATE_POLL);

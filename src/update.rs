@@ -1242,10 +1242,13 @@ pub(crate) fn request_check(hwnd: HWND, channel: UpdateChannel, manual: bool) {
                 match outcome {
                     CheckOutcome::Ready => {
                         signal_ready();
+                        // SAFETY: hwnd_value is the island window captured at request_check start; the message carries
+                        // scalars only and is posted asynchronously.
                         unsafe {
                             PostMessageW(hwnd_value as HWND, WM_APP_UPDATE_READY, 0, 0);
                         }
                     }
+                    // SAFETY: same captured live hwnd as the ready post above; the status payload is a scalar code.
                     CheckOutcome::Status(result) if manual => unsafe {
                         PostMessageW(hwnd_value as HWND, WM_APP_UPDATE_STATUS, 1, result as isize);
                     },
@@ -1374,6 +1377,8 @@ pub(crate) fn run_apply_helper() {
             return;
         }
     };
+    // SAFETY: pid comes from the CLI argument; rights are minimal (synchronize + query-limited) and
+    // the handle is closed on all three paths below.
     let handle = unsafe {
         OpenProcess(
             PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -1382,6 +1387,8 @@ pub(crate) fn run_apply_helper() {
         )
     };
     if handle.is_null() {
+        // SAFETY: read immediately after the failing OpenProcess, before any other API call can
+        // overwrite it.
         let error = unsafe { GetLastError() };
         if error != ERROR_INVALID_PARAMETER {
             log(&format!(
@@ -1402,10 +1409,14 @@ pub(crate) fn run_apply_helper() {
             log(&format!(
                 "process {pid} is not HiyoDyna; refusing to apply the update"
             ));
+            // SAFETY: handle is the open process handle from above, closed exactly once on this path.
             unsafe { CloseHandle(handle) };
             return;
         }
+        // SAFETY: the handle stays pinned open across the wait so pid reuse cannot redirect it; closed
+        // immediately after.
         let wait = unsafe { WaitForSingleObject(handle, 30_000) };
+        // SAFETY: the same pinned process handle, closed exactly once after the wait.
         unsafe { CloseHandle(handle) };
         if wait != WAIT_OBJECT_0 {
             log("timed out waiting for HiyoDyna to exit");
@@ -1749,6 +1760,7 @@ fn signal_ready() {
 
 fn timestamp() -> String {
     let mut time = SYSTEMTIME::default();
+    // SAFETY: time is initialized stack SYSTEMTIME storage written by the call.
     unsafe { GetLocalTime(&mut time) };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
@@ -1764,27 +1776,35 @@ struct UpdateMutex {
 impl Drop for UpdateMutex {
     fn drop(&mut self) {
         if self.owned {
+            // SAFETY: handle is this helper's acquired named mutex, released on the acquiring thread (see
+            // UpdateMutex).
             unsafe { ReleaseMutex(self.handle) };
         }
+        // SAFETY: handle was created by CreateMutexW and not yet closed.
         unsafe { CloseHandle(self.handle) };
     }
 }
 
 fn acquire_update_mutex() -> Option<UpdateMutex> {
     let name = wide(UPDATE_MUTEX_NAME);
+    // SAFETY: name is a NUL-terminated wide() buffer living for the call; default security applies.
     let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
     if handle.is_null() {
         log(&format!(
             "could not create the update mutex (Windows error {})",
+            // SAFETY: read immediately after the failing CreateMutexW.
             unsafe { GetLastError() }
         ));
         return None;
     }
     // A newly created mutex is not owned because bInitialOwner is false.
     // WAIT_ABANDONED also transfers ownership to this thread.
+    // SAFETY: handle was just created above; on timeout or failure it is closed below without
+    // leaking.
     let wait = unsafe { WaitForSingleObject(handle, 60_000) };
     if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
         log("timed out waiting for another update helper");
+        // SAFETY: the just-created handle, closed when the wait did not acquire it.
         unsafe { CloseHandle(handle) };
         return None;
     }

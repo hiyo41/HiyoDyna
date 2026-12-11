@@ -35,6 +35,8 @@ fn system_reduced_motion() -> bool {
         SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
     };
     let mut enabled = 0_i32;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes a BOOL to pvParam and ignores uiParam; `enabled` is
+    // a valid, initialized, correctly sized BOOL for the duration of the synchronous call.
     let ok = unsafe {
         SystemParametersInfoW(
             SPI_GETCLIENTAREAANIMATION,

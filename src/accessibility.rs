@@ -34,12 +34,15 @@ fn safe_array_put_element(array: *mut SAFEARRAY, index: i32, value: &i32) -> Res
 
 #[cfg(not(test))]
 fn safe_array_put_element(array: *mut SAFEARRAY, index: i32, value: &i32) -> Result<()> {
+    // SAFETY: array is a caller-owned COM SAFEARRAY; index and value point at live stack storage
+    // for the synchronous call.
     unsafe { SafeArrayPutElement(array, &index, (value as *const i32).cast()) }
 }
 
 fn destroy_safe_array(array: *mut SAFEARRAY) {
     #[cfg(test)]
     SAFE_ARRAY_DESTROY_COUNT.with(|count| count.set(count.get() + 1));
+    // SAFETY: array is the caller-created SAFEARRAY (null is accepted by SafeArrayDestroy); destroyed exactly once here.
     unsafe {
         let _ = windows::Win32::System::Ole::SafeArrayDestroy(array);
     }
@@ -152,6 +155,7 @@ fn raise_focus(hwnd: usize, data: &Arc<Mutex<Data>>, target: Option<Option<u32>>
     }
     .into();
     // UIA can call back into the provider synchronously. Never hold Data's lock here.
+    // SAFETY: provider is a live COM object owned for this call; the event id is a UIA constant.
     let _ = unsafe { UiaRaiseAutomationEvent(&provider, UIA_AutomationFocusChangedEventId) };
 }
 
@@ -193,9 +197,13 @@ impl Host {
         let data = Arc::new(Mutex::new(Data {
             alive: true,
             scale: 1.0,
+            // SAFETY: GetFocus only reads this thread's focus window; hwnd is the host window just passed
+            // to new().
             native_focused: unsafe { GetFocus() == hwnd },
             ..Default::default()
         }));
+        // SAFETY: hwnd is the host window created on this thread; refdata is the Arc stored in Host and
+        // removed in Drop before it dies (see callback).
         unsafe {
             SetWindowSubclass(hwnd, Some(callback), 41, Arc::as_ptr(&data) as usize);
         }
@@ -281,6 +289,8 @@ impl Host {
                 .map(|n| n.action.clone());
             if let Some(action) = action {
                 d.actions.push(action);
+                // SAFETY: hwnd is this thread's live window; PostMessageW is asynchronous and carries only
+                // scalar parameters.
                 if unsafe { PostMessageW(self.hwnd as _, MESSAGE, 0, 0) } == 0 {
                     d.actions.pop();
                 }
@@ -317,6 +327,8 @@ impl Drop for Host {
             d.alive = false;
             d.nodes.clear();
         }
+        // SAFETY: pairs the SetWindowSubclass in new() on the same UI thread; after this returns the
+        // callback can no longer run.
         unsafe {
             RemoveWindowSubclass(self.hwnd as _, Some(callback), 41);
         }
@@ -336,7 +348,7 @@ unsafe extern "system" fn callback(
         || message == WM_KILLFOCUS
     {
         let ptr = data as *const Mutex<Data>;
-        // Host keeps this allocation alive until the subclass is removed on the UI thread.
+        // SAFETY: Host keeps this allocation alive until the subclass is removed on the UI thread.
         let data = unsafe {
             Arc::increment_strong_count(ptr);
             Arc::from_raw(ptr)
@@ -347,6 +359,7 @@ unsafe extern "system" fn callback(
                 .ok()
                 .and_then(|mut d| d.native_focus(message == WM_SETFOCUS));
             raise_focus(hwnd as usize, &data, target);
+            // SAFETY: standard subclass forwarding with the message's own parameters.
             return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
         }
         let provider: IRawElementProviderSimple = Element {
@@ -355,11 +368,14 @@ unsafe extern "system" fn callback(
             id: None,
         }
         .into();
+        // SAFETY: provider wraps the reconstructed Arc for this call; wparam/lparam are the
+        // system-supplied WM_GETOBJECT values.
         return unsafe {
             UiaReturnRawElementProvider(HWND(hwnd), WPARAM(wparam), LPARAM(lparam), &provider)
         }
         .0;
     }
+    // SAFETY: standard subclass forwarding with the message's own parameters.
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
@@ -407,6 +423,8 @@ impl Element {
             return Err(windows::core::HRESULT(UIA_E_INVALIDOPERATION as i32).into());
         }
         d.actions.push(action);
+        // SAFETY: hwnd is this thread's live window; PostMessageW is asynchronous and carries only
+        // scalar parameters.
         if unsafe { PostMessageW(self.hwnd as _, MESSAGE, 0, 0) } == 0 {
             d.actions.pop();
             return Err(windows::core::Error::from_thread());
@@ -476,6 +494,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
     }
     fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
         if self.id.is_none() {
+            // SAFETY: hwnd is this provider's live host window.
             unsafe { UiaHostProviderFromHwnd(HWND(self.hwnd as _)) }
         } else {
             Err(windows::core::Error::empty())
@@ -521,6 +540,8 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
         let Some(id) = self.id else {
             return Ok(null_mut());
         };
+        // SAFETY: the created array's ownership transfers to the runtime id; destroyed on every failure
+        // path below.
         unsafe {
             let array = SafeArrayCreateVector(VT_I4, 0, 2);
             if array.is_null() {
@@ -586,6 +607,8 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
                 d.actions.push(Action::Focus);
             }
             let target = d.focus(self.id);
+            // SAFETY: hwnd is this thread's live window; PostMessageW is asynchronous and carries only
+            // scalar parameters.
             if unsafe { PostMessageW(self.hwnd as _, MESSAGE, 0, 0) } == 0 {
                 d.focused = previous_focused;
                 d.pending_focus = previous_pending;

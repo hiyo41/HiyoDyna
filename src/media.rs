@@ -988,6 +988,8 @@ fn authoritative_timeline(
 }
 
 fn initialize_apartment() -> bool {
+    // SAFETY: first RoInitialize on this freshly spawned thread; RoUninitialize is paired in
+    // Apartment::drop after run() drops all COM values.
     unsafe {
         windows::Win32::System::WinRT::RoInitialize(
             windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
@@ -997,6 +999,8 @@ fn initialize_apartment() -> bool {
 }
 
 fn uninitialize_apartment() {
+    // SAFETY: paired with the successful initialize_apartment on this thread; only reached while
+    // the initialized flag is held (see run_in_apartment).
     unsafe { windows::Win32::System::WinRT::RoUninitialize() }
 }
 

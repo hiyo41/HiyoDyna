@@ -21,6 +21,7 @@ pub(crate) struct WindowSurface {
 
 impl WindowSurface {
     pub(crate) fn new() -> Option<Self> {
+        // SAFETY: a null DC selects a screen-compatible DC; the result is null-checked immediately below.
         let dc =
             unsafe { windows_sys::Win32::Graphics::Gdi::CreateCompatibleDC(std::ptr::null_mut()) };
         if dc.is_null() {
@@ -65,6 +66,8 @@ impl WindowSurface {
             },
             ..Default::default()
         };
+        // SAFETY: the DIB/DC were just created above; the old bitmap is deleted only after the new one
+        // is successfully selected.
         unsafe {
             let mut bits = std::ptr::null_mut();
             let bitmap = CreateDIBSection(
@@ -103,12 +106,16 @@ impl WindowSurface {
             return &mut [];
         }
         // Finish any batched GDI reads before the software renderer writes again.
+        // SAFETY: GdiFlush above makes device writes visible to the CPU; bits/size are set only by a
+        // successful resize, so len > 0 implies a valid size.0*size.1*4 buffer.
         unsafe {
             windows_sys::Win32::Graphics::Gdi::GdiFlush();
             std::slice::from_raw_parts_mut(self.pixels, self.len)
         }
     }
 
+    /// # Safety
+    /// `dc` must be a compatible live device context for this surface; `dirty` is clamped to the surface.
     pub(crate) unsafe fn present(&mut self, dc: HDC, dirty: RECT) {
         #[cfg(test)]
         {
@@ -120,6 +127,8 @@ impl WindowSurface {
         let right = dirty.right.clamp(left, self.size.0 as i32);
         let bottom = dirty.bottom.clamp(top, self.size.1 as i32);
         if right > left && bottom > top {
+            // SAFETY: the dirty rect is clamped to the surface in present() before this BitBlt; the source
+            // DC holds the selected DIB.
             unsafe {
                 BitBlt(
                     dc,
@@ -140,6 +149,8 @@ impl WindowSurface {
 impl Drop for WindowSurface {
     fn drop(&mut self) {
         use windows_sys::Win32::Graphics::Gdi::*;
+        // SAFETY: dc/bitmap/original are the fields created by new()/resize(); restore-then-delete
+        // order matches their creation order.
         unsafe {
             if !self.original.is_null() {
                 SelectObject(self.dc, self.original);
@@ -173,8 +184,12 @@ pub(crate) struct FramePump {
 
 unsafe extern "system" fn frame_callback(_: u32, _: u32, user: usize, _: usize, _: usize) {
     // TIME_KILL_SYNCHRONOUS keeps this allocation alive until callbacks finish.
+    // SAFETY: user is the Box<FrameWakeup> from FramePump::start; it lives until stop()'s
+    // synchronous kill returns (see the lifetime note above).
     let wakeup = unsafe { &*(user as *const FrameWakeup) };
     if !wakeup.pending.swap(true, Ordering::AcqRel)
+        // SAFETY: hwnd/generation were written into the FrameWakeup before timer creation; PostMessageW
+        // is asynchronous.
         && unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                 wakeup.hwnd,
@@ -221,6 +236,8 @@ impl FramePump {
         self.scrolling = active;
     }
 
+    /// # Safety
+    /// `hwnd` must be a live window on this thread and must outlive the pump; `stop` (or Drop) must run before it is destroyed.
     pub(crate) unsafe fn start(&mut self, hwnd: HWND) {
         use windows_sys::Win32::Media::*;
         use windows_sys::Win32::UI::WindowsAndMessaging::SetTimer;
@@ -230,6 +247,8 @@ impl FramePump {
         }
         self.wakeup.hwnd = hwnd;
         self.wakeup.generation = NEXT.fetch_add(1, Ordering::Relaxed).max(1);
+        // SAFETY: timeBeginPeriod is paired with timeEndPeriod on every failure path below
+        // (period_active flag).
         unsafe {
             if timeBeginPeriod(1) == 0 {
                 let timer = timeSetEvent(
@@ -254,9 +273,13 @@ impl FramePump {
         }
     }
 
+    /// # Safety
+    /// Takes `&mut self`; no additional caller obligations.
     pub(crate) unsafe fn stop(&mut self) {
         use windows_sys::Win32::Media::{timeEndPeriod, timeKillEvent};
         self.set_scrolling(false);
+        // SAFETY: source is taken exactly once (stop is idempotent); the kill is synchronous so no
+        // callback can touch freed state afterwards.
         unsafe {
             match self.source.take() {
                 Some(FrameSource::Multimedia(timer)) => {
@@ -279,7 +302,7 @@ impl FramePump {
                 if message == windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER && wparam == timer)
     }
 
-    pub(crate) unsafe fn should_draw(&mut self, now: Instant) -> bool {
+    pub(crate) fn should_draw(&mut self, now: Instant) -> bool {
         self.wakeup.pending.store(false, Ordering::Release);
         // The 16 ms timer can post a catch-up message while a frame is still
         // painting. Keep one display interval between frames instead of letting
@@ -297,6 +320,7 @@ impl FramePump {
 
 impl Drop for FramePump {
     fn drop(&mut self) {
+        // SAFETY: stop() is idempotent and only touches fields owned by this FramePump.
         unsafe {
             self.stop();
         }
@@ -429,8 +453,12 @@ impl NoticeCopy {
     }
 }
 
+/// # Safety
+/// `hwnd` must be a live utility window on this thread.
 pub(crate) unsafe fn style_window(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    // SAFETY: hwnd is the caller's live utility window; style get/set failures are tolerated by
+    // design (see fn).
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -814,6 +842,8 @@ pub(crate) fn wrapped_text(c: &mut Canvas<'_>, text: &str, rect: Rect, size: f32
     }
 }
 
+/// # Safety
+/// `hwnd` must be a live window; the query only reads.
 pub(crate) unsafe fn pointer_inside(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
@@ -851,6 +881,7 @@ pub(crate) unsafe extern "system" fn hover_proc(
     };
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    // SAFETY: standard subclass proc: hwnd/data are the subclassed live window and its refdata.
     unsafe {
         if message == WM_MOUSEMOVE {
             let mut track = TRACKMOUSEEVENT {
@@ -942,6 +973,8 @@ pub(crate) fn result_row(
     }
 }
 
+/// # Safety
+/// `pixels` must be exactly `size.0 * size.1 * 4` bytes of premultiplied BGRA, and `dc` must be a compatible live DC for `size`.
 pub(crate) unsafe fn blit(
     dc: windows_sys::Win32::Graphics::Gdi::HDC,
     pixels: &[u8],
@@ -960,6 +993,8 @@ pub(crate) unsafe fn blit(
         },
         ..Default::default()
     };
+    // SAFETY: caller contract: pixels is exactly size.0*size.1*4 premultiplied BGRA and dc is a
+    // compatible live DC (see fn Safety docs).
     unsafe {
         StretchDIBits(
             dc,
@@ -1005,6 +1040,7 @@ mod notices {
 
     impl Drop for Notice {
         fn drop(&mut self) {
+            // SAFETY: font/brush are the handles owned by this Notice, deleted exactly once here.
             unsafe {
                 if !self.font.get().is_null() {
                     DeleteObject(self.font.get());
@@ -1021,6 +1057,8 @@ mod notices {
     }
 
     unsafe fn relabel(hwnd: HWND) {
+        // SAFETY: userdata is the heap Notice owned by the window (GWLP_USERDATA), null-checked
+        // immediately below.
         unsafe {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Notice;
             if ptr.is_null() {
@@ -1075,6 +1113,8 @@ mod notices {
     pub(crate) fn refresh_language() {
         let windows = WINDOWS.with(|windows| windows.borrow().clone());
         for hwnd in windows {
+            // SAFETY: hwnd values come from the registry of live notice windows and are re-checked with
+            // IsWindow inside.
             unsafe {
                 if IsWindow(hwnd) != 0 {
                     relabel(hwnd);
@@ -1099,6 +1139,7 @@ mod notices {
     }
 
     unsafe fn layout(hwnd: HWND) {
+        // SAFETY: rect is initialized stack storage; hwnd is a live notice window.
         unsafe {
             let mut rect = RECT::default();
             GetClientRect(hwnd, &mut rect);
@@ -1125,6 +1166,8 @@ mod notices {
     }
 
     unsafe fn set_font(hwnd: HWND) {
+        // SAFETY: userdata is the heap Notice owned by the window (GWLP_USERDATA), null-checked
+        // immediately below.
         unsafe {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Notice;
             if ptr.is_null() {
@@ -1166,6 +1209,8 @@ mod notices {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        // SAFETY: userdata is the heap Notice set at creation and cleared in WM_NCDESTROY before the
+        // box drops.
         unsafe {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Notice;
             if message == WM_NCDESTROY {
@@ -1315,6 +1360,8 @@ mod notices {
                 .collect(),
         };
         let message = copy.render();
+        // SAFETY: every pointer/handle created here is null-checked, transferred to GWLP_USERDATA, or
+        // released on the failure paths below.
         unsafe {
             let instance = GetModuleHandleW(null());
             let class = wide("HiyoDynaNotice");
@@ -1416,6 +1463,8 @@ mod notices {
 
     pub(crate) fn translate_message(message: &MSG) -> bool {
         let windows = WINDOWS.with(|windows| windows.borrow().clone());
+        // SAFETY: hwnd values are snapshots of live notice windows; descendants are re-validated by the
+        // Win32 calls themselves.
         unsafe {
             for hwnd in windows {
                 if message.hwnd != hwnd && IsChild(hwnd, message.hwnd) == 0 {
@@ -1438,6 +1487,8 @@ mod notices {
 
     /// Only for startup failure, when no application dispatcher remains active.
     pub(crate) fn wait_for_notices() {
+        // SAFETY: message is initialized stack storage (MSG::default); the queue belongs to this
+        // thread.
         unsafe {
             let mut message = MSG::default();
             while WINDOWS.with(|windows| !windows.borrow().is_empty()) {
@@ -2035,11 +2086,9 @@ mod tests {
         assert!(!pump.is_frame(WM_APP + 10, 0));
         assert!(!pump.is_frame(WM_TIMER, 0));
         let now = Instant::now();
-        unsafe {
-            assert!(pump.should_draw(now));
-            assert!(!pump.should_draw(now + Duration::from_millis(13)));
-            assert!(pump.should_draw(now + Duration::from_millis(15)));
-        }
+        assert!(pump.should_draw(now));
+        assert!(!pump.should_draw(now + Duration::from_millis(13)));
+        assert!(pump.should_draw(now + Duration::from_millis(15)));
     }
 
     #[test]

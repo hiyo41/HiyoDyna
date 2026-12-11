@@ -353,6 +353,8 @@ impl TextLayer {
         if font.is_null() {
             return 0.0;
         }
+        // SAFETY: dc is the owned scratch DC; font was just created by label_font and is deleted below
+        // after the restore.
         unsafe {
             let previous = SelectObject(self.dc, font);
             let width = text_extent(self.dc, text).0 as f32 / (SUPERSAMPLE_SCALE * self.scale);
@@ -366,6 +368,8 @@ impl TextLayer {
         if font.is_null() {
             return None;
         }
+        // SAFETY: same selection discipline as label_advance: owned DC, just-created font,
+        // restore-then-delete below.
         let previous = unsafe { SelectObject(self.dc, font) };
         let (width, height) = text_extent(self.dc, text);
         let advance = (width.max(1) as usize).div_ceil(TEXT_SUPERSAMPLE);
@@ -381,9 +385,12 @@ impl TextLayer {
             draw_text(self.dc, text, self.origin, self.origin);
             // Keep the measured cell and baseline, plus ink that overhangs either side.
             // Its offset keeps separately colored fragments at the original advance origin.
+            // SAFETY: flush only; no pointers are involved.
             unsafe {
                 GdiFlush();
             }
+            // SAFETY: bits is the owned DIB set only by a successful scratch creation, flushed immediately
+            // above; length is scratch_size.0*scratch_size.1*4.
             let pixels = unsafe {
                 std::slice::from_raw_parts(
                     self.bits,
@@ -427,6 +434,7 @@ impl TextLayer {
         } else {
             None
         };
+        // SAFETY: previous/font are the pair selected at fn entry; restore happens before the delete.
         unsafe {
             SelectObject(self.dc, previous);
             DeleteObject(font);
@@ -862,6 +870,7 @@ impl TextLayer {
         let height = self.scratch_size.1 as usize;
         // SAFETY: Flush queued GDI writes before reading our mapped DIB.
         unsafe { GdiFlush() };
+        // SAFETY: bits is the owned DIB of scratch_size.0 * scratch_size.1 pixels, flushed immediately above.
         let pixels = unsafe { std::slice::from_raw_parts(self.bits, width * height * 4) };
         let mut min_x = width;
         let mut min_y = height;
@@ -969,6 +978,8 @@ fn supersampled(design_px: f32, scale: f32) -> u32 {
     (design_px * scale * SUPERSAMPLE_SCALE).ceil().max(1.0) as u32
 }
 
+/// # Safety
+/// `dc` must be a live compatible device context; the returned `bits` pointer is valid until the caller deletes the bitmap through `dc`.
 unsafe fn create_scratch_bitmap(dc: HDC, size: (u32, u32)) -> Option<(HBITMAP, *mut u8)> {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {

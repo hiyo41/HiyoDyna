@@ -16,6 +16,8 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> Result<[u8; 32], String> {
     }
     let mut algorithm: BCRYPT_ALG_HANDLE = std::ptr::null_mut();
     let status =
+        // SAFETY: &mut algorithm is a valid out-pointer; the algorithm id is a static literal; the
+        // handle is closed below on every path after a successful open.
         unsafe { BCryptOpenAlgorithmProvider(&mut algorithm, BCRYPT_SHA256_ALGORITHM, null(), 0) };
     if status < 0 {
         return Err(format!(
@@ -24,6 +26,8 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> Result<[u8; 32], String> {
     }
 
     let mut digest = [0u8; 32];
+    // SAFETY: open succeeded (checked above); length is at most u32::MAX (guard at the top); the
+    // digest buffer is exactly 32 bytes; a null/0 hash-object is BCryptHash's documented one-shot form.
     let status = unsafe {
         BCryptHash(
             algorithm,
@@ -35,6 +39,8 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> Result<[u8; 32], String> {
             digest.len() as u32,
         )
     };
+    // SAFETY: the algorithm handle is open at this point on every path and is closed exactly once
+    // here.
     unsafe { BCryptCloseAlgorithmProvider(algorithm, 0) };
     if status < 0 {
         return Err(format!("could not hash the data (NTSTATUS {status:#x})"));

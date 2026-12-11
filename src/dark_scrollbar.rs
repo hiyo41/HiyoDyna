@@ -27,7 +27,14 @@ fn wide(value: &str) -> Vec<u16> {
 }
 
 impl DarkMode {
+    /// Loads the uxtheme dark-mode entry points, gated on the build research at the top of this file.
+    ///
+    /// # Safety
+    /// Establishes its own invariants (build gates, null checks, module retention on success).
     unsafe fn load() -> Result<Self, &'static str> {
+        // SAFETY: each transmuted pointer targets the documented export for the gated build (header
+        // lines 1-5; ordinal behaviour at build >= 18362); every GetProcAddress result is null-checked first;
+        // uxtheme stays loaded on success so cached pointers outlive all calls.
         unsafe {
             let ntdll = GetModuleHandleW(wide("ntdll.dll").as_ptr());
             if ntdll.is_null() {
@@ -88,6 +95,8 @@ impl DarkMode {
 /// Process-wide opt-in, once at startup; also supports isolated hidden fixtures.
 pub(crate) fn initialize() -> bool {
     DARK_MODE
+        // SAFETY: DarkMode::load establishes its own invariants; the outcome is cached once in the
+        // OnceLock.
         .get_or_init(|| match unsafe { DarkMode::load() } {
             Ok(api) => Some(api),
             Err(reason) => {
@@ -99,7 +108,12 @@ pub(crate) fn initialize() -> bool {
 }
 
 /// Keep native input/geometry/providers; theme the tracker instead of repainting it.
+///
+/// # Safety
+/// `hwnd` must be a live window on this thread; the API pointers stay valid because `load` retains uxtheme for the process lifetime.
 pub(crate) unsafe fn apply(hwnd: HWND) -> bool {
+    // SAFETY: hwnd is re-checked live with IsWindow; api pointers stay valid because load() retains
+    // uxtheme for the process lifetime on success.
     unsafe {
         if hwnd.is_null() || IsWindow(hwnd) == 0 || !initialize() {
             return false;

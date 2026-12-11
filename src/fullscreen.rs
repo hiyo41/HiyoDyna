@@ -53,6 +53,8 @@ pub(crate) fn foreground_covers_island(island: HWND) -> bool {
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    // SAFETY: GetForegroundWindow only reads the foreground handle; every use below compares plain
+    // values.
     unsafe {
         let foreground = GetForegroundWindow();
         if foreground.is_null()

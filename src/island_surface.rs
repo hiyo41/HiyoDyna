@@ -64,7 +64,11 @@ pub(crate) fn adjacent_rect(body: RECT, work: RECT, size: (i32, i32), gap: i32) 
     )
 }
 
+/// # Safety
+/// `rect` should come from a live window or monitor query; it is only read.
 pub(crate) unsafe fn work_area(rect: RECT) -> RECT {
+    // SAFETY: info is zero-initialized stack storage; cbSize is set inside this block before the
+    // query.
     unsafe {
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -78,7 +82,10 @@ pub(crate) unsafe fn work_area(rect: RECT) -> RECT {
     }
 }
 
+/// # Safety
+/// `hwnd` and `owner` must be live windows owned by the calling UI thread for the duration of the call.
 pub(crate) unsafe fn place(hwnd: HWND, owner: HWND, size: (f32, f32)) {
+    // SAFETY: rects are initialized stack values; hwnd is the caller's live surface window.
     unsafe {
         let mut body = RECT::default();
         if !owner.is_null() && IsWindow(owner) != 0 {

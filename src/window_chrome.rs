@@ -98,11 +98,15 @@ mod native {
         matches!(id, MINIMIZE | MAXIMIZE | CLOSE)
     }
 
+    /// # Safety
+    /// `hwnd` must be a live window without chrome already installed (double-install is rejected); on `Err` the caller must destroy the window.
     pub(crate) unsafe fn install(
         hwnd: HWND,
         resizable: bool,
         minimize: bool,
     ) -> Result<(), String> {
+        // SAFETY: hwnd is the caller's live utility window; the Chrome box's ownership passes to the
+        // subclass refdata and is reclaimed in WM_NCDESTROY.
         unsafe {
             let scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
             let settings = crate::settings::Settings::load();
@@ -170,6 +174,8 @@ mod native {
         }
     }
 
+    /// # Safety
+    /// `hwnd` must be a window with chrome installed by `install`.
     pub(crate) unsafe fn set_accent(hwnd: HWND, accent: [u8; 3]) {
         // SAFETY: the dialog's subclass receives this synchronously on its UI
         // thread. Avoid GetWindowSubclass, absent from older common controls.
@@ -183,7 +189,11 @@ mod native {
         }
     }
 
+    /// # Safety
+    /// `hwnd` must have chrome installed; missing buttons are tolerated.
     pub(crate) unsafe fn refresh(hwnd: HWND) {
+        // SAFETY: buttons are the named child controls created by install(); null buttons are skipped
+        // in the loop.
         unsafe {
             for (id, name) in [
                 (MINIMIZE, "Minimize"),
@@ -211,6 +221,8 @@ mod native {
     }
 
     unsafe fn arrange(hwnd: HWND, chrome: &Chrome) {
+        // SAFETY: hwnd is the live utility window; region ownership transfers only on SetWindowRgn
+        // success below.
         unsafe {
             let scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
             let mut rect = RECT::default();
@@ -270,6 +282,8 @@ mod native {
         _id: usize,
         data: usize,
     ) -> LRESULT {
+        // SAFETY: data is the Chrome pointer installed by install(); WM_NCDESTROY reclaims it before
+        // default processing.
         unsafe {
             if message == WM_NCDESTROY {
                 // Own the allocation before the final default processing and
@@ -503,6 +517,8 @@ mod native {
     }
 
     unsafe fn toggle(hwnd: HWND, chrome: &Chrome) {
+        // SAFETY: chrome is the installed Chrome for this live window; the motion borrow ends before
+        // SetWindowPos below.
         unsafe {
             if !chrome.resizable {
                 return;
@@ -552,7 +568,10 @@ mod native {
 
     /// Expands a resizable utility window unless it is already expanded.
     /// Used when a window should open expanded by default.
+    /// # Safety
+    /// `hwnd` must be a chrome-installed live window.
     pub(crate) unsafe fn maximize(hwnd: HWND) {
+        // SAFETY: goes through the real SC_MAXIMIZE command path on this live window.
         unsafe {
             if !expanded(hwnd) {
                 SendMessageW(hwnd, WM_COMMAND, MAXIMIZE as usize, 0);

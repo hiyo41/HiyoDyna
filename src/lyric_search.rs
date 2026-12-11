@@ -321,6 +321,8 @@ mod native {
     }
 
     unsafe fn results(hwnd: HWND) -> HWND {
+        // SAFETY: GetDlgItem runs on the live dialog; a null viewport falls back to the dialog handle
+        // itself.
         unsafe {
             let viewport = GetDlgItem(hwnd, RESULTS_VIEWPORT);
             GetDlgItem(if viewport.is_null() { hwnd } else { viewport }, RESULTS)
@@ -339,6 +341,8 @@ mod native {
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
             };
             use windows::Win32::UI::Accessibility::CAccPropServices;
+            // SAFETY: COM apartment init is balanced by Drop; service is assigned only on CoCreateInstance
+            // success, before Ok is returned.
             unsafe {
                 let mut annotation = Self {
                     list,
@@ -356,6 +360,8 @@ mod native {
 
         unsafe fn update(&self, label: &str) -> windows::core::Result<()> {
             use windows::Win32::UI::Accessibility::{Name_Property_GUID, PROPID_ACC_NAME};
+            // SAFETY: service is Some iff new() returned Ok (assigned before Ok); name is a NUL-terminated
+            // wide() buffer living through both calls.
             unsafe {
                 let name = wide(label);
                 for property in [PROPID_ACC_NAME, Name_Property_GUID] {
@@ -378,6 +384,8 @@ mod native {
     impl Drop for ResultsName {
         fn drop(&mut self) {
             use windows::Win32::UI::Accessibility::{Name_Property_GUID, PROPID_ACC_NAME};
+            // SAFETY: service, if any, is owned by this ResultsName; window liveness is checked before
+            // clearing props.
             unsafe {
                 if let Some(service) = self.service.take() {
                     if IsWindow(self.list) != 0 {
@@ -398,6 +406,8 @@ mod native {
     }
 
     unsafe fn name_results(hwnd: HWND, label: &str) -> bool {
+        // SAFETY: COM work runs outside the RefCell borrow; list comes from results() on the live
+        // dialog.
         unsafe {
             let list = results(hwnd);
             SetWindowTextW(list, wide(label).as_ptr());
@@ -427,6 +437,8 @@ mod native {
     // parent. Native item rectangles, input and accessibility stay on one HWND;
     // no separately painted or manually hit-tested representation is needed.
     unsafe fn install_results_viewport(hwnd: HWND) -> bool {
+        // SAFETY: every failure path destroys the partial tree or leaves it destroyable; created
+        // handles are owned by the dialog.
         unsafe {
             let instance = GetModuleHandleW(null());
             let class_name = wide("HiyoDynaResultViewport");
@@ -481,6 +493,8 @@ mod native {
     }
 
     unsafe fn results_metrics(hwnd: HWND) -> (HWND, i32, i32, f32) {
+        // SAFETY: viewport obtained from the live dialog; all extents come from initialized stack
+        // values.
         unsafe {
             let viewport = GetDlgItem(hwnd, RESULTS_VIEWPORT);
             let mut rect = RECT::default();
@@ -498,6 +512,8 @@ mod native {
 
     unsafe fn position_results(hwnd: HWND) {
         let started = native_ui::trace_start();
+        // SAFETY: no borrow is held across SendMessageW (scoped access); row heights are at least 1 via
+        // results_metrics.
         unsafe {
             let (viewport, row, height, max) = results_metrics(hwnd);
             if viewport.is_null() {
@@ -606,6 +622,8 @@ mod native {
     }
 
     unsafe fn stop_results_timer(hwnd: HWND) {
+        // SAFETY: timer belongs to this dialog; the access closure performs no synchronous dispatch
+        // (verified discipline).
         unsafe {
             access(hwnd, |state| {
                 state.frame_pump.set_scrolling(false);
@@ -618,6 +636,8 @@ mod native {
     }
 
     unsafe fn animate_results(hwnd: HWND) {
+        // SAFETY: same scoped-access discipline as stop_results_timer; start time read under the
+        // borrow, native call after.
         unsafe {
             let start = access(hwnd, |state| {
                 state.results_scroll.moving() && !state.results_timer
@@ -645,6 +665,7 @@ mod native {
     }
 
     unsafe fn tick_results(hwnd: HWND, now: Instant) {
+        // SAFETY: same scoped-access discipline; loading flag copied out before any native call.
         unsafe {
             let loading = access(hwnd, |state| {
                 if let Some(started) = state.loading_since {
@@ -680,6 +701,7 @@ mod native {
     }
 
     unsafe fn reveal_result(hwnd: HWND) {
+        // SAFETY: metrics are at-least-1 guarded; sentinel wheel lines are handled before indexing.
         unsafe {
             let (_, row, height, max) = results_metrics(hwnd);
             let selected = SendMessageW(results(hwnd), LB_GETCURSEL, 0, 0);
@@ -704,6 +726,7 @@ mod native {
     }
 
     unsafe fn wheel_results(hwnd: HWND, wparam: WPARAM, now: Instant) {
+        // SAFETY: metrics are at-least-1 guarded; HIWORD truncation to i16 wheel delta is intentional.
         unsafe {
             let (_, row, height, max) = results_metrics(hwnd);
             let mut lines = 3_u32;
@@ -730,6 +753,8 @@ mod native {
     // its light system rendering. The list's native row scrollbar remains
     // clipped, retaining its UIA provider and row-to-pixel mapping.
     unsafe fn paint_viewport_scrollbar(hwnd: HWND, dc: HDC) {
+        // SAFETY: SCROLLBARINFO is fully initialized (cbSize set) before the query; GDI objects are
+        // released in select/restore order.
         unsafe {
             let mut bar = SCROLLBARINFO {
                 cbSize: std::mem::size_of::<SCROLLBARINFO>() as u32,
@@ -776,6 +801,8 @@ mod native {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        // SAFETY: subclass proc for the live viewport child; owner is obtained synchronously via
+        // GetParent.
         unsafe {
             let owner = GetParent(hwnd);
             match message {
@@ -857,6 +884,8 @@ mod native {
         _id: usize,
         owner: usize,
     ) -> LRESULT {
+        // SAFETY: owner is the live dialog from the subclass chain; the results_syncing gate prevents
+        // reentry loops.
         unsafe {
             let owner = owner as HWND;
             match message {
@@ -977,6 +1006,9 @@ mod native {
     // The closure must only read/mutate Rust state. No Win32 calls while borrowed:
     // control creation, text changes, and destruction can reenter the window proc.
     unsafe fn access<T>(hwnd: HWND, f: impl FnOnce(&mut State) -> T) -> Option<T> {
+        // SAFETY: userdata is null-checked immediately below; userdata is the heap State attached at
+        // creation and cleared in WM_NCDESTROY before the box is freed; accessed only on the creating UI
+        // thread.
         unsafe {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<State>;
             if ptr.is_null() {
@@ -987,6 +1019,8 @@ mod native {
     }
 
     unsafe fn text(hwnd: HWND, id: i32, value: &str) {
+        // SAFETY: STATUS handle comes from GetDlgItem on the live dialog; text is stored in State
+        // first.
         unsafe {
             if id == STATUS {
                 status(hwnd, value, None);
@@ -1027,6 +1061,7 @@ mod native {
                 },
             )
         };
+        // SAFETY: scoped access only; no dispatch while borrowed.
         unsafe {
             access(hwnd, |state| {
                 state.status = label.clone();
@@ -1085,6 +1120,7 @@ mod native {
     }
 
     unsafe fn invalidate_loading(hwnd: HWND) {
+        // SAFETY: client rect is initialized stack storage on the live dialog.
         unsafe {
             let mut client = RECT::default();
             GetClientRect(hwnd, &mut client);
@@ -1130,6 +1166,7 @@ mod native {
     }
 
     unsafe fn input(hwnd: HWND, id: i32) -> String {
+        // SAFETY: the read length is bounded by the API's own nMax contract (see fn).
         unsafe {
             let control = GetDlgItem(hwnd, id);
             let mut buffer = vec![0; GetWindowTextLengthW(control).max(0) as usize + 1];
@@ -1141,6 +1178,7 @@ mod native {
     }
 
     unsafe fn apply_enabled(hwnd: HWND, enabled: bool) {
+        // SAFETY: focus is rescued before disabling; handles are live dialog children.
         unsafe {
             let has_target =
                 access(hwnd, |state| !state.session.target.key.is_empty()).unwrap_or(false);
@@ -1167,6 +1205,7 @@ mod native {
     }
 
     unsafe fn clear_results(hwnd: HWND) {
+        // SAFETY: cache is cleared before position_results can paint; runs on the UI thread.
         unsafe {
             stop_results_timer(hwnd);
             access(hwnd, |state| {
@@ -1180,6 +1219,8 @@ mod native {
     }
 
     unsafe fn reset(hwnd: HWND, snapshot: &MediaSnapshot) {
+        // SAFETY: suppress_edits is set before the SetWindowTextW pair and cleared after, so
+        // synchronous EN_CHANGE is ignored.
         unsafe {
             access(hwnd, |state| {
                 state.session.replace(target(snapshot));
@@ -1210,6 +1251,7 @@ mod native {
     }
 
     unsafe fn edited(hwnd: HWND) {
+        // SAFETY: generation close and result clearing happen under the same scoped access.
         unsafe {
             let changed = access(hwnd, |state| {
                 if state.suppress_edits {
@@ -1233,6 +1275,7 @@ mod native {
     }
 
     unsafe fn search(hwnd: HWND) {
+        // SAFETY: title/artist are read from live edit controls; job and spawn discipline per F23.
         unsafe {
             let title = input(hwnd, TITLE);
             let artist = input(hwnd, ARTIST);
@@ -1292,6 +1335,8 @@ mod native {
     }
 
     unsafe fn fetch(hwnd: HWND) {
+        // SAFETY: session reads happen under scoped access; the index is bounds-checked via
+        // select().get().
         unsafe {
             if !access(hwnd, |state| !state.session.target.key.is_empty()).unwrap_or(false) {
                 text(
@@ -1382,6 +1427,8 @@ mod native {
     }
 
     unsafe fn poll(hwnd: HWND) {
+        // SAFETY: reap and poll run inside one borrow; the Selected arm returns without touching the
+        // dead HWND (see fn).
         unsafe {
             let events = access(hwnd, |state| {
                 state.search_worker.reap();
@@ -1494,6 +1541,7 @@ mod native {
     }
 
     unsafe fn scale(hwnd: HWND) -> f64 {
+        // SAFETY: hwnd is the live dialog; DPI is clamped to at least 96 so scale stays >= 1.
         unsafe { f64::from(GetDpiForWindow(hwnd).max(96)) / 96.0 }
     }
 
@@ -1502,6 +1550,8 @@ mod native {
     }
 
     unsafe fn work_area(rect: &RECT) -> RECT {
+        // SAFETY: monitor is derived from the rect with a NEAREST fallback; MONITORINFO cbSize is set
+        // before the query.
         unsafe {
             let monitor = MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
@@ -1694,6 +1744,7 @@ mod native {
     }
 
     unsafe fn resize_surface(hwnd: HWND) {
+        // SAFETY: compose_background only touches window-owned surface state.
         unsafe {
             compose_background(hwnd);
         }
@@ -1701,6 +1752,7 @@ mod native {
 
     unsafe fn compose_background(hwnd: HWND) {
         let started = native_ui::trace_start();
+        // SAFETY: rect is initialized stack storage; the surface resize guard precedes the pixel copy.
         unsafe {
             let mut rect = RECT::default();
             GetClientRect(hwnd, &mut rect);
@@ -1736,6 +1788,7 @@ mod native {
     }
 
     unsafe fn paint_background(hwnd: HWND, dc: HDC, dirty: RECT) {
+        // SAFETY: presenting the composed background on the live dialog.
         unsafe {
             compose_background(hwnd);
             let started = native_ui::trace_start();
@@ -1745,12 +1798,14 @@ mod native {
     }
 
     unsafe fn layout(hwnd: HWND) {
+        // SAFETY: null-safe against a pre-state WM_SIZE during CreateWindowExW (see fn).
         unsafe {
             layout_scaled(hwnd, scale(hwnd));
         }
     }
 
     unsafe fn layout_scaled(hwnd: HWND, s: f64) {
+        // SAFETY: same pre-state guard; resize_surface recomposes only.
         unsafe {
             resize_surface(hwnd);
             let mut rect = RECT::default();
@@ -1773,12 +1828,14 @@ mod native {
     }
 
     unsafe fn set_font(hwnd: HWND) {
+        // SAFETY: delegates to set_font_scaled with the dialog's current scale.
         unsafe {
             set_font_scaled(hwnd, scale(hwnd));
         }
     }
 
     unsafe fn set_font_scaled(hwnd: HWND, dpi_scale: f64) {
+        // SAFETY: the old font is deleted only after all controls switched; row heights are at least 1.
         unsafe {
             let list = results(hwnd);
             let old_row = SendMessageW(list, LB_GETITEMHEIGHT, 0, 0).max(1) as f32;
@@ -1854,6 +1911,8 @@ mod native {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        // SAFETY: State is freed once in WM_NCDESTROY after clearing the slot; WM_DESTROY drops
+        // ResultsName outside the borrow.
         unsafe {
             match message {
                 WM_ACTIVATE if wparam as u16 == WA_INACTIVE as u16 => {
@@ -2147,11 +2206,14 @@ mod native {
     pub(crate) fn is_visible() -> bool {
         WINDOW.with(|window| {
             let hwnd = window.get();
+            // SAFETY: thread-local WINDOW slot for this dialog, null-checked before the call.
             !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0
         })
     }
 
     pub(crate) fn show(owner: HWND, snapshot: &MediaSnapshot) {
+        // SAFETY: existing-window reuse and reset happen only on this UI thread; identity change gates
+        // the reset.
         unsafe {
             let existing = WINDOW.with(Cell::get);
             if !existing.is_null() && IsWindow(existing) != 0 {
@@ -2185,6 +2247,8 @@ mod native {
     // Construct before activation so native fixtures can render the real host
     // offscreen without ever flashing a preview on the user's desktop.
     unsafe fn create(owner: HWND, snapshot: &MediaSnapshot) -> Option<HWND> {
+        // SAFETY: every early DestroyWindow reaches WM_NCDESTROY with null or fully-owned userdata (no
+        // leak or double-free).
         unsafe {
             let class_name = wide("HiyoDynaLyricSearch");
             let instance = GetModuleHandleW(null());
@@ -2379,6 +2443,8 @@ mod native {
     }
 
     pub(crate) fn translate_message(message: &MSG) -> bool {
+        // SAFETY: WINDOW is the thread-local live dialog handle; Enter/Esc routing posts commands to
+        // live children.
         unsafe {
             let hwnd = WINDOW.with(Cell::get);
             if hwnd.is_null() || (message.hwnd != hwnd && IsChild(hwnd, message.hwnd) == 0) {
@@ -2414,6 +2480,8 @@ mod native {
     }
 
     fn refresh_language_in(language: crate::i18n::Language) {
+        // SAFETY: scroll position is saved and restored around the refill; WINDOW is the live dialog
+        // handle.
         unsafe {
             let hwnd = WINDOW.with(Cell::get);
             if hwnd.is_null() || IsWindow(hwnd) == 0 {
@@ -2487,6 +2555,8 @@ mod native {
 
     /// Apply a live accent change without rebuilding the dialog.
     pub(crate) fn refresh_accent(accent: [u8; 3]) {
+        // SAFETY: WINDOW is the live dialog handle; affected controls are invalidated after accents
+        // change.
         unsafe {
             let hwnd = WINDOW.with(Cell::get);
             if hwnd.is_null() || IsWindow(hwnd) == 0 {
@@ -2513,6 +2583,7 @@ mod native {
     }
 
     pub(crate) fn track_changed(snapshot: &MediaSnapshot) {
+        // SAFETY: WINDOW is the live dialog handle; reset happens only on track identity change.
         unsafe {
             let hwnd = WINDOW.with(Cell::get);
             if hwnd.is_null() {

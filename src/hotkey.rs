@@ -58,6 +58,8 @@ impl Shortcut {
     }
     pub fn from_key(key: u32) -> Option<Self> {
         #[cfg(windows)]
+        // SAFETY: synchronous USER32 key-state reads only; the extern block introduces no memory
+        // arguments.
         let modifiers = unsafe {
             #[link(name = "user32")]
             unsafe extern "system" {

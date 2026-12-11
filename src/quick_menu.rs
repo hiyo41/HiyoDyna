@@ -57,6 +57,7 @@ impl Menu {
     pub(crate) fn is_open(&self) -> bool {
         self.window().map_or(
             self.shown_at.elapsed() < WINDOW_DISCOVERY_GRACE,
+            // SAFETY: window comes from find_menu_window()'s live #32768 popup search.
             |window| unsafe { IsWindow(window) != 0 && IsWindowVisible(window) != 0 },
         )
     }
@@ -69,6 +70,7 @@ impl Menu {
             return false;
         };
         let mut rect = RECT::default();
+        // SAFETY: rect is initialized stack storage; window is the cached popup handle.
         unsafe {
             GetWindowRect(window, &mut rect) != 0
                 && rect.left <= point.x
@@ -82,6 +84,7 @@ impl Menu {
         if let Some(window) = self.window() {
             // A modeless menu closes on Escape. WM_CANCELMODE on the owner is
             // ignored while the menu is modeless.
+            // SAFETY: window is the live popup; the VK_ESCAPE key message carries no pointers.
             unsafe {
                 PostMessageW(window, WM_KEYDOWN, VK_ESCAPE as usize, 0);
             }
@@ -94,6 +97,7 @@ fn find_menu_window() -> HWND {
     let process = std::process::id();
     let mut window: HWND = std::ptr::null_mut();
     loop {
+        // SAFETY: class/title are NUL-terminated wide() buffers living for the call.
         window = unsafe {
             FindWindowExW(
                 std::ptr::null_mut(),
@@ -106,9 +110,11 @@ fn find_menu_window() -> HWND {
             return window;
         }
         let mut owner = 0_u32;
+        // SAFETY: owner is initialized stack storage for the out-pointer.
         unsafe {
             GetWindowThreadProcessId(window, &mut owner);
         }
+        // SAFETY: window was just returned by the FindWindowExW search above.
         if owner == process && unsafe { IsWindowVisible(window) } != 0 {
             return window;
         }
@@ -121,6 +127,7 @@ fn wide(text: &str) -> Vec<u16> {
 
 impl Drop for Menu {
     fn drop(&mut self) {
+        // SAFETY: menu is the owned HMENU from create_in, destroyed exactly once.
         unsafe {
             DestroyMenu(self.menu);
         }
@@ -173,6 +180,8 @@ fn create_in(
     language: Language,
 ) -> Option<Menu> {
     let labels = menu_labels_in(language, passthrough, shortcut);
+    // SAFETY: every created handle is either stored in the returned Menu or destroyed on the
+    // failure paths.
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -225,6 +234,7 @@ pub(crate) fn show(
     shortcut: Option<&str>,
 ) -> Option<Menu> {
     let mut menu = create(music, browsing, passthrough, shortcut)?;
+    // SAFETY: cursor is initialized stack storage; menu is this value's live owned popup menu.
     unsafe {
         let mut cursor = POINT::default();
         if GetCursorPos(&mut cursor) == 0 {

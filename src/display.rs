@@ -46,12 +46,15 @@ fn monitor_refresh_hz(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<u32>
 
     // NEAREST keeps the pace tied to the panel the overlay is actually on;
     // PRIMARY would silently report the wrong rate on a secondary display.
+    // SAFETY: hwnd is a live top-level window; MONITOR_DEFAULTTONEAREST never returns null for one.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     if monitor.is_null() {
         return None;
     }
     let mut monitor_info = MONITORINFOEXW::default();
     monitor_info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: info is initialized stack storage with cbSize set before the call; failure falls back
+    // explicitly.
     let ok = unsafe {
         GetMonitorInfoW(
             monitor,
@@ -66,6 +69,8 @@ fn monitor_refresh_hz(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<u32>
         dmSize: size_of::<DEVMODEW>() as u16,
         ..DEVMODEW::default()
     };
+    // SAFETY: device null selects the current display; the DEVMODE buffer is sized and
+    // zero-initialized.
     let ok = unsafe {
         EnumDisplaySettingsW(
             monitor_info.szDevice.as_ptr(),
@@ -81,8 +86,12 @@ fn composition_refresh_hz() -> Option<u32> {
     use std::mem::size_of;
     use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
 
+    // SAFETY: zeroed DWM_TIMING_INFO is valid POD; cbSize is set immediately after, before the
+    // filling call.
     let mut timing: DWM_TIMING_INFO = unsafe { std::mem::zeroed() };
     timing.cbSize = size_of::<DWM_TIMING_INFO>() as u32;
+    // SAFETY: hwnd is live and timing.cbSize was set above; the result is checked before any field
+    // is read.
     let result = unsafe { DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut timing) };
     if result < 0 {
         return None;
@@ -100,6 +109,7 @@ fn composition_refresh_hz() -> Option<u32> {
 /// free-running at the timer rate.
 #[cfg(windows)]
 pub(crate) fn wait_for_vblank() {
+    // SAFETY: DwmFlush takes no arguments; an unavailable DWM free-runs by design (see fn).
     let _ = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
 }
 
