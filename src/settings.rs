@@ -306,10 +306,25 @@ impl Settings {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        // Write through a temp file and rename, so a concurrent load on the
-        // update thread can never read a half-written settings file.
-        let temp = path.with_extension("ini.tmp");
-        fs::write(&temp, self.serialize())?;
+        // Write through a uniquely-named temp file and rename, so a
+        // concurrent load on the update thread can never read a
+        // half-written settings file and concurrent saves cannot remove
+        // each other's temp file mid-rename.
+        use std::io::Write as _;
+        static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let temp = path.with_extension(format!(
+            "ini.tmp-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp)?;
+        file.write_all(self.serialize().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         if let Err(error) = fs::rename(&temp, path) {
             let _ = fs::remove_file(&temp);
             return Err(error);
@@ -442,6 +457,7 @@ fn parse_top_gap(value: &str) -> Option<f32> {
 
 pub(crate) fn config_path() -> Option<PathBuf> {
     std::env::var_os("APPDATA")
+        .filter(|base| !base.is_empty())
         .map(|base| PathBuf::from(base).join("HiyoDyna").join("settings.ini"))
 }
 
@@ -571,6 +587,38 @@ mod tests {
         APP_DATA_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn empty_appdata_yields_no_config_path() {
+        let _lock = lock_app_data();
+        let _restore = RestoreAppData(std::env::var_os("APPDATA"));
+        unsafe { std::env::set_var("APPDATA", "") };
+        assert_eq!(super::config_path(), None);
+    }
+
+    #[test]
+    fn concurrent_saves_do_not_collide_on_temp_name() {
+        let dir = temp_dir("concurrent-saves");
+        let path = dir.join("settings.ini");
+        let settings = std::sync::Arc::new(super::Settings::default());
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                let settings = settings.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        settings.save_to(&path).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let loaded = super::Settings::load_from(&path, super::UpdateChannel::Build);
+        assert_eq!(loaded.serialize(), super::Settings::default().serialize());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -752,9 +800,10 @@ mod tests {
         let _restore = RestoreAppData(std::env::var_os("APPDATA"));
 
         let temp_app_data = root.join("temp-write");
-        let temp_settings = temp_app_data.join("HiyoDyna");
-        std::fs::create_dir_all(temp_settings.join("settings.ini.tmp")).unwrap();
-        std::fs::write(temp_settings.join("settings.ini"), b"clock=12\n").unwrap();
+        std::fs::create_dir_all(&temp_app_data).unwrap();
+        // A regular file where the HiyoDyna directory belongs makes the
+        // settings directory uncreatable, so the save must fail cleanly.
+        std::fs::write(temp_app_data.join("HiyoDyna"), b"clock=12\n").unwrap();
         unsafe { std::env::set_var("APPDATA", &temp_app_data) };
         let temp_result = Settings::default().save();
 
@@ -777,7 +826,7 @@ mod tests {
             "temp write: {temp_result:?}; rename: {rename_result:?}"
         );
         assert_eq!(
-            std::fs::read(temp_settings.join("settings.ini")).unwrap(),
+            std::fs::read(temp_app_data.join("HiyoDyna")).unwrap(),
             b"clock=12\n"
         );
         assert_eq!(std::fs::read(&settings_path).unwrap(), b"clock=12\n");
