@@ -635,6 +635,37 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
+enum TakeOutcome {
+    Request(LyricRequest),
+    TimedOut,
+    Stopped,
+}
+
+/// How long a failed automatic lyric lookup waits before trying the same
+/// track again: 30 s, doubling, capped at ten minutes. A newer track, a
+/// manual choice, or shutdown abandons the retry (see run_lyric_worker).
+fn lyric_retry_delay(failures: u32) -> Duration {
+    Duration::from_secs(30)
+        .saturating_mul(1_u32 << failures.min(8))
+        .min(Duration::from_secs(600))
+}
+
+/// Players often publish the thumbnail a moment after the title, so a
+/// missing cover is retried a few times before the track is left bare.
+const ARTWORK_MAX_RETRIES: u32 = 2;
+const ARTWORK_RETRY_DELAY: Duration = Duration::from_millis(700);
+
+/// A failed lookup waiting to be retried for the track that is still current.
+struct PendingRetry {
+    generation: u64,
+    title: String,
+    artist: String,
+    album: String,
+    duration: f64,
+    failures: u32,
+    due: Instant,
+}
+
 struct LyricMailbox {
     stop: Arc<AtomicBool>,
     request: Mutex<Option<LyricRequest>>,
@@ -659,18 +690,45 @@ impl LyricMailbox {
         self.wake.notify_one();
     }
 
+    #[cfg(test)]
     fn take(&self) -> Option<LyricRequest> {
-        let mut slot = lock_recover(&self.request);
-        while slot.is_none() && !self.stop.load(Ordering::Acquire) {
-            slot = self
-                .wake
-                .wait(slot)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match self.take_until(None) {
+            TakeOutcome::Request(request) => Some(request),
+            TakeOutcome::TimedOut | TakeOutcome::Stopped => None,
         }
-        if self.stop.load(Ordering::Acquire) {
-            None
-        } else {
-            slot.take()
+    }
+
+    /// Waits for a request until `deadline` (forever when `None`), so the
+    /// lyric worker can wake to retry a failed lookup without losing a
+    /// newer request or the stop signal.
+    fn take_until(&self, deadline: Option<Instant>) -> TakeOutcome {
+        let mut slot = lock_recover(&self.request);
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return TakeOutcome::Stopped;
+            }
+            if let Some(request) = slot.take() {
+                return TakeOutcome::Request(request);
+            }
+            match deadline {
+                None => {
+                    slot = self
+                        .wake
+                        .wait(slot)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                Some(due) => {
+                    let now = Instant::now();
+                    if now >= due {
+                        return TakeOutcome::TimedOut;
+                    }
+                    slot = self
+                        .wake
+                        .wait_timeout(slot, due - now)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0;
+                }
+            }
         }
     }
 
@@ -1136,32 +1194,96 @@ fn run_lyric_worker(
     stop: Arc<AtomicBool>,
 ) {
     run_in_apartment(initialize_apartment, uninitialize_apartment, move || {
-        while let Some((generation, title, artist, album, duration, session)) = requests.take() {
+        // A lookup that comes back unusable (offline, a provider busy, a
+        // plain-text-only answer) is retried for the same track after a
+        // growing delay instead of leaving the song lyric-less until the
+        // next track. A newer request, a manual choice, or shutdown
+        // abandons the pending retry.
+        let mut retry: Option<PendingRetry> = None;
+        loop {
+            let due = retry.as_ref().map(|pending| pending.due);
+            let (generation, title, artist, album, duration, session, failures) =
+                match requests.take_until(due) {
+                    TakeOutcome::Request((generation, title, artist, album, duration, session)) => {
+                        retry = None;
+                        (generation, title, artist, album, duration, session, 0)
+                    }
+                    TakeOutcome::TimedOut => {
+                        let Some(pending) = retry.take() else {
+                            continue;
+                        };
+                        (
+                            pending.generation,
+                            pending.title,
+                            pending.artist,
+                            pending.album,
+                            pending.duration,
+                            None,
+                            pending.failures,
+                        )
+                    }
+                    TakeOutcome::Stopped => break,
+                };
             let is_artwork_current = || artwork_current(&lock_recover(&output), generation, &stop);
             let is_lyrics_current = || lyrics_current(&lock_recover(&output), generation, &stop);
-            if !is_artwork_current() {
-                continue;
-            }
-            // Artwork can await WinRT and decode images; keep it off the transport worker.
-            let image = session.as_ref().and_then(|session| artwork(session, &stop));
-            if !is_artwork_current() {
-                continue;
-            }
-            {
-                let mut s = lock_recover(&output);
-                if s.generation == generation {
-                    s.artwork = image;
+            if session.is_some() {
+                if !is_artwork_current() {
+                    continue;
                 }
+                // Artwork can await WinRT and decode images; keep it off the transport worker.
+                let mut image = session.as_ref().and_then(|session| artwork(session, &stop));
+                let mut tries = 0;
+                while image.is_none() && tries < ARTWORK_MAX_RETRIES {
+                    tries += 1;
+                    std::thread::sleep(ARTWORK_RETRY_DELAY);
+                    if !is_artwork_current() {
+                        break;
+                    }
+                    image = session.as_ref().and_then(|session| artwork(session, &stop));
+                }
+                if !is_artwork_current() {
+                    continue;
+                }
+                {
+                    let mut s = lock_recover(&output);
+                    if s.generation == generation {
+                        s.artwork = image;
+                    }
+                }
+            } else if !is_lyrics_current() {
+                // Stale retry (track moved on, lyrics chosen by hand): drop it.
+                continue;
             }
-            let lyrics = crate::lyric_provider::resolve(
+            let resolved = crate::lyric_provider::resolve(
                 &title,
                 &artist,
                 &album,
                 duration,
                 is_lyrics_current,
-            )
-            .map(Arc::new);
-            apply_lyrics(&mut lock_recover(&output), generation, lyrics);
+            );
+            let usable = resolved
+                .as_ref()
+                .is_some_and(|lyrics| lyrics.is_synchronized() || lyrics.instrumental);
+            apply_lyrics(
+                &mut lock_recover(&output),
+                generation,
+                resolved.map(Arc::new),
+            );
+            if usable {
+                retry = None;
+            } else if is_lyrics_current() {
+                retry = Some(PendingRetry {
+                    generation,
+                    title,
+                    artist,
+                    album,
+                    duration,
+                    failures: failures + 1,
+                    due: Instant::now() + lyric_retry_delay(failures),
+                });
+            } else {
+                retry = None;
+            }
         }
     });
 }
@@ -2556,6 +2678,56 @@ mod tests {
         })
         .join();
         assert_eq!(*lock_recover(&mutex), 7);
+    }
+
+    #[test]
+    fn lyric_retry_delay_doubles_and_caps() {
+        assert_eq!(lyric_retry_delay(0), Duration::from_secs(30));
+        assert_eq!(lyric_retry_delay(1), Duration::from_secs(60));
+        assert_eq!(lyric_retry_delay(2), Duration::from_secs(120));
+        assert_eq!(lyric_retry_delay(4), Duration::from_secs(480));
+        assert_eq!(lyric_retry_delay(5), Duration::from_secs(600));
+        assert_eq!(lyric_retry_delay(100), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn mailbox_take_until_times_out_without_a_request() {
+        let mailbox = LyricMailbox::new(Arc::new(AtomicBool::new(false)));
+        let started = Instant::now();
+        let outcome = mailbox.take_until(Some(Instant::now() + Duration::from_millis(60)));
+        assert!(matches!(outcome, TakeOutcome::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn mailbox_take_until_returns_an_arriving_request() {
+        let mailbox = Arc::new(LyricMailbox::new(Arc::new(AtomicBool::new(false))));
+        let arriving = mailbox.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            arriving.replace((7, "Title".into(), "Artist".into(), String::new(), 0.0, None));
+        });
+        match mailbox.take_until(Some(Instant::now() + Duration::from_secs(5))) {
+            TakeOutcome::Request((generation, title, ..)) => {
+                assert_eq!(generation, 7);
+                assert_eq!(title, "Title");
+            }
+            TakeOutcome::TimedOut | TakeOutcome::Stopped => {
+                panic!("take_until missed the arriving request")
+            }
+        }
+    }
+
+    #[test]
+    fn mailbox_take_until_reports_close() {
+        let mailbox = Arc::new(LyricMailbox::new(Arc::new(AtomicBool::new(false))));
+        let closer = mailbox.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            closer.close();
+        });
+        let outcome = mailbox.take_until(Some(Instant::now() + Duration::from_secs(5)));
+        assert!(matches!(outcome, TakeOutcome::Stopped));
     }
 
     #[test]
