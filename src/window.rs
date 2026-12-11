@@ -289,6 +289,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
     )?;
     surface.draw(animation.current, scale, &settings, &clock, animation.hover);
     surface.present(hwnd, position)?;
+    crate::update::confirm_running_version();
 
     // SAFETY: hwnd is live, owned by this thread, and the surface has been initialized.
     unsafe {

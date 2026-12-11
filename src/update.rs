@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, HWND, SYSTEMTIME, WAIT_ABANDONED,
-    WAIT_OBJECT_0,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
@@ -112,7 +112,11 @@ fn classify(release: Option<Release>, identity: &BuildIdentity) -> CheckStatus {
             url,
         };
     }
-    let comparable = identity.published.is_some() && parse_rfc3339(&release.published).is_some();
+    let comparable = identity.published.is_some() && parse_rfc3339(&release.published).is_some()
+        || identity
+            .tag
+            .as_deref()
+            .is_some_and(|tag| tag_is_newer(&release.tag, tag).is_some());
     if !comparable {
         CheckStatus::LatestPublished {
             tag: release.tag,
@@ -283,11 +287,13 @@ struct UpdateState {
     applied_tag: Option<String>,
     applied_published: Option<String>,
     failed_tag: Option<String>,
+    confirmed_tag: Option<String>,
 }
 
 struct ApplyPaths {
     staged: PathBuf,
     manifest: PathBuf,
+    signature: PathBuf,
     installed: PathBuf,
     state: PathBuf,
 }
@@ -303,6 +309,7 @@ fn stage_paths(installed: &Path) -> ApplyPaths {
     ApplyPaths {
         staged: install_dir.join("HiyoDyna.update.exe"),
         manifest: install_dir.join("HiyoDyna.update.txt"),
+        signature: install_dir.join("HiyoDyna.update.sig"),
         installed: installed.to_path_buf(),
         state: state_path(installed).unwrap_or_else(|| install_dir.join("update-state.ini")),
     }
@@ -329,8 +336,24 @@ fn state_path(installed: &Path) -> Option<PathBuf> {
     )
 }
 
+/// Reads a text file capped at `cap` bytes; oversized or non-UTF-8
+/// content is treated as invalid instead of allocating without bound.
+fn read_capped_text(path: &Path, cap: usize) -> Option<String> {
+    use std::io::Read as _;
+    let mut file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > cap {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 fn read_manifest(path: &Path) -> Option<StageManifest> {
-    parse_manifest(&fs::read_to_string(path).ok()?)
+    parse_manifest(&read_capped_text(path, 64 * 1024)?)
 }
 
 fn parse_manifest(text: &str) -> Option<StageManifest> {
@@ -342,21 +365,70 @@ fn parse_manifest(text: &str) -> Option<StageManifest> {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let value = value.trim().to_string();
+        let value = value.trim();
+        if value.chars().any(|character| character.is_control()) {
+            return None;
+        }
         match key.trim() {
-            "tag" => tag = Some(value),
-            "published" => published = Some(value),
-            "channel" => channel = UpdateChannel::parse(&value),
-            "sha256" => sha256 = Some(value),
+            "tag" => {
+                if tag.is_some() {
+                    return None;
+                }
+                tag = Some(value.to_string());
+            }
+            "published" => {
+                if published.is_some() {
+                    return None;
+                }
+                published = Some(value.to_string());
+            }
+            "channel" => {
+                if channel.is_some() {
+                    return None;
+                }
+                channel = UpdateChannel::parse(value);
+            }
+            "sha256" => {
+                if sha256.is_some() {
+                    return None;
+                }
+                sha256 = Some(value.to_string());
+            }
             _ => {}
         }
     }
+    let tag = tag?;
+    if !is_valid_tag(&tag) {
+        return None;
+    }
+    let published = published?;
+    parse_rfc3339(&published)?;
+    let channel = channel?;
+    let sha256 = sha256?;
+    if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
     Some(StageManifest {
-        tag: tag?,
-        published: published?,
-        channel: channel?,
-        sha256: sha256?,
+        tag,
+        published,
+        channel,
+        sha256,
     })
+}
+
+/// Writes via a per-process temp file + rename, so a crash mid-write
+/// can never tear the manifest/state the next start depends on.
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let result = (|| {
+        fs::write(&temp, text).map_err(|error| format!("could not write {temp:?}: {error}"))?;
+        fs::rename(&temp, path).map_err(|error| format!("could not replace {path:?}: {error}"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 fn write_manifest(path: &Path, manifest: &StageManifest) -> Result<(), String> {
@@ -367,7 +439,7 @@ fn write_manifest(path: &Path, manifest: &StageManifest) -> Result<(), String> {
         manifest.channel.as_str(),
         manifest.sha256
     );
-    fs::write(path, text).map_err(|error| format!("could not write {path:?}: {error}"))
+    write_atomic(path, &text)
 }
 
 fn parse_state(text: &str) -> UpdateState {
@@ -384,6 +456,7 @@ fn parse_state(text: &str) -> UpdateState {
             "applied_tag" => state.applied_tag = Some(value.to_string()),
             "applied_published" => state.applied_published = Some(value.to_string()),
             "failed_tag" => state.failed_tag = Some(value.to_string()),
+            "confirmed_tag" => state.confirmed_tag = Some(value.to_string()),
             _ => {}
         }
     }
@@ -401,11 +474,14 @@ fn serialize_state(state: &UpdateState) -> String {
     if let Some(tag) = &state.failed_tag {
         text.push_str(&format!("failed_tag={tag}\n"));
     }
+    if let Some(tag) = &state.confirmed_tag {
+        text.push_str(&format!("confirmed_tag={tag}\n"));
+    }
     text
 }
 
 fn read_state_from(path: &Path) -> UpdateState {
-    fs::read_to_string(path)
+    read_capped_text(path, 64 * 1024)
         .map(|text| parse_state(&text))
         .unwrap_or_default()
 }
@@ -418,7 +494,7 @@ fn write_state(path: &Path, state: &UpdateState) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Err(error) = fs::write(path, serialize_state(state)) {
+    if let Err(error) = write_atomic(path, &serialize_state(state)) {
         log(&format!("could not write {path:?}: {error}"));
     }
 }
@@ -441,14 +517,13 @@ fn latest_release_url() -> String {
     )
 }
 
-fn parse_atom(text: &str) -> Vec<Release> {
-    let Ok(document) = roxmltree::Document::parse(text) else {
-        return Vec::new();
-    };
+fn parse_atom(text: &str) -> Result<Vec<Release>, String> {
+    let document = roxmltree::Document::parse(text)
+        .map_err(|error| format!("release feed is not well-formed XML: {error}"))?;
     let root = document.root_element();
     let namespace = root.tag_name().namespace();
     if !matches!(namespace, None | Some("http://www.w3.org/2005/Atom")) {
-        return Vec::new();
+        return Err("release feed has an unexpected root namespace".to_string());
     }
     let is_atom_element = |node: roxmltree::Node<'_, '_>, name| {
         node.is_element()
@@ -456,7 +531,8 @@ fn parse_atom(text: &str) -> Vec<Release> {
             && node.tag_name().name() == name
     };
     let release_prefix = format!("https://github.com/{}/releases/tag/", repo_slug());
-    root.children()
+    Ok(root
+        .children()
         .filter(|_| is_atom_element(root, "feed"))
         .chain(std::iter::once(root).filter(|_| is_atom_element(root, "entry")))
         .filter(|entry| is_atom_element(*entry, "entry"))
@@ -485,7 +561,7 @@ fn parse_atom(text: &str) -> Vec<Release> {
                 published: published.to_string(),
             })
         })
-        .collect()
+        .collect())
 }
 
 fn parse_latest_json(text: &str) -> Result<Release, String> {
@@ -663,7 +739,13 @@ fn parse_rfc3339(text: &str) -> Option<i64> {
     }
 
     let mut date_parts = date.split('-');
-    let year = number(date_parts.next()?)?;
+    let year_text = date_parts.next()?;
+    // RFC 3339 years are exactly four digits; anything longer would let
+    // the day arithmetic below overflow on hostile feed values.
+    if year_text.len() != 4 {
+        return None;
+    }
+    let year = number(year_text)?;
     let month = number(date_parts.next()?)?;
     let day = number(date_parts.next()?)?;
     if date_parts.next().is_some() || !(1..=12).contains(&month) {
@@ -682,7 +764,8 @@ fn parse_rfc3339(text: &str) -> Option<i64> {
     }
 
     let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + hour * 3_600 + minute * 60 + second - offset)
+    days.checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second - offset)
 }
 
 fn should_apply(
@@ -792,9 +875,24 @@ fn select_candidates(
                     (None, LatestProbe::Unavailable)
                 }
             };
-            let atom = fetch_atom()?;
-            let allow = pre_fallback_allowed(probe, &atom, running_official);
+            let (atom, atom_ok) = atom_or_empty(fetch_atom());
+            let allow = atom_ok && pre_fallback_allowed(probe, &atom, running_official);
             Ok(candidate_releases(channel, latest, &atom, allow))
+        }
+    }
+}
+
+/// A failed atom fetch must not discard a successfully probed
+/// `/latest` release on Stable; it only disables the pre-release
+/// fallback (whose proof comes from the feed). Build propagates errors.
+fn atom_or_empty(atom: Result<Vec<Release>, String>) -> (Vec<Release>, bool) {
+    match atom {
+        Ok(releases) => (releases, true),
+        Err(error) => {
+            log(&format!(
+                "release feed unavailable ({error}); falling back to the latest release only"
+            ));
+            (Vec::new(), false)
         }
     }
 }
@@ -804,7 +902,7 @@ fn fetch_atom() -> Result<Vec<Release>, String> {
         .map_err(|error| error.to_string())?;
     let text =
         String::from_utf8(bytes).map_err(|error| format!("release feed is not UTF-8: {error}"))?;
-    Ok(parse_atom(&text))
+    parse_atom(&text)
 }
 
 fn parse_json(text: &str) -> Result<serde_json::Value, serde_json::Error> {
@@ -898,9 +996,13 @@ fn apply_staged_update(
     current_channel: UpdateChannel,
     launch: &mut dyn FnMut(&Path) -> Result<(), String>,
 ) -> Result<ApplyOutcome, String> {
-    apply_staged_update_with_rename(paths, current_channel, launch, |from, to| {
-        fs::rename(from, to)
-    })
+    apply_staged_update_with_rename(
+        paths,
+        current_channel,
+        launch,
+        |from, to| fs::rename(from, to),
+        &production_public_blob(),
+    )
 }
 
 fn apply_staged_update_with_rename(
@@ -908,9 +1010,11 @@ fn apply_staged_update_with_rename(
     current_channel: UpdateChannel,
     launch: &mut dyn FnMut(&Path) -> Result<(), String>,
     mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    public_blob: &[u8],
 ) -> Result<ApplyOutcome, String> {
     let manifest = read_manifest(&paths.manifest).ok_or("staged update has no valid manifest")?;
-    let actual = crate::sha256::to_hex(&crate::sha256::hash_file(&paths.staged)?);
+    let digest = crate::sha256::hash_file(&paths.staged)?;
+    let actual = crate::sha256::to_hex(&digest);
     if !actual.eq_ignore_ascii_case(manifest.sha256.trim()) {
         // Remember the failed tag before the manifest is discarded; otherwise
         // record_failed after this error finds nothing and a corrupt stage is
@@ -920,6 +1024,13 @@ fn apply_staged_update_with_rename(
         write_state(&paths.state, &state);
         discard_stage(paths);
         return Err("staged update failed its SHA-256 check".to_string());
+    }
+    if !verify_staged_signature(paths, &digest, public_blob) {
+        let mut state = read_state_from(&paths.state);
+        state.failed_tag = Some(manifest.tag.clone());
+        write_state(&paths.state, &state);
+        discard_stage(paths);
+        return Err("staged update failed signature verification".to_string());
     }
 
     if !stage_should_apply(paths, current_channel, &manifest) {
@@ -981,15 +1092,28 @@ fn apply_staged_update_with_rename(
             applied_tag: Some(manifest.tag.clone()),
             applied_published: Some(manifest.published.clone()),
             failed_tag: None,
+            confirmed_tag: None,
         },
     );
     let _ = fs::remove_file(&paths.manifest);
+    let _ = fs::remove_file(&paths.signature);
     Ok(ApplyOutcome::Applied)
 }
 
 fn discard_stage(paths: &ApplyPaths) {
     let _ = fs::remove_file(&paths.staged);
     let _ = fs::remove_file(&paths.manifest);
+    let _ = fs::remove_file(&paths.signature);
+}
+
+fn production_public_blob() -> Vec<u8> {
+    decode_hex(SIGNING_PUBLIC_KEY_BLOB_HEX).unwrap_or_default()
+}
+
+fn verify_staged_signature(paths: &ApplyPaths, digest: &[u8; 32], public_blob: &[u8]) -> bool {
+    read_capped_text(&paths.signature, 4096)
+        .and_then(|text| decode_hex(&text))
+        .is_some_and(|signature| verify_detached_signature(digest, &signature, public_blob).is_ok())
 }
 
 fn record_failed(paths: &ApplyPaths) {
@@ -1029,7 +1153,7 @@ fn stage_should_apply(
 
 fn installed_time_near(exe: &Path) -> Option<i64> {
     let directory = exe.parent()?;
-    let install_json = fs::read_to_string(directory.join("install.json")).ok();
+    let install_json = read_capped_text(&directory.join("install.json"), 64 * 1024);
     installed_time_from(install_json.as_deref()).or_else(|| {
         fs::metadata(exe)
             .ok()
@@ -1049,10 +1173,117 @@ fn epoch_seconds(time: std::time::SystemTime) -> Option<i64> {
         .map(|elapsed| elapsed.as_secs() as i64)
 }
 
+/// CNG `ECCPUBLICBLOB` (BCRYPT_ECCKEY_BLOB header + P-256 x||y) for the
+/// release signing key. The matching private key lives only in the
+/// release workflow's `HIYODYNA_SIGNING_KEY` secret; rotating it means
+/// publishing an app with the new blob before signing with the new key.
+/// A key held in CI raises the bar against token compromise (the
+/// attacker needs a second exfiltration step) without stopping an
+/// attacker who already owns CI — that residual risk is accepted.
+const SIGNING_PUBLIC_KEY_BLOB_HEX: &str = "45435331200000007b97d48b8b764acf1988958aebc99db34b2b8da07fc99f33faf7dcbbf04b8670fde287a8e8d25dc03b632e18ea615bf54ea8bbadc2ba5cdd77c92086e260bf19";
+
+#[cfg(test)]
+const FIXTURE_PUBLIC_BLOB_HEX: &str = "4543533120000000b7ad921e7d6f285767985af4c9470181f06d3222f94148dc2bb8fb6f17083da571cf26339f85566986b47313dac127762a96d6c06c98651c26cc863a7dcd868c";
+
+#[cfg(test)]
+const FIXTURE_SIG_NEW_HEX: &str = "3448f85edfb2b3bc517fcee75ff8d9934146a65182cac5beca0a1097b5bf705f2d40c443c7bfab9b72b57761784169cecdfdca6cccc270f2b474fc07f3dc662f";
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let digit = |byte: u8| -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut decoded = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().as_chunks::<2>().0 {
+        decoded.push((digit(pair[0])? << 4) | digit(pair[1])?);
+    }
+    Some(decoded)
+}
+
+/// Verifies a detached ECDSA P-256 signature (raw R||S, 64 bytes) over a
+/// SHA-256 digest with CNG. No new dependency: the cryptography feature
+/// of `windows-sys` is already enabled for BCrypt SHA-256.
+fn verify_detached_signature(
+    digest: &[u8; 32],
+    signature: &[u8],
+    public_blob: &[u8],
+) -> Result<(), String> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_ALG_HANDLE, BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_KEY_HANDLE,
+        BCryptCloseAlgorithmProvider, BCryptDestroyKey, BCryptImportKeyPair,
+        BCryptOpenAlgorithmProvider, BCryptVerifySignature,
+    };
+    if signature.len() != 64 || public_blob.len() != 72 {
+        return Err("signature or public key has an unexpected length".into());
+    }
+    // SAFETY: every handle is created here, checked, and closed/destroyed
+    // on all paths; the blob and signature buffers outlive the calls.
+    unsafe {
+        let mut algorithm: BCRYPT_ALG_HANDLE = std::ptr::null_mut();
+        let status = BCryptOpenAlgorithmProvider(
+            &mut algorithm,
+            BCRYPT_ECDSA_P256_ALGORITHM,
+            std::ptr::null(),
+            0,
+        );
+        if status < 0 {
+            return Err(format!(
+                "BCryptOpenAlgorithmProvider failed (NTSTATUS {:08x})",
+                status as u32
+            ));
+        }
+        let mut key: BCRYPT_KEY_HANDLE = std::ptr::null_mut();
+        let status = BCryptImportKeyPair(
+            algorithm,
+            std::ptr::null_mut(),
+            BCRYPT_ECCPUBLIC_BLOB,
+            &mut key,
+            public_blob.as_ptr(),
+            public_blob.len() as u32,
+            0,
+        );
+        if status < 0 {
+            BCryptCloseAlgorithmProvider(algorithm, 0);
+            return Err(format!(
+                "BCryptImportKeyPair failed (NTSTATUS {:08x})",
+                status as u32
+            ));
+        }
+        let status = BCryptVerifySignature(
+            key,
+            std::ptr::null(),
+            digest.as_ptr(),
+            digest.len() as u32,
+            signature.as_ptr(),
+            signature.len() as u32,
+            0,
+        );
+        BCryptDestroyKey(key);
+        BCryptCloseAlgorithmProvider(algorithm, 0);
+        if status < 0 {
+            return Err(format!(
+                "signature verification failed (NTSTATUS {:08x})",
+                status as u32
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn stage_bytes(
     installed: &Path,
     bytes: &[u8],
     manifest: &StageManifest,
+    signature_hex: &str,
+    public_blob: &[u8],
 ) -> Result<ApplyPaths, String> {
     let install_dir = installed
         .parent()
@@ -1063,19 +1294,35 @@ fn stage_bytes(
         ));
     }
     let paths = stage_paths(installed);
-    let actual = crate::sha256::to_hex(&crate::sha256::hash_bytes(bytes)?);
+    let digest = crate::sha256::hash_bytes(bytes)?;
+    let actual = crate::sha256::to_hex(&digest);
     if !actual.eq_ignore_ascii_case(manifest.sha256.trim()) {
         discard_stage(&paths);
         return Err(format!("SHA-256 mismatch for {}", manifest.tag));
+    }
+    let signature = decode_hex(signature_hex.trim());
+    if signature
+        .as_deref()
+        .is_none_or(|signature| verify_detached_signature(&digest, signature, public_blob).is_err())
+    {
+        discard_stage(&paths);
+        return Err("the update signature is invalid".to_string());
     }
 
     let part = install_dir.join("HiyoDyna.update.part");
     let result = (|| {
         let _ = fs::remove_file(&paths.staged);
         let _ = fs::remove_file(&paths.manifest);
+        let _ = fs::remove_file(&paths.signature);
         fs::write(&part, bytes).map_err(|error| format!("could not write {part:?}: {error}"))?;
-        fs::rename(&part, &paths.staged)
-            .map_err(|error| format!("could not stage the update: {error}"))?;
+        fs::rename(&part, &paths.staged).map_err(|error| {
+            format!(
+                "could not stage the update from {part:?} to {:?}: {error}",
+                paths.staged
+            )
+        })?;
+        fs::write(&paths.signature, signature_hex.trim())
+            .map_err(|error| format!("could not write {:?}: {error}", paths.signature))?;
         write_manifest(&paths.manifest, manifest)
     })();
     if let Err(error) = result {
@@ -1108,7 +1355,12 @@ fn prepare_stage(installed: &Path) -> Result<ApplyPaths, String> {
     Ok(paths)
 }
 
-fn stage_is_current(paths: &ApplyPaths, release: &Release, channel: UpdateChannel) -> bool {
+fn stage_is_current(
+    paths: &ApplyPaths,
+    release: &Release,
+    channel: UpdateChannel,
+    public_blob: &[u8],
+) -> bool {
     let Some(manifest) = read_manifest(&paths.manifest) else {
         return false;
     };
@@ -1116,7 +1368,10 @@ fn stage_is_current(paths: &ApplyPaths, release: &Release, channel: UpdateChanne
         return false;
     }
     match crate::sha256::hash_file(&paths.staged) {
-        Ok(hash) => crate::sha256::to_hex(&hash).eq_ignore_ascii_case(manifest.sha256.trim()),
+        Ok(digest) => {
+            crate::sha256::to_hex(&digest).eq_ignore_ascii_case(manifest.sha256.trim())
+                && verify_staged_signature(paths, &digest, public_blob)
+        }
         Err(_) => false,
     }
 }
@@ -1126,8 +1381,9 @@ fn download_and_stage(
     channel: UpdateChannel,
     installed: &Path,
 ) -> Result<ApplyPaths, String> {
+    let _guard = try_acquire_update_mutex().ok_or("another update operation is in progress")?;
     let paths = prepare_stage(installed)?;
-    if stage_is_current(&paths, release, channel) {
+    if stage_is_current(&paths, release, channel, &production_public_blob()) {
         return Ok(paths);
     }
     discard_stage(&paths);
@@ -1154,6 +1410,14 @@ fn download_and_stage(
     if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(format!("the update hash is invalid: {sha256}"));
     }
+    let signature =
+        crate::net::get_with_timeout(&format!("{base}/HiyoDyna.exe.sig"), 1024, METADATA_TIMEOUT)
+            .map_err(|error| format!("could not download the update signature: {error}"))?;
+    let signature = String::from_utf8(signature)
+        .map_err(|error| format!("the update signature is not UTF-8: {error}"))?;
+    if decode_hex(&signature).is_none_or(|decoded| decoded.len() != 64) {
+        return Err("the update signature is invalid".to_string());
+    }
 
     let bytes = crate::net::get(&format!("{base}/HiyoDyna.exe"), 64 * 1024 * 1024)
         .map_err(|error| format!("could not download the update: {error}"))?;
@@ -1163,7 +1427,13 @@ fn download_and_stage(
         channel,
         sha256,
     };
-    stage_bytes(installed, &bytes, &manifest)
+    stage_bytes(
+        installed,
+        &bytes,
+        &manifest,
+        &signature,
+        &production_public_blob(),
+    )
 }
 
 // WM_APP+5/+6 are taken by the island's cancel-seek and quick-action
@@ -1235,6 +1505,18 @@ pub(crate) fn request_check(hwnd: HWND, channel: UpdateChannel, manual: bool) {
     let spawned = std::thread::Builder::new()
         .name("hiyodyna-update-check".into())
         .spawn(move || {
+            // A panic anywhere in the loop must not wedge CHECK_STATE
+            // with in_flight stuck true until restart.
+            struct InFlightGuard;
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    CHECK_STATE
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .in_flight = false;
+                }
+            }
+            let _guard = InFlightGuard;
             let mut channel = channel;
             let mut manual = manual;
             loop {
@@ -1245,12 +1527,28 @@ pub(crate) fn request_check(hwnd: HWND, channel: UpdateChannel, manual: bool) {
                         // SAFETY: hwnd_value is the island window captured at request_check start; the message carries
                         // scalars only and is posted asynchronously.
                         unsafe {
-                            PostMessageW(hwnd_value as HWND, WM_APP_UPDATE_READY, 0, 0);
+                            if PostMessageW(hwnd_value as HWND, WM_APP_UPDATE_READY, 0, 0) == 0 {
+                                log(&format!(
+                                    "could not post the update-ready message: {}",
+                                    std::io::Error::last_os_error()
+                                ));
+                            }
                         }
                     }
                     // SAFETY: same captured live hwnd as the ready post above; the status payload is a scalar code.
                     CheckOutcome::Status(result) if manual => unsafe {
-                        PostMessageW(hwnd_value as HWND, WM_APP_UPDATE_STATUS, 1, result as isize);
+                        if PostMessageW(
+                            hwnd_value as HWND,
+                            WM_APP_UPDATE_STATUS,
+                            1,
+                            result as isize,
+                        ) == 0
+                        {
+                            log(&format!(
+                                "could not post the update-status message: {}",
+                                std::io::Error::last_os_error()
+                            ));
+                        }
                     },
                     CheckOutcome::Status(_) => {}
                 }
@@ -1275,8 +1573,8 @@ pub(crate) fn request_check(hwnd: HWND, channel: UpdateChannel, manual: bool) {
                 }
             }
         });
-    if spawned.is_err() {
-        log("could not start the update check thread");
+    if let Err(error) = spawned {
+        log(&format!("could not start the update check thread: {error}"));
         let mut state = CHECK_STATE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1326,6 +1624,7 @@ pub(crate) fn restart_for_update() -> bool {
         }
     };
     if is_dev_build_path(&exe) {
+        log("skipping the update restart from a cargo target path");
         return false;
     }
     match Command::new(&exe)
@@ -1349,10 +1648,16 @@ pub(crate) fn mark_app_exiting() {
 }
 
 pub(crate) fn discard_staged_for(channel: UpdateChannel) {
-    if pending_action(channel) == PendingAction::Discard
-        && let Ok(exe) = std::env::current_exe()
-    {
-        discard_stage(&stage_paths(&exe));
+    if pending_action(channel) == PendingAction::Discard {
+        // The apply helper owns the staged pair while it holds the named
+        // mutex; skip rather than race its rename/launch.
+        let Some(_guard) = try_acquire_update_mutex() else {
+            log("skipping the staged discard; another update operation is in progress");
+            return;
+        };
+        if let Ok(exe) = std::env::current_exe() {
+            discard_stage(&stage_paths(&exe));
+        }
     }
 }
 
@@ -1382,6 +1687,10 @@ pub(crate) fn run_apply_helper() {
             return;
         }
     };
+    if is_dev_build_path(&exe) {
+        log("the update helper refused to run from a cargo target path");
+        return;
+    }
     // SAFETY: pid comes from the CLI argument; rights are minimal (synchronize + query-limited) and
     // the handle is closed on all three paths below.
     let handle = unsafe {
@@ -1407,9 +1716,8 @@ pub(crate) fn run_apply_helper() {
         // an unrelated process. Only wait for a process that really is this
         // executable; the installed file may legitimately be renamed, so
         // identity is the full path, not the conventional file name.
-        let is_hiyo = process_image_path(handle).is_some_and(|path| {
-            same_executable_path(&path.to_string_lossy(), &exe.to_string_lossy())
-        });
+        let is_hiyo =
+            process_image_path(handle).is_some_and(|path| same_executable_path(&path, &exe));
         if !is_hiyo {
             log(&format!(
                 "process {pid} is not HiyoDyna; refusing to apply the update"
@@ -1464,6 +1772,7 @@ pub(crate) fn apply_pending_update() -> bool {
         return false;
     };
     if is_dev_build_path(&exe) {
+        log("skipping the pending update from a cargo target path");
         return false;
     }
     let channel = Settings::load().update;
@@ -1491,18 +1800,48 @@ pub(crate) fn apply_pending_update() -> bool {
     }
 }
 
+fn should_delete_old(applied: Option<&str>, confirmed: Option<&str>) -> bool {
+    matches!((applied, confirmed), (Some(applied), Some(confirmed)) if applied == confirmed)
+}
+
+/// Records that the version applied by the last update has started and
+/// presented successfully, so its `.old` rollback binary may be deleted
+/// at the next startup. Until then `.old` survives: a build that crashes
+/// during init must remain recoverable across restarts.
+pub(crate) fn confirm_running_version() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let paths = stage_paths(&exe);
+    let mut state = read_state_from(&paths.state);
+    if state.confirmed_tag.is_none()
+        && let Some(applied) = state.applied_tag.clone()
+    {
+        state.confirmed_tag = Some(applied);
+        write_state(&paths.state, &state);
+    }
+}
+
 pub(crate) fn cleanup_old_binary() {
     let Some(exe) = std::env::current_exe().ok() else {
         return;
     };
-    let _ = fs::remove_file(old_path(&exe));
+    cleanup_old_binary_at(&exe);
+}
+
+fn cleanup_old_binary_at(exe: &Path) {
+    let state = read_state(exe);
+    if should_delete_old(state.applied_tag.as_deref(), state.confirmed_tag.as_deref()) {
+        let _ = fs::remove_file(old_path(exe));
+    }
     let Some(install_dir) = exe.parent() else {
         return;
     };
-    let paths = stage_paths(&exe);
+    let paths = stage_paths(exe);
     let _ = fs::remove_file(install_dir.join("HiyoDyna.update.part"));
     if !paths.staged.exists() {
         let _ = fs::remove_file(&paths.manifest);
+        let _ = fs::remove_file(&paths.signature);
     }
 }
 
@@ -1557,6 +1896,7 @@ fn perform_check(channel: UpdateChannel) -> CheckOutcome {
         }
     };
     if is_dev_build_path(&exe) {
+        log("skipping the update check from a cargo target path");
         return CheckOutcome::Status(UpdateResult::UpToDate);
     }
 
@@ -1644,7 +1984,12 @@ fn pending_action(channel: UpdateChannel) -> PendingAction {
     };
     let paths = stage_paths(&exe);
     let stage = read_manifest(&paths.manifest);
-    let action = pending_action_from(paths.staged.is_file(), stage.as_ref(), channel);
+    let action = pending_action_from(
+        paths.staged.is_file(),
+        stage.as_ref(),
+        channel,
+        paths.signature.is_file(),
+    );
     if action == PendingAction::Apply
         && let Some(manifest) = stage.as_ref()
         && !stage_should_apply(&paths, channel, manifest)
@@ -1658,27 +2003,50 @@ fn pending_action_from(
     staged_exists: bool,
     stage: Option<&StageManifest>,
     channel: UpdateChannel,
+    signature_exists: bool,
 ) -> PendingAction {
     if !staged_exists {
         return PendingAction::None;
     }
     match stage {
-        Some(stage) if stage.channel == channel => PendingAction::Apply,
+        Some(stage) if stage.channel == channel && signature_exists => PendingAction::Apply,
         _ => PendingAction::Discard,
     }
 }
 
-fn normalize_exe_path(path: &Path) -> String {
-    let path = path
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase();
-    if let Some(rest) = path.strip_prefix(r"\\?\unc\") {
-        format!(r"\\{rest}")
-    } else {
-        path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+fn normalize_exe_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt as _;
+    let mut units: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|unit| {
+            let unit = if unit == u16::from(b'/') {
+                u16::from(b'\\')
+            } else {
+                unit
+            };
+            if unit < 128 {
+                (unit as u8).to_ascii_lowercase() as u16
+            } else {
+                unit
+            }
+        })
+        .collect();
+    // Strip extended-length prefixes: \\?\ and \\?\UNC\ (→ \\).
+    let extended: Vec<u16> = b"\\\\?\\".iter().map(|byte| u16::from(*byte)).collect();
+    if units.starts_with(&extended) {
+        units.drain(..extended.len());
+        let unc: Vec<u16> = b"unc\\".iter().map(|byte| u16::from(*byte)).collect();
+        if units.starts_with(&unc) {
+            units.drain(..unc.len());
+            units.insert(0, u16::from(b'\\'));
+            units.insert(0, u16::from(b'\\'));
+        }
     }
+    while units.last() == Some(&u16::from(b'\\')) {
+        units.pop();
+    }
+    units
 }
 
 fn process_image_path(handle: HANDLE) -> Option<PathBuf> {
@@ -1696,15 +2064,11 @@ fn process_image_path(handle: HANDLE) -> Option<PathBuf> {
     )))
 }
 
-fn same_executable_path(a: &str, b: &str) -> bool {
-    let (a, b) = (
-        normalize_exe_path(Path::new(a)),
-        normalize_exe_path(Path::new(b)),
-    );
-    if a == b {
+fn same_executable_path(a: &Path, b: &Path) -> bool {
+    if normalize_exe_path(a) == normalize_exe_path(b) {
         return true;
     }
-    match (fs::canonicalize(&a), fs::canonicalize(&b)) {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => normalize_exe_path(&a) == normalize_exe_path(&b),
         _ => false,
     }
@@ -1791,6 +2155,14 @@ impl Drop for UpdateMutex {
 }
 
 fn acquire_update_mutex() -> Option<UpdateMutex> {
+    open_update_mutex(60_000, true)
+}
+
+fn try_acquire_update_mutex() -> Option<UpdateMutex> {
+    open_update_mutex(0, false)
+}
+
+fn open_update_mutex(wait_ms: u32, describe_timeout: bool) -> Option<UpdateMutex> {
     let name = wide(UPDATE_MUTEX_NAME);
     // SAFETY: name is a NUL-terminated wide() buffer living for the call; default security applies.
     let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
@@ -1806,9 +2178,19 @@ fn acquire_update_mutex() -> Option<UpdateMutex> {
     // WAIT_ABANDONED also transfers ownership to this thread.
     // SAFETY: handle was just created above; on timeout or failure it is closed below without
     // leaking.
-    let wait = unsafe { WaitForSingleObject(handle, 60_000) };
+    let wait = unsafe { WaitForSingleObject(handle, wait_ms) };
     if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
-        log("timed out waiting for another update helper");
+        if describe_timeout {
+            if wait == WAIT_TIMEOUT {
+                log("timed out waiting for another update helper");
+            } else {
+                log(&format!(
+                    "waiting for the update mutex failed (Windows error {})",
+                    // SAFETY: read immediately after the failing wait.
+                    unsafe { GetLastError() }
+                ));
+            }
+        }
         // SAFETY: the just-created handle, closed when the wait did not acquire it.
         unsafe { CloseHandle(handle) };
         return None;
@@ -1963,11 +2345,13 @@ mod tests {
         let paths = super::ApplyPaths {
             staged: dir.join("HiyoDyna.update.exe"),
             manifest: dir.join("HiyoDyna.update.txt"),
+            signature: dir.join("HiyoDyna.update.sig"),
             installed: dir.join("installed.exe"),
             state: dir.join("update-state.ini"),
         };
         std::fs::write(&paths.installed, installed).unwrap();
         std::fs::write(&paths.staged, staged).unwrap();
+        std::fs::write(&paths.signature, super::FIXTURE_SIG_NEW_HEX).unwrap();
         let manifest = super::StageManifest {
             tag: tag.into(),
             published: "2099-01-01T00:00:00Z".into(),
@@ -1978,12 +2362,30 @@ mod tests {
         paths
     }
 
+    fn fixture_blob() -> Vec<u8> {
+        super::decode_hex(super::FIXTURE_PUBLIC_BLOB_HEX).unwrap()
+    }
+
+    fn apply_fixture(
+        paths: &super::ApplyPaths,
+        channel: UpdateChannel,
+        launch: &mut dyn FnMut(&std::path::Path) -> Result<(), String>,
+    ) -> Result<super::ApplyOutcome, String> {
+        super::apply_staged_update_with_rename(
+            paths,
+            channel,
+            launch,
+            |from, to| std::fs::rename(from, to),
+            &fixture_blob(),
+        )
+    }
+
     #[test]
     fn apply_stages_successfully() {
         let dir = unique_temp_dir("apply-ok");
         let paths = test_stage(&dir, b"old", b"new", UpdateChannel::Build, "pre-2");
         let mut calls = Vec::new();
-        let outcome = super::apply_staged_update(&paths, UpdateChannel::Build, &mut |path| {
+        let outcome = apply_fixture(&paths, UpdateChannel::Build, &mut |path| {
             calls.push(path.to_path_buf());
             Ok(())
         })
@@ -2010,7 +2412,7 @@ mod tests {
         let dir = unique_temp_dir("apply-channel");
         let paths = test_stage(&dir, b"old", b"new", UpdateChannel::Stable, "pre-2");
         let mut calls = 0;
-        let outcome = super::apply_staged_update(&paths, UpdateChannel::Build, &mut |_| {
+        let outcome = apply_fixture(&paths, UpdateChannel::Build, &mut |_| {
             calls += 1;
             Ok(())
         })
@@ -2029,7 +2431,7 @@ mod tests {
         let paths = test_stage(&dir, b"old", b"new", UpdateChannel::Build, "pre-9");
         let old = super::old_path(&paths.installed);
         let mut installed_lock = None;
-        let result = super::apply_staged_update(&paths, UpdateChannel::Build, &mut |path| {
+        let result = apply_fixture(&paths, UpdateChannel::Build, &mut |path| {
             use std::os::windows::fs::OpenOptionsExt;
             // Keep the failed exe open without delete sharing so both rollback
             // renames fail and the original must remain available for recovery.
@@ -2089,6 +2491,7 @@ mod tests {
                     _ => panic!("unexpected rename {calls}: {from:?} -> {to:?}"),
                 }
             },
+            &fixture_blob(),
         );
 
         let error = result.unwrap_err();
@@ -2116,7 +2519,7 @@ mod tests {
         let dir = unique_temp_dir("apply-rollback");
         let paths = test_stage(&dir, b"old", b"new", UpdateChannel::Build, "pre-2");
         let mut calls = Vec::new();
-        let result = super::apply_staged_update(&paths, UpdateChannel::Build, &mut |path| {
+        let result = apply_fixture(&paths, UpdateChannel::Build, &mut |path| {
             calls.push(path.to_path_buf());
             if calls.len() == 1 {
                 Err("boom".into())
@@ -2137,12 +2540,11 @@ mod tests {
     fn a_failed_apply_is_not_retried_for_the_same_tag() {
         let dir = unique_temp_dir("apply-no-loop");
         let paths = test_stage(&dir, b"old", b"new", UpdateChannel::Build, "pre-2");
-        let _ =
-            super::apply_staged_update(&paths, UpdateChannel::Build, &mut |_| Err("boom".into()));
+        let _ = apply_fixture(&paths, UpdateChannel::Build, &mut |_| Err("boom".into()));
         assert!(paths.staged.exists());
 
         let mut calls = 0;
-        let outcome = super::apply_staged_update(&paths, UpdateChannel::Build, &mut |_| {
+        let outcome = apply_fixture(&paths, UpdateChannel::Build, &mut |_| {
             calls += 1;
             Ok(())
         })
@@ -2161,7 +2563,7 @@ mod tests {
         let paths = test_stage(&dir, b"old", b"new", UpdateChannel::Build, "pre-2");
         std::fs::write(&paths.staged, b"tampered").unwrap();
         let mut calls = 0;
-        let result = super::apply_staged_update(&paths, UpdateChannel::Build, &mut |_| {
+        let result = apply_fixture(&paths, UpdateChannel::Build, &mut |_| {
             calls += 1;
             Ok(())
         });
@@ -2188,7 +2590,8 @@ mod tests {
         assert!(super::stage_is_current(
             &prepared,
             &release,
-            UpdateChannel::Build
+            UpdateChannel::Build,
+            &fixture_blob()
         ));
         let newer = super::Release {
             tag: "pre-3".into(),
@@ -2197,18 +2600,21 @@ mod tests {
         assert!(!super::stage_is_current(
             &prepared,
             &newer,
-            UpdateChannel::Build
+            UpdateChannel::Build,
+            &fixture_blob()
         ));
         assert!(!super::stage_is_current(
             &prepared,
             &release,
-            UpdateChannel::Stable
+            UpdateChannel::Stable,
+            &fixture_blob()
         ));
         std::fs::write(&paths.staged, b"tampered").unwrap();
         assert!(!super::stage_is_current(
             &prepared,
             &release,
-            UpdateChannel::Build
+            UpdateChannel::Build,
+            &fixture_blob()
         ));
         assert!(super::prepare_stage(&dir.join("missing").join("Clock.exe")).is_err());
         let _ = std::fs::remove_dir_all(dir);
@@ -2264,6 +2670,7 @@ mod tests {
                 applied_tag: Some("pre-8".into()),
                 applied_published: Some("2026-11-20T00:00:00Z".into()),
                 failed_tag: Some("pre-9".into()),
+                confirmed_tag: None,
             },
         );
         assert_eq!(
@@ -2276,6 +2683,7 @@ mod tests {
                 applied_tag: Some("pre-10".into()),
                 applied_published: Some("2026-11-21T00:00:00Z".into()),
                 failed_tag: Some("pre-11".into()),
+                confirmed_tag: None,
             },
         );
         let state_a = super::read_state_from(&paths_a.state);
@@ -2296,8 +2704,7 @@ mod tests {
         std::fs::remove_file(&paths.installed).unwrap();
         std::fs::write(&old, b"previous").unwrap();
 
-        let outcome =
-            super::apply_staged_update(&paths, UpdateChannel::Build, &mut |_| Ok(())).unwrap();
+        let outcome = apply_fixture(&paths, UpdateChannel::Build, &mut |_| Ok(())).unwrap();
 
         assert_eq!(outcome, super::ApplyOutcome::Applied);
         assert_eq!(std::fs::read(&paths.installed).unwrap(), b"new");
@@ -2314,7 +2721,14 @@ mod tests {
             channel: UpdateChannel::Build,
             sha256: crate::sha256::to_hex(&crate::sha256::hash_bytes(b"new").unwrap()),
         };
-        let paths = super::stage_bytes(&dir.join("installed.exe"), b"new", &manifest).unwrap();
+        let paths = super::stage_bytes(
+            &dir.join("installed.exe"),
+            b"new",
+            &manifest,
+            super::FIXTURE_SIG_NEW_HEX,
+            &fixture_blob(),
+        )
+        .unwrap();
         assert_eq!(std::fs::read(&paths.staged).unwrap(), b"new");
         assert!(paths.manifest.exists());
         let _ = std::fs::remove_dir_all(dir);
@@ -2329,7 +2743,16 @@ mod tests {
             channel: UpdateChannel::Build,
             sha256: "00".repeat(32),
         };
-        assert!(super::stage_bytes(&dir.join("installed.exe"), b"new", &bad).is_err());
+        assert!(
+            super::stage_bytes(
+                &dir.join("installed.exe"),
+                b"new",
+                &bad,
+                super::FIXTURE_SIG_NEW_HEX,
+                &fixture_blob()
+            )
+            .is_err()
+        );
         assert!(!dir.join("HiyoDyna.update.exe").exists());
         assert!(!dir.join("HiyoDyna.update.part").exists());
 
@@ -2338,9 +2761,67 @@ mod tests {
             ..bad
         };
         assert!(
-            super::stage_bytes(&dir.join("missing").join("installed.exe"), b"new", &good).is_err()
+            super::stage_bytes(
+                &dir.join("missing").join("installed.exe"),
+                b"new",
+                &good,
+                super::FIXTURE_SIG_NEW_HEX,
+                &fixture_blob()
+            )
+            .is_err()
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn detached_signature_verifies_fixture_and_rejects_tampering() {
+        let blob = super::decode_hex(super::FIXTURE_PUBLIC_BLOB_HEX).unwrap();
+        let signature = super::decode_hex(super::FIXTURE_SIG_NEW_HEX).unwrap();
+        let digest = crate::sha256::hash_bytes(b"new").unwrap();
+        assert!(
+            super::verify_detached_signature(&digest, &signature, &blob).is_ok(),
+            "{:?}",
+            super::verify_detached_signature(&digest, &signature, &blob)
+        );
+        let tampered = crate::sha256::hash_bytes(b"old").unwrap();
+        assert!(super::verify_detached_signature(&tampered, &signature, &blob).is_err());
+        assert!(super::verify_detached_signature(&digest, &[], &blob).is_err());
+    }
+
+    #[test]
+    fn unsigned_staged_exe_is_rejected() {
+        let dir = unique_temp_dir("apply-unsigned");
+        let paths = test_stage(&dir, b"old", b"new", UpdateChannel::Build, "pre-2");
+        let mut calls = 0;
+        let outcome = super::apply_staged_update(&paths, UpdateChannel::Build, &mut |_| {
+            calls += 1;
+            Ok(())
+        });
+        assert!(outcome.is_err(), "an unsigned staged exe must be rejected");
+        assert_eq!(calls, 0);
+        assert_eq!(std::fs::read(&paths.installed).unwrap(), b"old");
+        let state = std::fs::read_to_string(&paths.state).unwrap();
+        assert!(state.contains("failed_tag=pre-2"), "{state}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn old_binary_survives_until_confirmed() {
+        assert!(!super::should_delete_old(Some("pre-2"), None));
+        assert!(!super::should_delete_old(Some("pre-2"), Some("pre-1")));
+        assert!(super::should_delete_old(Some("pre-2"), Some("pre-2")));
+        assert!(!super::should_delete_old(None, Some("pre-2")));
+    }
+
+    #[test]
+    fn atom_error_falls_back_without_pre_release_fallback() {
+        let (releases, allow) = super::atom_or_empty(Err("feed down".to_string()));
+        assert!(releases.is_empty());
+        assert!(!allow);
+        let (releases, allow) =
+            super::atom_or_empty(Ok(vec![release("pre-1", "2026-01-01T00:00:00Z")]));
+        assert_eq!(releases.len(), 1);
+        assert!(allow);
     }
 
     #[test]
@@ -2349,6 +2830,7 @@ mod tests {
             applied_tag: Some("pre-2".into()),
             applied_published: Some("2026-11-19T08:07:44Z".into()),
             failed_tag: Some("pre-3".into()),
+            confirmed_tag: None,
         };
         assert_eq!(super::parse_state(&super::serialize_state(&state)), state);
 
@@ -2356,7 +2838,7 @@ mod tests {
             tag: "pre-2".into(),
             published: "2026-11-19T08:07:44Z".into(),
             channel: UpdateChannel::Build,
-            sha256: "abc".into(),
+            sha256: "a".repeat(64),
         };
         let path =
             std::env::temp_dir().join(format!("hiyodyna-manifest-{}.txt", std::process::id()));
@@ -2379,7 +2861,7 @@ mod tests {
 
     #[test]
     fn parses_atom_entries() {
-        let entries = super::parse_atom(ATOM);
+        let entries = super::parse_atom(ATOM).unwrap();
         assert_eq!(entries[0].tag, "pre-2");
         assert_eq!(entries[0].published, "2026-11-19T08:07:44Z");
         assert_eq!(entries[1].tag, "pre-1");
@@ -2447,7 +2929,7 @@ mod tests {
                 <link type="text/html" href="https://github.com/hiyo41/HiyoDyna/releases/tag/pre&#45;3" rel="alternate"/>
                 <updated>2026-11-19T09:00:00Z</updated>
             </entry></feed>"#,
-        );
+        ).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].tag, "pre-3");
         assert_eq!(entries[0].published, "2026-11-19T09:00:00Z");
@@ -2467,7 +2949,7 @@ mod tests {
                     <link rel="alternate" type="text/html" href="https://github.com/someone/Other/releases/tag/pre-97"/>
                 </entry>
             </feed>"#,
-        );
+        ).unwrap();
         assert!(entries.is_empty(), "unexpected releases: {entries:?}");
     }
 
@@ -2499,7 +2981,7 @@ mod tests {
 
     #[test]
     fn build_takes_pre_release_and_stable_takes_official() {
-        let entries = super::parse_atom(ATOM);
+        let entries = super::parse_atom(ATOM).unwrap();
         assert_eq!(
             super::select_from_atom(&entries, UpdateChannel::Build)
                 .unwrap()
@@ -2509,7 +2991,8 @@ mod tests {
         let official = super::parse_atom(
             r#"<entry><updated>2026-11-19T10:00:00Z</updated>
         <link href="https://github.com/hiyo41/HiyoDyna/releases/tag/v0.0.1-3"/></entry>"#,
-        );
+        )
+        .unwrap();
         assert_eq!(
             super::select_from_atom(&official, UpdateChannel::Stable)
                 .unwrap()
@@ -2522,6 +3005,57 @@ mod tests {
                 .tag,
             "pre-2"
         );
+    }
+
+    #[test]
+    fn parse_rfc3339_rejects_out_of_range_fields() {
+        for invalid in [
+            "999999999999-01-01T00:00:00Z",
+            "10000-01-01T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2023-02-29T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2026-01-01T00:00:00+24:00",
+            "2026-01-01T00:00:61Z",
+            "2026-01-01T00:00:00",
+        ] {
+            assert_eq!(super::parse_rfc3339(invalid), None, "{invalid}");
+        }
+        assert!(super::parse_rfc3339("2000-02-29T00:00:00Z").is_some());
+    }
+
+    #[test]
+    fn manifest_validation_rejects_bad_tag_sha_duplicates_and_dates() {
+        let sha = "a".repeat(64);
+        let manifest = |tag: &str, published: &str, sha256: &str| {
+            format!("tag={tag}\npublished={published}\nchannel=build\nsha256={sha256}\n")
+        };
+        assert!(super::parse_manifest(&manifest("pre-1", "2026-01-01T00:00:00Z", &sha)).is_some());
+        assert!(
+            super::parse_manifest(&manifest("not a tag!", "2026-01-01T00:00:00Z", &sha)).is_none()
+        );
+        assert!(super::parse_manifest(&manifest("pre-1", "2026-01-01T00:00:00Z", "xyz")).is_none());
+        assert!(super::parse_manifest(&manifest("pre-1", "not-a-date", &sha)).is_none());
+        let duplicated = format!(
+            "tag=pre-1\ntag=pre-2\npublished=2026-01-01T00:00:00Z\nchannel=build\nsha256={sha}\n"
+        );
+        assert!(super::parse_manifest(&duplicated).is_none());
+    }
+
+    #[test]
+    fn classify_garbage_published_newer_tag_is_available() {
+        let release = super::Release {
+            tag: "pre-2".into(),
+            published: "not-a-date".into(),
+        };
+        let identity = super::BuildIdentity {
+            tag: Some("pre-1".into()),
+            published: super::parse_rfc3339("2026-11-18T09:00:00Z"),
+        };
+        assert!(matches!(
+            super::classify(Some(release), &identity),
+            super::CheckStatus::Available { .. }
+        ));
     }
 
     #[test]
@@ -2597,7 +3131,8 @@ mod tests {
         <link href="https://github.com/hiyo41/HiyoDyna/releases/tag/vfoo"/></entry>
         <entry><updated>2026-11-18T10:00:00Z</updated>
         <link href="https://github.com/hiyo41/HiyoDyna/releases/tag/v0.0.1-2"/></entry></feed>"#,
-        );
+        )
+        .unwrap();
         assert_eq!(
             super::select_from_atom(&entries, UpdateChannel::Stable)
                 .unwrap()
@@ -2608,7 +3143,7 @@ mod tests {
 
     #[test]
     fn stable_uses_official_then_falls_back() {
-        let atom = super::parse_atom(ATOM);
+        let atom = super::parse_atom(ATOM).unwrap();
         let official = super::Release {
             tag: "v0.0.1-3".into(),
             published: "2026-11-19T10:00:00Z".into(),
@@ -2622,7 +3157,7 @@ mod tests {
 
     #[test]
     fn stable_pre_fallback_only_when_no_official_release_exists() {
-        let atom = super::parse_atom(ATOM);
+        let atom = super::parse_atom(ATOM).unwrap();
         assert!(super::pre_fallback_allowed(
             super::LatestProbe::NotFound,
             &atom,
@@ -2656,7 +3191,7 @@ mod tests {
 
     #[test]
     fn candidate_releases_stable_stops_at_officials() {
-        let atom = super::parse_atom(ATOM);
+        let atom = super::parse_atom(ATOM).unwrap();
         let official = super::Release {
             tag: "v0.0.1-3".into(),
             published: "2026-11-19T10:00:00Z".into(),
@@ -2819,13 +3354,10 @@ mod tests {
         let image =
             image.expect("full process-image identity must support extended executable paths");
         assert!(image.as_os_str().encode_wide().count() > 1024);
-        assert!(super::same_executable_path(
-            &image.to_string_lossy(),
-            &executable.to_string_lossy()
-        ));
+        assert!(super::same_executable_path(&image, &executable));
         assert!(!super::same_executable_path(
-            &image.to_string_lossy(),
-            r"C:\Unrelated\HiyoDyna.exe"
+            &image,
+            std::path::Path::new(r"C:\Unrelated\HiyoDyna.exe")
         ));
     }
 
@@ -2845,24 +3377,24 @@ mod tests {
     #[test]
     fn update_helper_identity_accepts_renamed_installs() {
         assert!(super::same_executable_path(
-            r"C:\Users\me\AppData\Local\Programs\HiyoDyna\HiyoDyna.exe",
-            r"c:\users\me\appdata\local\programs\hiyodyna\HIYODYNA.EXE"
+            std::path::Path::new(r"C:\Users\me\AppData\Local\Programs\HiyoDyna\HiyoDyna.exe"),
+            std::path::Path::new(r"c:\users\me\appdata\local\programs\hiyodyna\HIYODYNA.EXE")
         ));
         assert!(super::same_executable_path(
-            r"\\?\C:\Apps\HiyoDyna\Renamed.exe",
-            r"C:/Apps/HiyoDyna/Renamed.exe"
+            std::path::Path::new(r"\\?\C:\Apps\HiyoDyna\Renamed.exe"),
+            std::path::Path::new(r"C:/Apps/HiyoDyna/Renamed.exe")
         ));
         assert!(!super::same_executable_path(
-            r"C:\Apps\HiyoDyna\HiyoDyna.exe",
-            r"C:\Apps\Other\HiyoDyna.exe"
+            std::path::Path::new(r"C:\Apps\HiyoDyna\HiyoDyna.exe"),
+            std::path::Path::new(r"C:\Apps\Other\HiyoDyna.exe")
         ));
     }
 
     #[test]
     fn update_helper_identity_accepts_extended_unc_paths() {
         assert!(super::same_executable_path(
-            r"\\?\UNC\server\share\HiyoDyna\Clock.exe",
-            r"\\server\share\HiyoDyna\Clock.exe"
+            std::path::Path::new(r"\\?\UNC\server\share\HiyoDyna\Clock.exe"),
+            std::path::Path::new(r"\\server\share\HiyoDyna\Clock.exe")
         ));
     }
 
@@ -2879,19 +3411,19 @@ mod tests {
             ..build.clone()
         };
         assert_eq!(
-            super::pending_action_from(false, None, UpdateChannel::Build),
+            super::pending_action_from(false, None, UpdateChannel::Build, true),
             super::PendingAction::None
         );
         assert_eq!(
-            super::pending_action_from(true, None, UpdateChannel::Build),
+            super::pending_action_from(true, None, UpdateChannel::Build, true),
             super::PendingAction::Discard
         );
         assert_eq!(
-            super::pending_action_from(true, Some(&stable), UpdateChannel::Build),
+            super::pending_action_from(true, Some(&stable), UpdateChannel::Build, true),
             super::PendingAction::Discard
         );
         assert_eq!(
-            super::pending_action_from(true, Some(&build), UpdateChannel::Build),
+            super::pending_action_from(true, Some(&build), UpdateChannel::Build, true),
             super::PendingAction::Apply
         );
     }
