@@ -3,7 +3,8 @@ use crate::canvas::Rect;
 const UNAVAILABLE: windows::core::HRESULT =
     windows::core::HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32);
 use std::ptr::null_mut;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
@@ -146,6 +147,23 @@ impl Data {
     }
 }
 
+static POISON_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Locks `Data`, recovering the contents if a previous holder panicked.
+/// Decided policy (2026-12-11): recover + log once, never fail silently
+/// forever and never panic on the UI thread.
+fn lock_data(data: &Mutex<Data>) -> MutexGuard<'_, Data> {
+    match data.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            if !POISON_LOGGED.swap(true, Ordering::SeqCst) {
+                eprintln!("HiyoDyna accessibility data lock poisoned; recovering its contents");
+            }
+            poisoned.into_inner()
+        }
+    }
+}
+
 fn raise_focus(hwnd: usize, data: &Arc<Mutex<Data>>, target: Option<Option<u32>>) {
     let Some(id) = target else { return };
     let provider: IRawElementProviderSimple = Element {
@@ -191,6 +209,10 @@ impl Drop for ComApartment {
 pub(crate) struct Host {
     hwnd: usize,
     data: Arc<Mutex<Data>>,
+    // The subclass callback runs on the window's UI thread and rebuilds
+    // the Arc from raw parts; Host must never move to another thread,
+    // so the type is deliberately !Send + !Sync.
+    _ui_thread: std::marker::PhantomData<*mut ()>,
 }
 impl Host {
     pub fn new(hwnd: windows_sys::Win32::Foundation::HWND) -> Self {
@@ -205,15 +227,22 @@ impl Host {
         // SAFETY: hwnd is the host window created on this thread; refdata is the Arc stored in Host and
         // removed in Drop before it dies (see callback).
         unsafe {
-            SetWindowSubclass(hwnd, Some(callback), 41, Arc::as_ptr(&data) as usize);
+            if SetWindowSubclass(hwnd, Some(callback), 41, Arc::as_ptr(&data) as usize) == 0 {
+                eprintln!(
+                    "HiyoDyna could not install the accessibility subclass: {}",
+                    windows::core::Error::from_thread()
+                );
+            }
         }
         Self {
             hwnd: hwnd as usize,
             data,
+            _ui_thread: std::marker::PhantomData,
         }
     }
     pub fn update(&self, name: String, nodes: Vec<Node>, scale: f32) {
-        let target = if let Ok(mut data) = self.data.lock() {
+        let target = {
+            let mut data = lock_data(&self.data);
             data.nodes = nodes;
             data.name = name;
             data.scale = scale;
@@ -230,33 +259,26 @@ impl Host {
             } else {
                 None
             }
-        } else {
-            None
         };
         raise_focus(self.hwnd, &self.data, target);
     }
     pub fn set_hidden(&self, hidden: bool) {
-        if let Ok(mut data) = self.data.lock() {
-            data.hidden = hidden;
-            if hidden {
-                data.native_focus(false);
-                data.actions.clear();
-            }
+        let mut data = lock_data(&self.data);
+        data.hidden = hidden;
+        if hidden {
+            data.native_focus(false);
+            data.actions.clear();
         }
     }
     pub fn origin(&self, x: i32, y: i32) {
-        if let Ok(mut data) = self.data.lock() {
-            data.origin = (x as f32, y as f32);
-        }
+        lock_data(&self.data).origin = (x as f32, y as f32);
     }
     pub fn take_actions(&self) -> Vec<Action> {
-        self.data
-            .lock()
-            .map(|mut d| std::mem::take(&mut d.actions))
-            .unwrap_or_default()
+        std::mem::take(&mut lock_data(&self.data).actions)
     }
     pub fn focus_next(&self, backwards: bool) {
-        let target = if let Ok(mut d) = self.data.lock() {
+        let target = {
+            let mut d = lock_data(&self.data);
             if d.hidden || !d.native_focused {
                 return;
             }
@@ -272,33 +294,30 @@ impl Host {
                 (None, false) => 0,
             };
             d.focus(Some(nodes[index]))
-        } else {
-            None
         };
         raise_focus(self.hwnd, &self.data, target);
     }
     pub fn activate(&self) {
-        if let Ok(mut d) = self.data.lock() {
-            if d.hidden {
-                return;
-            }
-            let action = d
-                .nodes
-                .iter()
-                .find(|n| Some(n.id) == d.focused && n.enabled)
-                .map(|n| n.action.clone());
-            if let Some(action) = action {
-                d.actions.push(action);
-                // SAFETY: hwnd is this thread's live window; PostMessageW is asynchronous and carries only
-                // scalar parameters.
-                if unsafe { PostMessageW(self.hwnd as _, MESSAGE, 0, 0) } == 0 {
-                    d.actions.pop();
-                }
+        let mut d = lock_data(&self.data);
+        if d.hidden {
+            return;
+        }
+        let action = d
+            .nodes
+            .iter()
+            .find(|n| Some(n.id) == d.focused && n.enabled)
+            .map(|n| n.action.clone());
+        if let Some(action) = action {
+            d.actions.push(action);
+            // SAFETY: hwnd is this thread's live window; PostMessageW is asynchronous and carries only
+            // scalar parameters.
+            if unsafe { PostMessageW(self.hwnd as _, MESSAGE, 0, 0) } == 0 {
+                d.actions.pop();
             }
         }
     }
     pub fn focus_rect(&self) -> Option<Rect> {
-        let d = self.data.lock().ok()?;
+        let d = lock_data(&self.data);
         if d.hidden {
             return None;
         }
@@ -308,29 +327,34 @@ impl Host {
             .map(|n| n.rect)
     }
     pub fn clear_focus(&self) {
-        let target = if let Ok(mut d) = self.data.lock() {
+        let target = {
+            let mut d = lock_data(&self.data);
             d.pending_focus = None;
             if d.native_focused {
                 d.focus(None)
             } else {
                 None
             }
-        } else {
-            None
         };
         raise_focus(self.hwnd, &self.data, target);
     }
 }
 impl Drop for Host {
     fn drop(&mut self) {
-        if let Ok(mut d) = self.data.lock() {
+        {
+            let mut d = lock_data(&self.data);
             d.alive = false;
             d.nodes.clear();
         }
         // SAFETY: pairs the SetWindowSubclass in new() on the same UI thread; after this returns the
         // callback can no longer run.
         unsafe {
-            RemoveWindowSubclass(self.hwnd as _, Some(callback), 41);
+            if RemoveWindowSubclass(self.hwnd as _, Some(callback), 41) == 0 {
+                eprintln!(
+                    "HiyoDyna could not remove the accessibility subclass: {}",
+                    windows::core::Error::from_thread()
+                );
+            }
         }
     }
 }
@@ -354,10 +378,7 @@ unsafe extern "system" fn callback(
             Arc::from_raw(ptr)
         };
         if message != WM_GETOBJECT {
-            let target = data
-                .lock()
-                .ok()
-                .and_then(|mut d| d.native_focus(message == WM_SETFOCUS));
+            let target = lock_data(&data).native_focus(message == WM_SETFOCUS);
             raise_focus(hwnd as usize, &data, target);
             // SAFETY: standard subclass forwarding with the message's own parameters.
             return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
@@ -393,7 +414,7 @@ struct Element {
 }
 impl Element {
     fn node(&self) -> Result<Node> {
-        let d = self.data.lock().map_err(|_| UNAVAILABLE)?;
+        let d = lock_data(&self.data);
         if !d.alive || d.hidden {
             return Err(UNAVAILABLE.into());
         }
@@ -412,7 +433,7 @@ impl Element {
         .into()
     }
     fn send(&self, action: Action) -> Result<()> {
-        let mut d = self.data.lock().map_err(|_| UNAVAILABLE)?;
+        let mut d = lock_data(&self.data);
         if !d.alive || d.hidden {
             return Err(UNAVAILABLE.into());
         }
@@ -452,7 +473,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
     }
     fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> {
         if self.id.is_none() {
-            let d = self.data.lock().map_err(|_| UNAVAILABLE)?;
+            let d = lock_data(&self.data);
             return Ok(if id == UIA_NamePropertyId {
                 VARIANT::from(d.name.as_str())
             } else if id == UIA_ControlTypePropertyId {
@@ -481,11 +502,10 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
         } else if id == UIA_IsControlElementPropertyId || id == UIA_IsContentElementPropertyId {
             VARIANT::from(true)
         } else if id == UIA_HasKeyboardFocusPropertyId {
-            VARIANT::from(
-                self.data
-                    .lock()
-                    .is_ok_and(|d| d.native_focused && d.focused == self.id),
-            )
+            VARIANT::from({
+                let d = lock_data(&self.data);
+                d.native_focused && d.focused == self.id
+            })
         } else if id == UIA_AutomationIdPropertyId {
             VARIANT::from(format!("island-{}", node.id).as_str())
         } else {
@@ -504,7 +524,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
 #[allow(non_snake_case)]
 impl IRawElementProviderFragment_Impl for Element_Impl {
     fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
-        let d = self.data.lock().map_err(|_| UNAVAILABLE)?;
+        let d = lock_data(&self.data);
         if !d.alive || d.hidden {
             return Err(UNAVAILABLE.into());
         }
@@ -560,8 +580,13 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
         }
     }
     fn BoundingRectangle(&self) -> Result<UiaRect> {
-        let node = self.node().ok();
-        let d = self.data.lock().map_err(|_| UNAVAILABLE)?;
+        let d = lock_data(&self.data);
+        if !d.alive || d.hidden {
+            return Err(UNAVAILABLE.into());
+        }
+        let node = self
+            .id
+            .and_then(|id| d.nodes.iter().find(|n| n.id == id).cloned());
         // The fragment root has no node of its own; reporting a zero rect
         // would make magnifiers and screen readers treat the whole island as
         // a single invisible point. Its extent is the union of the nodes.
@@ -581,7 +606,7 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
     }
     fn SetFocus(&self) -> Result<()> {
         let target = {
-            let mut d = self.data.lock().map_err(|_| UNAVAILABLE)?;
+            let mut d = lock_data(&self.data);
             if !d.alive || d.hidden {
                 return Err(UNAVAILABLE.into());
             }
@@ -632,7 +657,7 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
 #[allow(non_snake_case)]
 impl IRawElementProviderFragmentRoot_Impl for Element_Impl {
     fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
-        let d = self.data.lock().map_err(|_| UNAVAILABLE)?;
+        let d = lock_data(&self.data);
         if !d.alive || d.hidden {
             return Err(UNAVAILABLE.into());
         }
@@ -654,7 +679,7 @@ impl IRawElementProviderFragmentRoot_Impl for Element_Impl {
         Ok(self.fragment(id))
     }
     fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
-        let d = self.data.lock().map_err(|_| UNAVAILABLE)?;
+        let d = lock_data(&self.data);
         if !d.alive || d.hidden {
             return Err(UNAVAILABLE.into());
         }
@@ -785,6 +810,67 @@ mod tests {
     }
 
     #[test]
+    fn bounding_rectangle_hidden_element_is_unavailable() {
+        let provider: IRawElementProviderFragment = Element {
+            hwnd: 0,
+            data: Arc::new(Mutex::new(Data {
+                alive: true,
+                hidden: true,
+                nodes: vec![Node::button(
+                    1,
+                    "Play",
+                    Rect::new(10.0, 20.0, 30.0, 40.0),
+                    true,
+                )],
+                ..Default::default()
+            })),
+            id: Some(1),
+        }
+        .into();
+        assert!(unsafe { provider.BoundingRectangle() }.is_err());
+    }
+
+    #[test]
+    fn bounding_rectangle_dead_root_is_unavailable() {
+        let provider: IRawElementProviderFragment = Element {
+            hwnd: 0,
+            data: Arc::new(Mutex::new(Data {
+                alive: false,
+                nodes: vec![Node::button(
+                    1,
+                    "Play",
+                    Rect::new(10.0, 20.0, 30.0, 40.0),
+                    true,
+                )],
+                ..Default::default()
+            })),
+            id: None,
+        }
+        .into();
+        assert!(unsafe { provider.BoundingRectangle() }.is_err());
+    }
+
+    // Host is !Send + !Sync by construction (PhantomData<*mut ()> in the
+    // struct): a compile-fail assertion cannot live in a passing test
+    // suite, so the pin is structural — moving a Host to another thread
+    // fails to compile, which is exactly the F02 invariant.
+    #[test]
+    fn lock_data_recovers_poisoned_lock_once() {
+        super::POISON_LOGGED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let data = Arc::new(Mutex::new(Data::default()));
+        let cloned = data.clone();
+        let joined = std::thread::spawn(move || {
+            let _guard = cloned.lock().unwrap();
+            panic!("poison the accessibility data lock");
+        })
+        .join();
+        assert!(joined.is_err());
+        let mut guard = super::lock_data(&data);
+        guard.alive = true;
+        assert!(super::POISON_LOGGED.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
     fn accessible_root_has_no_focused_fragment_without_native_focus() {
         let provider: IRawElementProviderFragmentRoot = Element {
             hwnd: 0,
@@ -845,6 +931,7 @@ mod tests {
                 focused: None,
                 ..Default::default()
             })),
+            _ui_thread: std::marker::PhantomData,
         };
         assert!(host.focus_rect().is_none());
         host.data.lock().unwrap().focused = Some(1);
@@ -923,6 +1010,7 @@ mod tests {
                 nodes: vec![Node::button(1, "Play", Rect::default(), true)],
                 ..Default::default()
             })),
+            _ui_thread: std::marker::PhantomData,
         };
         host.data.lock().unwrap().focus(Some(1));
         host.update("Island".into(), vec![], 1.0);
@@ -943,6 +1031,7 @@ mod tests {
                 actions: vec![Action::Focus, Action::Seek(20.0)],
                 ..Default::default()
             })),
+            _ui_thread: std::marker::PhantomData,
         };
         let root: IRawElementProviderFragment = Element {
             hwnd: window.0 as usize,
@@ -1157,6 +1246,7 @@ mod tests {
                 focused: Some(1),
                 ..Default::default()
             })),
+            _ui_thread: std::marker::PhantomData,
         };
         host.activate();
         assert!(host.data.lock().unwrap().actions.is_empty());
