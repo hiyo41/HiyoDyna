@@ -11,7 +11,9 @@ use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::time::Instant;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
@@ -1495,7 +1497,12 @@ pub(crate) fn show(
         });
         let ptr = Box::into_raw(popup);
         let state = &(*ptr).state;
-        if SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize) == 0 {
+        // SetWindowLongPtrW returns the PREVIOUS userdata (0 for a fresh
+        // window), so success also returns 0; only an error code set
+        // distinguishes failure. Without this the box is dropped here and
+        // again by WM_NCDESTROY.
+        SetLastError(0);
+        if SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize) == 0 && GetLastError() != 0 {
             let error = std::io::Error::last_os_error();
             drop(Box::from_raw(ptr));
             DestroyWindow(hwnd);

@@ -92,12 +92,16 @@ impl<R, L> Session<R, L> {
         self.peek_job()
     }
 
-    /// A job pinned to the current revision without closing it. The
-    /// caller commits via `close()` only after its spawn succeeds, so a
-    /// failed spawn leaves the live generation and its results untouched.
+    /// A job pinned to the NEXT revision, reserved atomically at peek
+    /// time: the returned job is born current, so the worker that the
+    /// caller spawns right after can deliver. (Pinning the pre-spawn
+    /// revision and bumping afterwards — the old commit-on-success
+    /// shape — made every peeked job instantly stale.) A failed spawn
+    /// leaves the displayed results untouched; only the revision has
+    /// advanced, which at worst drops one unpolled completion.
     fn peek_job(&self) -> Job<R, L> {
         Job {
-            revision: self.mailbox.revision.load(Ordering::Acquire),
+            revision: self.mailbox.revision.fetch_add(1, Ordering::AcqRel) + 1,
             mailbox: self.mailbox.clone(),
         }
     }
@@ -174,9 +178,9 @@ impl<R, L> Drop for Session<R, L> {
 }
 
 fn peek_search<R, L>(session: &Session<R, L>, worker: &mut WorkerHandle) -> Option<Job<R, L>> {
-    // Reap first, but leave the live revision and its results untouched when
-    // no replacement can start. The caller spawns in the same state borrow
-    // and commits (close) only on spawn success.
+    // Reap first; when no replacement can start (worker busy), leave the
+    // live revision and its results untouched. A successful peek reserves
+    // the next revision for the job the caller spawns in the same borrow.
     if !worker.available() {
         return None;
     }
@@ -1326,7 +1330,7 @@ mod native {
                     return Ok(false);
                 };
                 state.fetching = false;
-                let spawned = state.search_worker.spawn("lyric-search", move || {
+                state.search_worker.spawn("lyric-search", move || {
                     // A worker panic must not leave the window "Searching"
                     // forever; an error completion still unlocks the UI.
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1347,14 +1351,7 @@ mod native {
                             )))
                         }
                     }
-                });
-                match spawned {
-                    Ok(true) => {
-                        state.session.close();
-                        Ok(true)
-                    }
-                    other => other,
-                }
+                })
             });
             match worker {
                 Some(Ok(true)) => {
@@ -1410,7 +1407,7 @@ mod native {
             apply_enabled(hwnd, false);
             text(hwnd, STATUS, "Fetching selected lyrics...");
             let worker = access(hwnd, move |state| {
-                let spawned = state.fetch_worker.spawn("lyric-selection", move || {
+                state.fetch_worker.spawn("lyric-selection", move || {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         lyric_provider::fetch(&result, || job.current())
                     }));
@@ -1423,14 +1420,7 @@ mod native {
                     }
                     .map(Arc::new);
                     job.deliver(Completion::Fetch(response));
-                });
-                match spawned {
-                    Ok(true) => {
-                        state.session.close();
-                        Ok(true)
-                    }
-                    other => other,
-                }
+                })
             });
             match worker {
                 Some(Ok(false)) => {
@@ -6201,5 +6191,38 @@ mod tests {
         assert!(peek_search(&session, &mut worker).is_some());
         session.close();
         assert!(!live.current());
+    }
+
+    #[test]
+    fn peeked_search_job_delivers_through_the_production_path() {
+        use crate::media::WorkerHandle;
+        use std::time::{Duration, Instant};
+
+        // The production shape the begin()-based tests never exercised:
+        // peek (reserving the revision), spawn, deliver, poll.
+        let mut session = Session::<u32, String>::new(target("track", 7));
+        let mut worker = WorkerHandle::default();
+        let job = peek_search(&session, &mut worker).expect("worker must be free");
+        assert!(job.current(), "a peeked job is born current");
+        worker
+            .spawn("peeked-search", move || {
+                assert!(
+                    job.current(),
+                    "the worker must not be cancelled by its own spawn"
+                );
+                job.deliver(Completion::Search(Ok(vec![42])));
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let events = session.poll();
+            if !events.is_empty() {
+                assert!(matches!(events.as_slice(), [Event::Results(1)]));
+                break;
+            }
+            assert!(Instant::now() < deadline, "peeked search never delivered");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(session.results, vec![42]);
     }
 }
