@@ -1637,6 +1637,27 @@ pub(crate) fn take_commands() -> Vec<TrayCommand> {
     COMMANDS.with(|commands| std::mem::take(&mut *commands.borrow_mut()))
 }
 
+/// Freezes (or unfreezes) repainting on every child of `hwnd` via
+/// WM_SETREDRAW, so a bulk relabel/recheck lands as one presented frame
+/// instead of cascading per-control repaints.
+///
+/// # Safety
+/// `hwnd` must be a live window owned by this thread.
+unsafe fn set_children_redraw(hwnd: HWND, enabled: bool) {
+    unsafe extern "system" fn apply(hwnd: HWND, lparam: LPARAM) -> i32 {
+        // SAFETY: hwnd comes from EnumChildWindows on the live popup;
+        // WM_SETREDRAW takes scalars only.
+        unsafe {
+            SendMessageW(hwnd, WM_SETREDRAW, lparam as usize, 0);
+        }
+        1
+    }
+    // SAFETY: hwnd is the live settings popup; the callback touches scalars only.
+    unsafe {
+        EnumChildWindows(hwnd, Some(apply), LPARAM::from(enabled));
+    }
+}
+
 pub(crate) fn update(settings: &Settings, shortcut_available: bool) {
     // SAFETY: WINDOW is the thread-local live popup handle, null-checked inside.
     unsafe {
@@ -1652,6 +1673,10 @@ pub(crate) fn update(settings: &Settings, shortcut_available: bool) {
             crate::autostart::is_enabled(),
             GetFocus(),
         );
+        // Freeze child repaints while the bulk update lands: every
+        // SetWindowTextW/BM_SETCHECK below would otherwise repaint its
+        // control immediately, cascading dozens of partial frames.
+        set_children_redraw(hwnd, false);
         for update in updates {
             if let Some(name) = update.name {
                 SetWindowTextW(update.hwnd, wide(&name).as_ptr());
@@ -1688,6 +1713,13 @@ pub(crate) fn update(settings: &Settings, shortcut_available: bool) {
         crate::window_chrome::refresh(hwnd);
         InvalidateRect(hwnd, null(), 0);
         crate::native_ui::refresh_language();
+        set_children_redraw(hwnd, true);
+        RedrawWindow(
+            hwnd,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE,
+        );
     }
 }
 
@@ -2116,7 +2148,7 @@ unsafe fn advance_scroll(hwnd: HWND, state: &RefCell<State>, now: Instant) {
                 hwnd,
                 &dirty,
                 null_mut(),
-                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE,
             );
         }
         if !moving {
