@@ -895,6 +895,11 @@ pub(crate) unsafe extern "system" fn hover_proc(
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     // SAFETY: standard subclass proc: hwnd/data are the subclassed live window and its refdata.
     unsafe {
+        if message == WM_ERASEBKGND {
+            // The parent paints the button face in WM_DRAWITEM; letting the
+            // default erase run first flashes the class brush every repaint.
+            return 1;
+        }
         if message == WM_MOUSEMOVE {
             let mut track = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
