@@ -52,21 +52,32 @@ struct WorkerReaper {
     pending: PendingWorkers,
 }
 
-static WORKER_REAPER: std::sync::OnceLock<std::io::Result<WorkerReaper>> =
-    std::sync::OnceLock::new();
+static WORKER_REAPER: std::sync::OnceLock<WorkerReaper> = std::sync::OnceLock::new();
+static REAPER_INIT: Mutex<()> = Mutex::new(());
 
 fn worker_reaper() -> std::io::Result<&'static WorkerReaper> {
-    WORKER_REAPER
-        .get_or_init(|| {
-            let pending = PendingWorkers::default();
-            let worker_pending = pending.clone();
-            std::thread::Builder::new()
-                .name("worker-reaper".into())
-                .spawn(move || reap_workers(worker_pending))?;
-            Ok(WorkerReaper { pending })
-        })
-        .as_ref()
-        .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))
+    // A failed reaper spawn must not be cached forever: that would fail
+    // every later worker spawn for the process lifetime. Retry the init
+    // on demand (serialized by REAPER_INIT) instead.
+    if let Some(reaper) = WORKER_REAPER.get() {
+        return Ok(reaper);
+    }
+    let _guard = REAPER_INIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(reaper) = WORKER_REAPER.get() {
+        return Ok(reaper);
+    }
+    let pending = PendingWorkers::default();
+    let worker_pending = pending.clone();
+    std::thread::Builder::new()
+        .name("worker-reaper".into())
+        .spawn(move || reap_workers(worker_pending))?;
+    let _ = WORKER_REAPER.set(WorkerReaper { pending });
+    match WORKER_REAPER.get() {
+        Some(reaper) => Ok(reaper),
+        None => Err(std::io::Error::other("worker reaper initialization raced")),
+    }
 }
 
 impl WorkerReaper {
@@ -189,11 +200,11 @@ impl WorkerHandle {
             join_worker(thread);
             return;
         }
-        match WORKER_REAPER.get().and_then(|result| result.as_ref().ok()) {
-            Some(reaper) => reaper.retain(thread),
-            None => {
-                // Unreachable through the safe API (spawn gates on the
-                // reaper), but Drop must never panic: detach instead.
+        match worker_reaper() {
+            Ok(reaper) => reaper.retain(thread),
+            Err(_) => {
+                // Spawn gates on the reaper, so this is unreachable in
+                // practice; Drop must never panic either way: detach.
                 debug_assert!(false, "worker reaper starts before every owned worker");
                 drop(thread);
             }
@@ -890,10 +901,23 @@ impl MediaWorker {
     }
 
     pub fn start() -> Self {
-        Self::spawn_worker(worker).unwrap_or_else(|error| {
-            crate::report::trouble(&format!("media worker could not start: {error}"));
-            Self::inert()
-        })
+        // A transient spawn failure at startup (resource pressure) must
+        // not inert the worker for the whole process: retry a few times
+        // with a short pause, then degrade as before.
+        let mut attempt = 0_u32;
+        loop {
+            match Self::spawn_worker(worker) {
+                Ok(worker) => return worker,
+                Err(error) => {
+                    crate::report::trouble(&format!("media worker could not start: {error}"));
+                    attempt += 1;
+                    if attempt >= 3 {
+                        return Self::inert();
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
     }
     pub fn command(&self, command: MediaCommand, snapshot: &MediaSnapshot) {
         lock_recover(&self.commands).push(command, snapshot);
@@ -1333,18 +1357,26 @@ fn worker_body(
         return;
     };
     lock_recover(&output).unavailable = false;
-    let lyric_output = output.clone();
-    let lyric_stop = stop.clone();
-    let lyric_worker = match LyricWorker::new(stop.clone(), move |requests| {
-        run_lyric_worker(requests, lyric_output, lyric_stop);
-    }) {
-        Ok(worker) => worker,
-        Err(error) => {
-            // Degrade like the manager-acquire failure above instead of
-            // panicking the media thread (and losing the failure silently).
-            crate::report::trouble(&format!("media lyric worker could not start: {error}"));
-            lock_recover(&output).unavailable = true;
-            return;
+    // A transient spawn failure must not end the media thread (and with
+    // it all lyrics) for the process lifetime: retry a few times, then
+    // degrade like the manager-acquire failure above.
+    let mut lyric_attempts = 0_u32;
+    let lyric_worker = loop {
+        let lyric_output = output.clone();
+        let lyric_stop = stop.clone();
+        match LyricWorker::new(stop.clone(), move |requests| {
+            run_lyric_worker(requests, lyric_output, lyric_stop);
+        }) {
+            Ok(worker) => break worker,
+            Err(error) => {
+                crate::report::trouble(&format!("media lyric worker could not start: {error}"));
+                lyric_attempts += 1;
+                if lyric_attempts >= 3 || stop.load(Ordering::Acquire) {
+                    lock_recover(&output).unavailable = true;
+                    return;
+                }
+                std::thread::park_timeout(Duration::from_millis(350));
+            }
         }
     };
     let requests = lyric_worker.requests.clone();
