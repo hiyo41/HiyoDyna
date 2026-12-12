@@ -7,7 +7,7 @@ pub(crate) const HOVER_GRACE_MILLISECONDS: u32 = 160;
 pub(crate) const HOVER_RECHECK_MILLISECONDS: u32 = 200;
 /// How long the pointer must rest on the closed island before hover
 /// expands it; passing over it on the way elsewhere leaves it closed.
-pub(crate) const HOVER_DWELL_MILLISECONDS: u32 = 200;
+pub(crate) const HOVER_DWELL_MILLISECONDS: u32 = 60;
 
 pub(crate) fn pointer_inside_shape(
     canvas_size: (u32, u32),
@@ -270,7 +270,7 @@ mod tests {
         let at = Instant::now();
         assert_eq!(hover.pointer_moved(true, at), HoverCommand::ArmDwell);
         assert_eq!(
-            hover.pointer_moved(true, at + Duration::from_millis(100)),
+            hover.pointer_moved(true, at + Duration::from_millis(30)),
             HoverCommand::None,
             "further moves inside must not re-arm (reset) the dwell timer"
         );
@@ -300,7 +300,7 @@ mod tests {
         let reentered = at + Duration::from_millis(300);
         assert_eq!(hover.pointer_moved(true, reentered), HoverCommand::ArmDwell);
         assert_eq!(
-            hover.pointer_moved(true, reentered + Duration::from_millis(150)),
+            hover.pointer_moved(true, reentered + Duration::from_millis(50)),
             HoverCommand::None
         );
         assert_eq!(
