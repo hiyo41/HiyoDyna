@@ -41,6 +41,12 @@ pub(crate) struct HoverTracker {
     /// must leave before hover can reopen the island, so a pointer resting
     /// over the closed island cannot pop it straight back open.
     blocked: bool,
+    /// A launch-activation expansion stays open until the pointer has
+    /// visited and left: without it, the first hover poll (pointer
+    /// elsewhere, the usual relaunch case) would arm grace and collapse
+    /// the panel mid-animation, before the user can reach it.
+    pinned: bool,
+    pin_seen_inside: bool,
 }
 
 impl HoverTracker {
@@ -53,10 +59,20 @@ impl HoverTracker {
             self.blocked = false;
         } else if self.expanded {
             self.blocked = true;
+            self.pinned = false;
+            self.pin_seen_inside = false;
         }
         self.expanded = expanded;
         self.grace_armed = false;
         self.dwell_since = None;
+    }
+
+    /// Pins the current expansion against hover-driven collapse until
+    /// the pointer has been inside and leaves again. Used for
+    /// launch-activation, where the pointer is normally elsewhere.
+    pub fn pin(&mut self) {
+        self.pinned = true;
+        self.pin_seen_inside = false;
     }
 
     pub fn pointer_moved(&mut self, inside_shape: bool, now: Instant) -> HoverCommand {
@@ -65,6 +81,9 @@ impl HoverTracker {
                 self.grace_armed = false;
                 self.dwell_since = None;
                 HoverCommand::CancelGrace
+            } else if self.pinned {
+                self.pin_seen_inside = true;
+                HoverCommand::None
             } else if self.expanded || self.blocked {
                 HoverCommand::None
             } else {
@@ -86,6 +105,18 @@ impl HoverTracker {
             }
         } else {
             self.blocked = false;
+            if self.pinned && !self.pin_seen_inside {
+                // Activation pin: the pointer has not visited yet, so an
+                // outside poll must not arm grace against the expansion.
+                self.dwell_since = None;
+                return HoverCommand::None;
+            }
+            if self.pinned {
+                // The visit happened and the pointer left: the pin has
+                // done its job, normal grace takes over from here.
+                self.pinned = false;
+                self.pin_seen_inside = false;
+            }
             let dwell_pending = self.dwell_since.take().is_some();
             if self.expanded && !self.grace_armed {
                 self.grace_armed = true;
@@ -103,7 +134,7 @@ impl HoverTracker {
             return HoverCommand::None;
         }
         self.grace_armed = false;
-        if inside_shape || !self.expanded {
+        if inside_shape || !self.expanded || self.pinned {
             return HoverCommand::None;
         }
         self.expanded = false;
@@ -284,6 +315,21 @@ mod tests {
         assert_eq!(hover.pointer_moved(true, later), HoverCommand::None);
         assert_eq!(hover.pointer_moved(false, later), HoverCommand::None);
         assert_eq!(expand(&mut hover, later), HoverCommand::Expand);
+    }
+
+    #[test]
+    fn pinned_expansion_waits_for_a_real_visit() {
+        let mut hover = HoverTracker::new();
+        let at = Instant::now();
+        hover.pin();
+        hover.synchronize(true);
+        // Pointer elsewhere (the relaunch case): no grace, no collapse.
+        assert_eq!(hover.pointer_moved(false, at), HoverCommand::None);
+        assert_eq!(hover.grace_expired(false), HoverCommand::None);
+        // The pointer visits and leaves: grace resumes its normal role.
+        assert_eq!(hover.pointer_moved(true, at), HoverCommand::None);
+        assert_eq!(hover.pointer_moved(false, at), HoverCommand::ArmGrace);
+        assert_eq!(hover.grace_expired(false), HoverCommand::Collapse);
     }
 
     #[test]

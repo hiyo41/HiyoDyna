@@ -56,7 +56,7 @@ const CLOCK_TIMER_MILLISECONDS: u32 = 1000;
 const MENU_WATCH_MILLISECONDS: u32 = 15;
 const TOP_MARGIN: f32 = 0.0;
 const WM_APP_REFRESH_DISPLAY: u32 = WM_APP + 1;
-const WM_APP_ACTIVATE: u32 = WM_APP + 2;
+const WM_APP_ACTIVATE: u32 = WM_APP + 10;
 const WM_APP_TRAY_MENU: u32 = WM_APP + 3;
 const WM_APP_ANIMATION_FRAME: u32 = WM_APP + 4;
 const WM_APP_CANCEL_SEEK: u32 = WM_APP + 5;
@@ -1266,7 +1266,11 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                 }
             }
             WM_APP_ACTIVATE if message.hwnd == hwnd => {
-                // A second launch asked this instance to show itself.
+                // A second launch asked this instance to show itself. Pin
+                // the expansion: the pointer is normally elsewhere, and
+                // the first hover poll must not grace-collapse it before
+                // the user can reach it.
+                hover.pin();
                 hover.synchronize(true);
                 on_hover(
                     hwnd,
