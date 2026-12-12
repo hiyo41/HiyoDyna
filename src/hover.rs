@@ -100,7 +100,10 @@ impl HoverTracker {
                         self.expanded = true;
                         HoverCommand::Expand
                     }
-                    Some(_) => HoverCommand::ArmDwell,
+                    // The dwell timer is already armed; returning ArmDwell
+                    // again would re-arm (reset) it on every mouse move and
+                    // postpone expansion until the pointer fully stops.
+                    Some(_) => HoverCommand::None,
                 }
             }
         } else {
@@ -268,7 +271,8 @@ mod tests {
         assert_eq!(hover.pointer_moved(true, at), HoverCommand::ArmDwell);
         assert_eq!(
             hover.pointer_moved(true, at + Duration::from_millis(100)),
-            HoverCommand::ArmDwell
+            HoverCommand::None,
+            "further moves inside must not re-arm (reset) the dwell timer"
         );
         assert_eq!(
             hover.pointer_moved(
@@ -297,7 +301,7 @@ mod tests {
         assert_eq!(hover.pointer_moved(true, reentered), HoverCommand::ArmDwell);
         assert_eq!(
             hover.pointer_moved(true, reentered + Duration::from_millis(150)),
-            HoverCommand::ArmDwell
+            HoverCommand::None
         );
         assert_eq!(
             hover.pointer_moved(true, reentered + Duration::from_millis(200)),
