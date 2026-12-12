@@ -2694,8 +2694,10 @@ mod tests {
                 done_tx.send(taken.is_none()).unwrap();
             });
             mailbox.close();
+            // Generous bound: the wakeup itself is sub-millisecond, this
+            // only absorbs thread-spawn scheduling jitter under load.
             let stopped = done_rx
-                .recv_timeout(Duration::from_millis(250))
+                .recv_timeout(Duration::from_secs(2))
                 .expect("close() lost its wakeup; take() hung");
             assert!(stopped);
             worker.join().unwrap();
