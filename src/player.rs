@@ -646,9 +646,22 @@ impl Player {
         width: f32,
         height: f32,
         settings: &Settings,
+        layout_width: f32,
     ) {
-        self.draw_at(c, left, width, height, settings, Instant::now());
+        self.draw_at(
+            c,
+            left,
+            width,
+            height,
+            settings,
+            layout_width,
+            Instant::now(),
+        );
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "draw inputs are the settled layout width plus the animated geometry; callers are the window draw and test rasterizers"
+    )]
     fn draw_at(
         &mut self,
         c: &mut Canvas<'_>,
@@ -656,6 +669,7 @@ impl Player {
         width: f32,
         height: f32,
         settings: &Settings,
+        layout_width: f32,
         now: Instant,
     ) {
         self.dirty = false;
@@ -965,9 +979,14 @@ impl Player {
                 .and_then(|t| t.position_at(now))
                 .is_some()
         {
+            // Wrap at the SETTLED music-page width, not the animated one:
+            // keying the layout to the spring-swept width re-wrapped every
+            // line several times per expand/collapse, making text jump
+            // between lines while the panel moved. The canvas clip (the
+            // animated shape) still bounds what is visible.
             let layout_key = (
                 std::sync::Arc::as_ptr(lyrics) as usize,
-                layout_width_key(width),
+                layout_width_key(layout_width),
                 c.painter.scale.to_bits(),
             );
             let layout_changed = self.layout_key != layout_key
@@ -982,7 +1001,7 @@ impl Player {
                 let mut y = 0.0;
                 for line in &lyrics.lines {
                     let text = line.text();
-                    let fragments = wrap(&text, c, width - 58.0, LYRIC_SIZE);
+                    let fragments = wrap(&text, c, layout_width - 58.0, LYRIC_SIZE);
                     let height = fragments.len().max(1) as f32 * LYRIC_ROW + 4.0;
                     self.layout.push(LineLayout {
                         text,
@@ -1082,7 +1101,7 @@ impl Player {
                     let rect = Rect::new(
                         left + 29.0,
                         y + row as f32 * LYRIC_ROW,
-                        width - 58.0,
+                        layout_width - 58.0,
                         LYRIC_ROW,
                     );
                     c.text(fragment, rect, LYRIC_SIZE, true, color);
@@ -2363,6 +2382,7 @@ mod tests {
                 420.0,
                 500.0,
                 &Settings::default(),
+                420.0,
                 now,
             );
             pixels
@@ -2424,6 +2444,7 @@ mod tests {
             420.0,
             500.0,
             settings,
+            420.0,
             player.snapshot.timeline.as_ref().unwrap().sampled,
         );
         pixels
@@ -2571,6 +2592,7 @@ mod tests {
                 420.0,
                 500.0,
                 &settings,
+                420.0,
                 Instant::now(),
             );
             let x = (35.5 * scale) as usize;
@@ -2946,7 +2968,7 @@ mod tests {
         let mut painter = crate::canvas::Painter::new(1.0).unwrap();
         let mut pixels = vec![0; 420 * height as usize * 4];
         let mut canvas = Canvas::new(&mut pixels, (420, height as u32), &mut painter);
-        player.draw(&mut canvas, 0.0, 420.0, height, &Settings::default());
+        player.draw(&mut canvas, 0.0, 420.0, height, &Settings::default(), 420.0);
         pixels
     }
 
@@ -2997,6 +3019,7 @@ mod tests {
                     420.0,
                     height,
                     &Settings::default(),
+                    420.0,
                 );
                 let card = if height < 400.0 {
                     ((46.0 * scale) as u32, (104.0 * scale) as u32 - 1)
@@ -3101,7 +3124,14 @@ mod tests {
                 });
                 player.snapshot.lyrics = crate::lyrics::parse_lrc("[00:57]Chờ em quay đi, quay về\n[01:02]Không đoán ra tâm tình\n[01:07]Ngồi đây một mình đến khi\n[01:12]Ai-ai-ai gọi anh thức dậy?\n[01:17]Mở mắt, níu lấy tay nhưng sao em không còn đây?").map(std::sync::Arc::new);
                 let mut canvas = Canvas::new(&mut pixels, size, &mut painter);
-                player.draw(&mut canvas, 20.0, 420.0, height, &Settings::default());
+                player.draw(
+                    &mut canvas,
+                    20.0,
+                    420.0,
+                    height,
+                    &Settings::default(),
+                    420.0,
+                );
                 draw_page_dots(&mut canvas, 20.0, 420.0, height, 1.0);
                 for pixel in pixels.as_chunks_mut::<4>().0 {
                     pixel.swap(0, 2);
@@ -3142,6 +3172,43 @@ mod tests {
     }
 
     #[test]
+    fn lyric_layout_is_stable_across_animated_widths() {
+        let lyrics = crate::lyrics::parse_lrc(&format!("[00:01]{}", "word ".repeat(60)))
+            .map(std::sync::Arc::new)
+            .unwrap();
+        let mut player = seekable_player();
+        player.snapshot.lyrics = Some(lyrics);
+        player.music = true;
+        let sampled = player.snapshot.timeline.as_ref().unwrap().sampled;
+        let draw = |player: &mut Player, width: f32| {
+            let mut painter = crate::canvas::Painter::new(1.0).unwrap();
+            let mut pixels = vec![0; 420 * 500 * 4];
+            player.draw_at(
+                &mut Canvas::new(&mut pixels, (420, 500), &mut painter),
+                0.0,
+                width,
+                500.0,
+                &Settings::default(),
+                420.0,
+                sampled,
+            );
+        };
+        draw(&mut player, 300.0);
+        let key = player.layout_key;
+        assert!(!player.layout.is_empty(), "the lyric must be laid out");
+        player.layout[0].fragments[0] = "STALE DURING ANIMATION".into();
+        draw(&mut player, 420.0);
+        assert_eq!(
+            player.layout_key, key,
+            "the animated width must not rewrap lyrics mid-spring"
+        );
+        assert_eq!(
+            player.layout[0].fragments[0], "STALE DURING ANIMATION",
+            "the cached layout must be reused while the panel animates"
+        );
+    }
+
+    #[test]
     fn artwork_crossfade_retains_the_outgoing_cover() {
         let mut player = alignment_player();
         let start = Instant::now();
@@ -3155,6 +3222,7 @@ mod tests {
                 420.0,
                 500.0,
                 &Settings::default(),
+                420.0,
                 now,
             );
             pixels
@@ -3440,6 +3508,7 @@ mod tests {
                     420.0,
                     500.0,
                     &Settings::default(),
+                    420.0,
                 );
             }
             println!(
@@ -3472,6 +3541,7 @@ mod tests {
                         420.0,
                         500.0,
                         &Settings::default(),
+                        420.0,
                     );
                     for pixel in pixels.as_chunks_mut::<4>().0 {
                         pixel.swap(0, 2);
@@ -3550,6 +3620,7 @@ mod tests {
                     420.0,
                     500.0,
                     &settings,
+                    420.0,
                     now,
                 );
                 draw_page_dots(

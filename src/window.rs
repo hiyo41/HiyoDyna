@@ -284,6 +284,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
         );
     }
     surface.music_height = player_shape(hwnd, scale).height;
+    surface.music_width = player_shape(hwnd, scale).width;
     surface.access = Some(crate::accessibility::Host::new(hwnd));
     let mut animation = Animation::new_with_tuning(settings.tuning());
     let mut hover = HoverTracker::new();
@@ -1045,17 +1046,24 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                         || animation.current.height >= 400.0_f32.min(animation.target.height));
                 if wheel_ready {
                     let down = pending_wheel > 0;
-                    let steps = pending_wheel.unsigned_abs().min(10);
-                    for _ in 0..steps {
-                        surface.player.wheel_at(crate::player::WheelInput {
-                            down,
-                            control: pending_wheel_control,
-                            over_lyrics: pending_wheel_over_lyrics,
-                        });
+                    surface.player.wheel_at(crate::player::WheelInput {
+                        down,
+                        control: pending_wheel_control,
+                        over_lyrics: pending_wheel_over_lyrics,
+                    });
+                    // Drain one notch per frame instead of teleporting the
+                    // browse target by every accumulated notch at once: the
+                    // eased lyric scroll then cascades continuously instead
+                    // of rubber-banding after a burst.
+                    if down {
+                        pending_wheel -= 1;
+                    } else {
+                        pending_wheel += 1;
                     }
-                    pending_wheel = 0;
-                    pending_wheel_control = false;
-                    pending_wheel_over_lyrics = false;
+                    if pending_wheel == 0 {
+                        pending_wheel_control = false;
+                        pending_wheel_over_lyrics = false;
+                    }
                     animation.target = if surface.player.music {
                         player_shape(hwnd, scale)
                     } else {
@@ -1294,6 +1302,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     }
                 }
                 surface.music_height = player_shape(hwnd, scale).height;
+                surface.music_width = player_shape(hwnd, scale).width;
                 animation.target =
                     surface.display_target(animation.target, &settings, player_shape(hwnd, scale));
                 // The panel may have changed to a different refresh rate.
@@ -1562,6 +1571,9 @@ struct Surface {
     page_fade: PageFade,
     compact_fade: Option<PageFade>,
     music_height: f32,
+    /// Settled music-page width for lyric wrapping; kept apart from the
+    /// animated width so text does not re-wrap while the panel springs.
+    music_width: f32,
     painter: Painter,
     player: Player,
     access: Option<crate::accessibility::Host>,
@@ -1836,6 +1848,7 @@ impl Surface {
             page_fade: PageFade::new(Instant::now()),
             compact_fade: None,
             music_height: 500.0,
+            music_width: 420.0,
             painter,
             player: Player::new(),
             access: None,
@@ -2031,8 +2044,14 @@ impl Surface {
         canvas.opacity = state.expanded_content_alpha();
         if music_mix > 0.0 {
             canvas.opacity *= music_mix;
-            self.player
-                .draw(&mut canvas, left, state.width, self.music_height, settings);
+            self.player.draw(
+                &mut canvas,
+                left,
+                state.width,
+                self.music_height,
+                settings,
+                self.music_width,
+            );
             canvas.opacity = state.expanded_content_alpha();
         }
         if music_mix < 1.0 && canvas.opacity > 0.0 {
@@ -4802,6 +4821,7 @@ mod tests {
                     420.0,
                     500.0,
                     &settings,
+                    420.0,
                 );
                 phases[2] += start.elapsed().as_secs_f64() * 1000.0;
             }
