@@ -633,7 +633,7 @@ mod native {
                     viewport,
                     null(),
                     null_mut(),
-                    RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW | RDW_NOCHILDREN,
+                    RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW | RDW_NOCHILDREN | RDW_NOERASE,
                 );
             }
             access(hwnd, |state| {
@@ -928,6 +928,7 @@ mod native {
         unsafe {
             let owner = owner as HWND;
             match message {
+                WM_ERASEBKGND => return 1,
                 WM_NCDESTROY => {
                     RemoveWindowSubclass(hwnd, Some(results_proc), 3);
                     return DefSubclassProc(hwnd, message, wparam, lparam);
@@ -1253,7 +1254,10 @@ mod native {
                 state.row_cache.clear();
                 state.results_epoch = state.results_epoch.wrapping_add(1);
             });
-            SendMessageW(results(hwnd), LB_RESETCONTENT, 0, 0);
+            let list = results(hwnd);
+            SendMessageW(list, WM_SETREDRAW, 0, 0);
+            SendMessageW(list, LB_RESETCONTENT, 0, 0);
+            SendMessageW(list, WM_SETREDRAW, 1, 0);
             position_results(hwnd);
             apply_enabled(hwnd, false);
         }
@@ -1530,7 +1534,7 @@ mod native {
                             hwnd,
                             null(),
                             null_mut(),
-                            RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+                            RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN | RDW_NOERASE,
                         );
                     }
                     Event::Error(error) => {
