@@ -177,23 +177,24 @@ fn menu_labels_in(language: Language, passthrough: bool, shortcut: Option<&str>)
     labels
 }
 
-fn create(music: bool, browsing: bool, passthrough: bool, shortcut: Option<&str>) -> Option<Menu> {
-    create_in(
+pub(crate) struct MenuOptions<'a> {
+    pub music: bool,
+    pub browsing: bool,
+    pub passthrough: bool,
+    pub shortcut: Option<&'a str>,
+}
+
+fn create(options: MenuOptions<'_>) -> Option<Menu> {
+    create_in(options, i18n::resolved_language())
+}
+
+fn create_in(options: MenuOptions<'_>, language: Language) -> Option<Menu> {
+    let MenuOptions {
         music,
         browsing,
         passthrough,
         shortcut,
-        i18n::resolved_language(),
-    )
-}
-
-fn create_in(
-    music: bool,
-    browsing: bool,
-    passthrough: bool,
-    shortcut: Option<&str>,
-    language: Language,
-) -> Option<Menu> {
+    } = options;
     let labels = menu_labels_in(language, passthrough, shortcut);
     // SAFETY: every created handle is either stored in the returned Menu or destroyed on the
     // failure paths.
@@ -241,14 +242,8 @@ fn create_in(
     }
 }
 
-pub(crate) fn show(
-    hwnd: HWND,
-    music: bool,
-    browsing: bool,
-    passthrough: bool,
-    shortcut: Option<&str>,
-) -> Option<Menu> {
-    let mut menu = create(music, browsing, passthrough, shortcut)?;
+pub(crate) fn show(hwnd: HWND, options: MenuOptions<'_>) -> Option<Menu> {
+    let mut menu = create(options)?;
     // SAFETY: cursor is initialized stack storage; menu is this value's live owned popup menu.
     unsafe {
         let mut cursor = POINT::default();
@@ -311,10 +306,12 @@ mod tests {
     #[test]
     fn native_menu_preserves_vietnamese_and_the_effective_shortcut_as_utf16() {
         let menu = create_in(
-            false,
-            false,
-            false,
-            Some("Ctrl+Alt+D"),
+            MenuOptions {
+                music: false,
+                browsing: false,
+                passthrough: false,
+                shortcut: Some("Ctrl+Alt+D"),
+            },
             Language::Vietnamese,
         )
         .unwrap();
@@ -339,7 +336,13 @@ mod tests {
 
     #[test]
     fn native_menu_is_modeless_and_keeps_command_notifications() {
-        let menu = create(false, false, false, Some("Ctrl+Alt+D")).unwrap();
+        let menu = create(MenuOptions {
+            music: false,
+            browsing: false,
+            passthrough: false,
+            shortcut: Some("Ctrl+Alt+D"),
+        })
+        .unwrap();
         let mut info = MENUINFO {
             cbSize: size_of::<MENUINFO>() as u32,
             fMask: MIM_STYLE,
@@ -354,7 +357,13 @@ mod tests {
 
     #[test]
     fn native_items_dispatch_search_and_existing_actions_without_capturing_other_commands() {
-        let menu = create(false, false, false, None).unwrap();
+        let menu = create(MenuOptions {
+            music: false,
+            browsing: false,
+            passthrough: false,
+            shortcut: None,
+        })
+        .unwrap();
         let expected = [
             (0, 0x6001, Action::Clock),
             (1, 0x6002, Action::Music),
@@ -389,7 +398,13 @@ mod tests {
             (true, true, true),
             (true, false, false),
         ] {
-            let menu = create(music, browsing, passthrough, Some("Ctrl+Alt+D")).unwrap();
+            let menu = create(MenuOptions {
+                music,
+                browsing,
+                passthrough,
+                shortcut: Some("Ctrl+Alt+D"),
+            })
+            .unwrap();
             unsafe {
                 for (command, checked) in [(0x6001, !music), (0x6002, music), (0x6005, passthrough)]
                 {
@@ -409,7 +424,13 @@ mod tests {
 
     #[test]
     fn menu_ownership_keeps_native_handle_alive_until_drop() {
-        let menu = create(false, false, false, Some("Ctrl+Alt+D")).unwrap();
+        let menu = create(MenuOptions {
+            music: false,
+            browsing: false,
+            passthrough: false,
+            shortcut: Some("Ctrl+Alt+D"),
+        })
+        .unwrap();
         // SAFETY: the handle is only queried with IsMenu here, never destroyed by the test.
         let handle = unsafe { menu.handle() };
         unsafe {

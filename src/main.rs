@@ -1,4 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+// Unsafe-block documentation is a production gate; test fixtures mirror
+// the production patterns and are covered by their own SAFETY notes where
+// they wrap production calls.
+#![cfg_attr(test, allow(clippy::undocumented_unsafe_blocks))]
 
 #[cfg(windows)]
 mod accessibility;

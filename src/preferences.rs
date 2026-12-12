@@ -873,7 +873,13 @@ fn update_controls(
         state.shortcut.pending = None;
     }
     state.settings = settings;
-    let new_controls = controls_with_shortcut(&settings, autostart, state.shortcut_available);
+    let new_controls = controls_with_shortcut(
+        &settings,
+        ShortcutControls {
+            autostart,
+            shortcut_available: state.shortcut_available,
+        },
+    );
     debug_assert_eq!(
         state.controls.len(),
         new_controls.len(),
@@ -946,9 +952,14 @@ fn controls(settings: &Settings) -> Vec<Control> {
     controls_with_autostart(settings, crate::autostart::is_enabled())
 }
 
-fn controls_with_shortcut(settings: &Settings, autostart: bool, available: bool) -> Vec<Control> {
-    let mut controls = controls_with_autostart(settings, autostart);
-    if !available
+struct ShortcutControls {
+    autostart: bool,
+    shortcut_available: bool,
+}
+
+fn controls_with_shortcut(settings: &Settings, switches: ShortcutControls) -> Vec<Control> {
+    let mut controls = controls_with_autostart(settings, switches.autostart);
+    if !switches.shortcut_available
         && let Some(action) = controls
             .iter_mut()
             .find(|c| c.command == TrayCommand::TogglePassthrough)
@@ -1458,8 +1469,10 @@ pub(crate) fn show(
                 settings: *settings,
                 controls: controls_with_shortcut(
                     settings,
-                    crate::autostart::is_enabled(),
-                    shortcut_available,
+                    ShortcutControls {
+                        autostart: crate::autostart::is_enabled(),
+                        shortcut_available,
+                    },
                 ),
                 scale,
                 height: 680.0,
@@ -1490,7 +1503,13 @@ pub(crate) fn show(
             return Err(format!("Could not attach settings state: {error}"));
         }
         WINDOW.with(|window| window.set(hwnd));
-        if let Err(error) = crate::window_chrome::install(hwnd, true, true) {
+        if let Err(error) = crate::window_chrome::install(
+            hwnd,
+            crate::window_chrome::ChromeOptions {
+                resizable: true,
+                minimize: true,
+            },
+        ) {
             DestroyWindow(hwnd);
             UnregisterClassW(class_name.as_ptr(), instance);
             return Err(error);
@@ -3342,7 +3361,13 @@ pub(crate) mod tests {
     fn unavailable_shortcut_is_omitted_from_settings_action_hint() {
         let settings = Settings::default();
         for available in [false, true] {
-            let controls = controls_with_shortcut(&settings, false, available);
+            let controls = controls_with_shortcut(
+                &settings,
+                ShortcutControls {
+                    autostart: false,
+                    shortcut_available: available,
+                },
+            );
             let action = controls
                 .iter()
                 .find(|c| c.command == TrayCommand::TogglePassthrough)
@@ -3621,7 +3646,14 @@ pub(crate) mod tests {
                     SetWindowSubclass(child, Some(crate::native_ui::hover_proc), 2, 0);
                 }
                 install_navigation(popup.hwnd);
-                crate::window_chrome::install(popup.hwnd, true, true).unwrap();
+                crate::window_chrome::install(
+                    popup.hwnd,
+                    crate::window_chrome::ChromeOptions {
+                        resizable: true,
+                        minimize: true,
+                    },
+                )
+                .unwrap();
                 SetWindowPos(
                     popup.hwnd,
                     null_mut(),

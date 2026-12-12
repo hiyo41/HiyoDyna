@@ -12,6 +12,15 @@ const LYRIC_FADE: f32 = 16.0;
 /// must not wait for it or every second click looks ignored.
 const TOGGLE_CONFIRM_GRACE: Duration = Duration::from_millis(1500);
 
+/// One pointer-wheel notch: direction, Ctrl held, and whether the
+/// pointer is over the lyric viewport.
+#[derive(Clone, Copy)]
+pub(crate) struct WheelInput {
+    pub down: bool,
+    pub control: bool,
+    pub over_lyrics: bool,
+}
+
 pub(crate) struct Player {
     pub worker: MediaWorker,
     pub music: bool,
@@ -258,9 +267,14 @@ impl Player {
     }
     pub fn update_selection(&mut self, now: Instant, offset: i32) -> bool {
         let ready = self.compact_lyric(now, offset).is_some();
-        let changed =
-            self.selection
-                .update(self.snapshot.playing, &self.snapshot.source, ready, now);
+        let changed = self.selection.update(
+            &self.snapshot.source,
+            now,
+            crate::presentation::PlaybackGate {
+                playing: self.snapshot.playing,
+                lyric_ready: ready,
+            },
+        );
         if changed {
             self.cancel_seek();
             self.source_picker = false;
@@ -288,7 +302,12 @@ impl Player {
     /// normal page navigation, so an up notch over the card, transport or
     /// margins returns to the Clock page. Ctrl+wheel is explicit browsing from
     /// anywhere. An empty Music page never swallows the way back to Clock.
-    pub fn wheel_at(&mut self, down: bool, control: bool, over_lyrics: bool) {
+    pub fn wheel_at(&mut self, input: WheelInput) {
+        let WheelInput {
+            down,
+            control,
+            over_lyrics,
+        } = input;
         let has_lines = self
             .snapshot
             .lyrics
@@ -297,10 +316,11 @@ impl Player {
         if self.music && !self.source_picker && (over_lyrics || control) && has_lines {
             self.browse_lines(down);
         } else {
-            self.wheel(down, control);
+            self.wheel(input);
         }
     }
-    pub fn wheel(&mut self, down: bool, control: bool) {
+    pub fn wheel(&mut self, input: WheelInput) {
+        let WheelInput { down, control, .. } = input;
         if control {
             if self.music && !self.source_picker {
                 self.browse_lines(down);
@@ -324,7 +344,11 @@ impl Player {
     /// page navigation instead of swallowing the notch.
     pub fn browse_lines(&mut self, down: bool) -> bool {
         if self.source_picker {
-            self.wheel(down, false);
+            self.wheel(WheelInput {
+                down,
+                control: false,
+                over_lyrics: false,
+            });
             return false;
         }
         if !self.music {
@@ -2090,22 +2114,38 @@ mod tests {
         let mut player = player_at_gap(1.5);
         player.music = true;
         draw_test_player(&mut player, 500.0);
-        player.wheel_at(true, false, true);
+        player.wheel_at(WheelInput {
+            down: true,
+            control: false,
+            over_lyrics: true,
+        });
         assert!(player.music);
         assert_eq!(player.browse, Some(1));
-        player.wheel_at(true, false, true);
+        player.wheel_at(WheelInput {
+            down: true,
+            control: false,
+            over_lyrics: true,
+        });
         assert!(
             player.music,
             "the last lyric line clamps instead of leaving Music"
         );
         assert_eq!(player.browse, Some(1));
-        player.wheel_at(false, true, true);
+        player.wheel_at(WheelInput {
+            down: false,
+            control: true,
+            over_lyrics: true,
+        });
         assert!(
             player.music,
             "Ctrl+wheel is explicit browsing and must not switch pages"
         );
         assert_eq!(player.browse, Some(0));
-        player.wheel_at(false, false, true);
+        player.wheel_at(WheelInput {
+            down: false,
+            control: false,
+            over_lyrics: true,
+        });
         assert!(
             player.music,
             "an exhausted lyric viewport must not replace the lyrics with Clock"
@@ -2118,7 +2158,11 @@ mod tests {
         let mut player = player_at_gap(1.5);
         player.music = true;
         player.snapshot.lyrics = None;
-        player.wheel_at(false, false, true);
+        player.wheel_at(WheelInput {
+            down: false,
+            control: false,
+            over_lyrics: true,
+        });
         assert!(
             !player.music,
             "an empty music page must not swallow the way back to Clock"
@@ -2133,14 +2177,22 @@ mod tests {
         let viewport = player.lyric_viewport(0.0, 420.0);
         let (x, y) = (viewport.x + viewport.w * 0.5, viewport.y + viewport.h * 0.5);
         assert!(player.lyrics_hit(x, y, 0.0, 420.0));
-        player.wheel_at(true, false, true);
+        player.wheel_at(WheelInput {
+            down: true,
+            control: false,
+            over_lyrics: true,
+        });
         assert!(player.music, "a notch inside the lyrics must keep Music");
         assert!(player.browse.is_some());
         // Outside the viewport (track card, transport, margins) the wheel is
         // page navigation again, so an up notch returns to Clock.
         let outside_y = viewport.y - 8.0;
         assert!(!player.lyrics_hit(x, outside_y, 0.0, 420.0));
-        player.wheel_at(false, false, false);
+        player.wheel_at(WheelInput {
+            down: false,
+            control: false,
+            over_lyrics: false,
+        });
         assert!(
             !player.music,
             "the wheel outside the lyrics must reach the pages"
@@ -2151,13 +2203,25 @@ mod tests {
     fn pointer_wheel_keeps_control_and_source_picker_routing() {
         let mut player = player_at_gap(1.5);
         player.music = true;
-        player.wheel_at(true, true, false);
+        player.wheel_at(WheelInput {
+            down: true,
+            control: true,
+            over_lyrics: false,
+        });
         assert_eq!(player.browse, Some(1));
         player.source_picker = true;
         player.snapshot.sources = (0..30).map(|i| format!("Source {i}")).collect();
-        player.wheel_at(true, false, true);
+        player.wheel_at(WheelInput {
+            down: true,
+            control: false,
+            over_lyrics: true,
+        });
         assert_eq!(player.source_scroll, 1);
-        player.wheel_at(true, true, true);
+        player.wheel_at(WheelInput {
+            down: true,
+            control: true,
+            over_lyrics: true,
+        });
         assert_eq!(player.source_scroll, 1);
         assert!(player.music);
         assert_eq!(player.browse, Some(1));
@@ -2206,7 +2270,11 @@ mod tests {
         player.worker.set_test_snapshot(MediaSnapshot::default());
         player.refresh();
         player.update_selection(Instant::now(), 0);
-        player.wheel_at(false, false, true);
+        player.wheel_at(WheelInput {
+            down: false,
+            control: false,
+            over_lyrics: true,
+        });
         assert!(
             !player.music,
             "the empty music page must return to Clock on wheel-up"
@@ -2686,17 +2754,33 @@ mod tests {
         let mut player = player_at_gap(1.5);
         player.music = true;
         draw_test_player(&mut player, 500.0);
-        player.wheel(true, true);
+        player.wheel(WheelInput {
+            down: true,
+            control: true,
+            over_lyrics: false,
+        });
         assert_eq!(player.browse, Some(1));
         assert!(player.music);
-        player.wheel(false, true);
+        player.wheel(WheelInput {
+            down: false,
+            control: true,
+            over_lyrics: false,
+        });
         assert_eq!(player.browse, Some(0));
         assert!(player.music);
-        player.wheel(false, true);
+        player.wheel(WheelInput {
+            down: false,
+            control: true,
+            over_lyrics: false,
+        });
         assert_eq!(player.browse, Some(0));
         assert!(player.music);
         player.select_page(false);
-        player.wheel(true, true);
+        player.wheel(WheelInput {
+            down: true,
+            control: true,
+            over_lyrics: false,
+        });
         assert!(!player.music);
     }
 
@@ -2706,7 +2790,11 @@ mod tests {
         player.music = true;
         draw_test_player(&mut player, 500.0);
         player.last_lyric_frame = Instant::now() - std::time::Duration::from_secs(2);
-        player.wheel(true, true);
+        player.wheel(WheelInput {
+            down: true,
+            control: true,
+            over_lyrics: false,
+        });
         draw_test_player(&mut player, 500.0);
         assert_eq!(
             player.smooth_line,
@@ -2720,10 +2808,18 @@ mod tests {
         let mut player = player_at_gap(1.5);
         player.music = true;
         draw_test_player(&mut player, 500.0);
-        player.wheel(true, true);
+        player.wheel(WheelInput {
+            down: true,
+            control: true,
+            over_lyrics: false,
+        });
         draw_test_player(&mut player, 500.0);
         assert_eq!(player.smooth_line, player.browse.unwrap() as f32);
-        player.wheel(true, true);
+        player.wheel(WheelInput {
+            down: true,
+            control: true,
+            over_lyrics: false,
+        });
         assert_eq!(
             player.smooth_line,
             player.browse.unwrap() as f32,
@@ -2813,7 +2909,11 @@ mod tests {
         let mut player = Player::with_worker(MediaWorker::test_worker());
         player.music = true;
         player.browse = Some(12);
-        player.wheel(false, false);
+        player.wheel(WheelInput {
+            down: false,
+            control: false,
+            over_lyrics: false,
+        });
         assert!(!player.music);
         assert!(player.browse.is_none());
     }
@@ -2824,7 +2924,11 @@ mod tests {
         player.music = true;
         player.source_picker = true;
         player.select_page(false);
-        player.wheel(true, false);
+        player.wheel(WheelInput {
+            down: true,
+            control: false,
+            over_lyrics: false,
+        });
         assert!(player.music);
         assert!(!player.source_picker);
     }
@@ -3173,7 +3277,11 @@ mod tests {
         assert_eq!(player.browse, Some(1));
         player.browse_lines(false);
         assert_eq!(player.browse, Some(0));
-        player.wheel(false, false);
+        player.wheel(WheelInput {
+            down: false,
+            control: false,
+            over_lyrics: false,
+        });
         assert!(!player.music);
     }
     #[test]
@@ -3271,7 +3379,11 @@ mod tests {
         let mut player = Player::with_worker(MediaWorker::test_worker());
         player.dirty = false;
         assert!(!player.needs_frame());
-        player.wheel(true, false);
+        player.wheel(WheelInput {
+            down: true,
+            control: false,
+            over_lyrics: false,
+        });
         assert!(player.needs_frame());
     }
 

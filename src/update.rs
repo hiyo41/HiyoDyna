@@ -2031,6 +2031,10 @@ fn pending_action(channel: UpdateChannel) -> PendingAction {
     action
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "staged-exe and signature presence are independent file facts the manifest Option cannot express"
+)]
 fn pending_action_from(
     staged_exists: bool,
     stage: Option<&StageManifest>,

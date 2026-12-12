@@ -9,7 +9,22 @@ use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
-use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Accessibility::{
+    IInvokeProvider, IInvokeProvider_Impl, IRangeValueProvider, IRangeValueProvider_Impl,
+    IRawElementProviderFragment, IRawElementProviderFragment_Impl, IRawElementProviderFragmentRoot,
+    IRawElementProviderFragmentRoot_Impl, IRawElementProviderSimple,
+    IRawElementProviderSimple_Impl, NavigateDirection, NavigateDirection_FirstChild,
+    NavigateDirection_LastChild, NavigateDirection_NextSibling, NavigateDirection_Parent,
+    NavigateDirection_PreviousSibling, ProviderOptions, ProviderOptions_ServerSideProvider,
+    UIA_AutomationFocusChangedEventId, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId,
+    UIA_ControlTypePropertyId, UIA_E_ELEMENTNOTAVAILABLE, UIA_E_ELEMENTNOTENABLED,
+    UIA_E_INVALIDOPERATION, UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
+    UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_NamePropertyId,
+    UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_RangeValuePatternId,
+    UIA_SliderControlTypeId, UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRaiseAutomationEvent,
+    UiaRect, UiaReturnRawElementProvider, UiaRootObjectId,
+};
 use windows::core::{IUnknown, IUnknownImpl, Interface, Result, implement};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -453,7 +468,6 @@ impl Element {
         Ok(())
     }
 }
-#[allow(non_snake_case)]
 impl IRawElementProviderSimple_Impl for Element_Impl {
     fn ProviderOptions(&self) -> Result<ProviderOptions> {
         Ok(ProviderOptions_ServerSideProvider)
@@ -521,7 +535,6 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
         }
     }
 }
-#[allow(non_snake_case)]
 impl IRawElementProviderFragment_Impl for Element_Impl {
     fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
         let d = lock_data(&self.data);
@@ -654,7 +667,6 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
         .into())
     }
 }
-#[allow(non_snake_case)]
 impl IRawElementProviderFragmentRoot_Impl for Element_Impl {
     fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
         let d = lock_data(&self.data);
@@ -689,7 +701,6 @@ impl IRawElementProviderFragmentRoot_Impl for Element_Impl {
         Ok(self.fragment(d.focused))
     }
 }
-#[allow(non_snake_case)]
 impl IInvokeProvider_Impl for Element_Impl {
     fn Invoke(&self) -> Result<()> {
         let node = self.node()?;
@@ -699,7 +710,6 @@ impl IInvokeProvider_Impl for Element_Impl {
         self.send(node.action)
     }
 }
-#[allow(non_snake_case)]
 impl IRangeValueProvider_Impl for Element_Impl {
     fn SetValue(&self, value: f64) -> Result<()> {
         let node = self.node()?;

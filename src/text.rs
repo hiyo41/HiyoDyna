@@ -418,6 +418,8 @@ impl TextLayer {
         // restore-then-delete below.
         let previous = unsafe { SelectObject(self.dc, font) };
         if select_failed(previous) {
+            // SAFETY: font is the just-created GDI handle that failed to select
+            // into the owned DC; deleting it here retires it exactly once.
             unsafe { DeleteObject(font) };
             return None;
         }
@@ -1310,7 +1312,10 @@ fn scale_shape(state: ShapeState, scale: f32) -> ShapeState {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "raster blend inputs are a flat set shared with blend_mask_scaled; a params struct would obscure the call sites"
+)]
 fn blend_mask(
     pixels: &mut [u8],
     size: (u32, u32),
@@ -1327,7 +1332,10 @@ fn blend_mask(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scaled variant of blend_mask; same flat raster parameter set"
+)]
 fn blend_mask_scaled(
     pixels: &mut [u8],
     size: (u32, u32),
@@ -1432,7 +1440,10 @@ fn sample(mask: &Mask, x: i32, y: i32) -> u8 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "circle raster inputs; the two callers pass plain values and a params struct would not simplify them"
+)]
 fn fill_circle(
     pixels: &mut [u8],
     size: (u32, u32),
@@ -1461,7 +1472,10 @@ fn fill_circle(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "rect raster inputs; the callers pass plain values and a params struct would not simplify them"
+)]
 fn fill_rect(
     pixels: &mut [u8],
     size: (u32, u32),

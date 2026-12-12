@@ -235,7 +235,11 @@ fn request_optional(
 }
 
 fn url(base: &str, pairs: &[(&str, String)]) -> String {
-    let mut url = reqwest::Url::parse(base).expect("constant provider URL");
+    // Every base here is a compile-time https constant; if one ever stops
+    // parsing, fall back to the bare base instead of panicking.
+    let Ok(mut url) = reqwest::Url::parse(base) else {
+        return base.to_string();
+    };
     url.query_pairs_mut()
         .extend_pairs(pairs.iter().map(|(k, v)| (*k, v.as_str())));
     url.into()

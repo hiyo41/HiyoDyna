@@ -1,5 +1,11 @@
 //! Shared native utility-window frame. Native child buttons retain keyboard/UIA behavior.
 
+#[derive(Clone, Copy)]
+pub(crate) struct ChromeOptions {
+    pub resizable: bool,
+    pub minimize: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Hit {
     Client,
@@ -14,15 +20,19 @@ pub(crate) enum Hit {
     BottomRight,
 }
 
-fn hit_test(
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    resizable: bool,
-    maximized: bool,
-    child: bool,
-) -> Hit {
+#[derive(Clone, Copy)]
+pub(crate) struct HitFlags {
+    pub resizable: bool,
+    pub maximized: bool,
+    pub child: bool,
+}
+
+fn hit_test(x: f32, y: f32, width: f32, height: f32, flags: HitFlags) -> Hit {
+    let HitFlags {
+        resizable,
+        maximized,
+        child,
+    } = flags;
     if resizable && !maximized {
         let left = x < 6.0;
         let right = x >= width - 6.0;
@@ -107,11 +117,11 @@ mod native {
 
     /// # Safety
     /// `hwnd` must be a live window without chrome already installed (double-install is rejected); on `Err` the caller must destroy the window.
-    pub(crate) unsafe fn install(
-        hwnd: HWND,
-        resizable: bool,
-        minimize: bool,
-    ) -> Result<(), String> {
+    pub(crate) unsafe fn install(hwnd: HWND, options: ChromeOptions) -> Result<(), String> {
+        let ChromeOptions {
+            resizable,
+            minimize,
+        } = options;
         // SAFETY: hwnd is the caller's live utility window; the Chrome box's ownership passes to the
         // subclass refdata and is reclaimed in WM_NCDESTROY. Every failure after the subclass lands
         // rolls back completely (buttons destroyed, subclass removed, box reclaimed, original
@@ -481,9 +491,11 @@ mod native {
                         point.y as f32 / scale,
                         rect.right as f32 / scale,
                         rect.bottom as f32 / scale,
-                        chrome.resizable,
-                        expanded(hwnd),
-                        !child.is_null() && child != hwnd,
+                        HitFlags {
+                            resizable: chrome.resizable,
+                            maximized: expanded(hwnd),
+                            child: !child.is_null() && child != hwnd,
+                        },
                     ) {
                         Hit::Client => HTCLIENT,
                         Hit::Caption => HTCAPTION,
@@ -774,7 +786,14 @@ mod tests {
                 null(),
             ));
             assert!(!window.0.is_null());
-            install(window.0, true, true).unwrap();
+            install(
+                window.0,
+                crate::window_chrome::ChromeOptions {
+                    resizable: true,
+                    minimize: true,
+                },
+            )
+            .unwrap();
             ShowWindow(window.0, SW_SHOWMINNOACTIVE);
             assert_ne!(IsIconic(window.0), 0, "the fixture must be minimized");
             SendMessageW(window.0, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
@@ -832,7 +851,14 @@ mod tests {
                 null(),
             );
             assert!(!host.is_null());
-            install(host, true, true).unwrap();
+            install(
+                host,
+                crate::window_chrome::ChromeOptions {
+                    resizable: true,
+                    minimize: true,
+                },
+            )
+            .unwrap();
             let edit = CreateWindowExW(
                 0,
                 wide("EDIT").as_ptr(),
@@ -912,7 +938,14 @@ mod tests {
                 }
             }
             let _cleanup = Cleanup(host);
-            install(host, true, false).unwrap();
+            install(
+                host,
+                crate::window_chrome::ChromeOptions {
+                    resizable: true,
+                    minimize: false,
+                },
+            )
+            .unwrap();
             let original = RECT {
                 left: 120,
                 top: 120,
@@ -951,23 +984,73 @@ mod tests {
     #[test]
     fn frame_hit_targets_leave_title_buttons_and_body_interactive() {
         assert_eq!(
-            hit_test(50.0, 20.0, 500.0, 400.0, true, false, false),
+            hit_test(
+                50.0,
+                20.0,
+                500.0,
+                400.0,
+                HitFlags {
+                    resizable: true,
+                    maximized: false,
+                    child: false
+                }
+            ),
             Hit::Caption
         );
         assert_eq!(
-            hit_test(480.0, 25.0, 500.0, 400.0, true, false, false),
+            hit_test(
+                480.0,
+                25.0,
+                500.0,
+                400.0,
+                HitFlags {
+                    resizable: true,
+                    maximized: false,
+                    child: false
+                }
+            ),
             Hit::Client
         );
         assert_eq!(
-            hit_test(150.0, 200.0, 500.0, 400.0, true, false, false),
+            hit_test(
+                150.0,
+                200.0,
+                500.0,
+                400.0,
+                HitFlags {
+                    resizable: true,
+                    maximized: false,
+                    child: false
+                }
+            ),
             Hit::Client
         );
         assert_eq!(
-            hit_test(2.0, 2.0, 500.0, 400.0, true, false, false),
+            hit_test(
+                2.0,
+                2.0,
+                500.0,
+                400.0,
+                HitFlags {
+                    resizable: true,
+                    maximized: false,
+                    child: false
+                }
+            ),
             Hit::TopLeft
         );
         assert_eq!(
-            hit_test(498.0, 398.0, 500.0, 400.0, true, false, false),
+            hit_test(
+                498.0,
+                398.0,
+                500.0,
+                400.0,
+                HitFlags {
+                    resizable: true,
+                    maximized: false,
+                    child: false
+                }
+            ),
             Hit::BottomRight
         );
     }
@@ -976,11 +1059,31 @@ mod tests {
     fn fixed_and_maximized_frames_never_report_resize_edges() {
         for (resizable, maximized) in [(false, false), (true, true)] {
             assert_eq!(
-                hit_test(2.0, 200.0, 500.0, 400.0, resizable, maximized, false),
+                hit_test(
+                    2.0,
+                    200.0,
+                    500.0,
+                    400.0,
+                    HitFlags {
+                        resizable,
+                        maximized,
+                        child: false
+                    }
+                ),
                 Hit::Client
             );
             assert_eq!(
-                hit_test(200.0, 398.0, 500.0, 400.0, resizable, maximized, false),
+                hit_test(
+                    200.0,
+                    398.0,
+                    500.0,
+                    400.0,
+                    HitFlags {
+                        resizable,
+                        maximized,
+                        child: false
+                    }
+                ),
                 Hit::Client
             );
         }
@@ -989,11 +1092,31 @@ mod tests {
     #[test]
     fn header_children_are_interactive_inside_the_caption() {
         assert_eq!(
-            hit_test(220.0, 25.0, 360.0, 400.0, true, false, true),
+            hit_test(
+                220.0,
+                25.0,
+                360.0,
+                400.0,
+                HitFlags {
+                    resizable: true,
+                    maximized: false,
+                    child: true
+                }
+            ),
             Hit::Client
         );
         assert_eq!(
-            hit_test(220.0, 25.0, 360.0, 400.0, true, false, false),
+            hit_test(
+                220.0,
+                25.0,
+                360.0,
+                400.0,
+                HitFlags {
+                    resizable: true,
+                    maximized: false,
+                    child: false
+                }
+            ),
             Hit::Caption
         );
     }
@@ -1032,7 +1155,14 @@ mod tests {
         unsafe {
             let window = fixture_window();
             assert!(!window.is_null());
-            install(window, true, true).unwrap();
+            install(
+                window,
+                crate::window_chrome::ChromeOptions {
+                    resizable: true,
+                    minimize: true,
+                },
+            )
+            .unwrap();
             let item = DRAWITEMSTRUCT {
                 CtlID: MINIMIZE as u32,
                 ..Default::default()
@@ -1058,7 +1188,14 @@ mod tests {
         unsafe {
             let window = fixture_window();
             assert!(!window.is_null());
-            install(window, true, true).unwrap();
+            install(
+                window,
+                crate::window_chrome::ChromeOptions {
+                    resizable: true,
+                    minimize: true,
+                },
+            )
+            .unwrap();
             let chrome = chrome_ptr_for_test(window);
             assert_ne!(chrome, 0, "installed chrome must be discoverable");
             assert!(
@@ -1092,7 +1229,14 @@ mod tests {
             let original_style = GetWindowLongW(window, GWL_STYLE);
             arm_button_failure_for_test(window);
             assert!(
-                install(window, true, true).is_err(),
+                install(
+                    window,
+                    crate::window_chrome::ChromeOptions {
+                        resizable: true,
+                        minimize: true
+                    }
+                )
+                .is_err(),
                 "forced button failure must fail the install"
             );
             let marker: Vec<u16> = "HiyoDynaChromeInstalled\0".encode_utf16().collect();
@@ -1109,9 +1253,23 @@ mod tests {
                 GetDlgItem(window, CLOSE).is_null(),
                 "a failed install must destroy buttons it created"
             );
-            install(window, true, true).unwrap();
+            install(
+                window,
+                crate::window_chrome::ChromeOptions {
+                    resizable: true,
+                    minimize: true,
+                },
+            )
+            .unwrap();
             assert!(
-                install(window, true, true).is_err(),
+                install(
+                    window,
+                    crate::window_chrome::ChromeOptions {
+                        resizable: true,
+                        minimize: true
+                    }
+                )
+                .is_err(),
                 "double-install must be rejected while chrome is present"
             );
             DestroyWindow(window);

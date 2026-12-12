@@ -4,6 +4,7 @@ use crate::geometry::{DistanceAxis, IslandDistance};
 const SHADOW_OFFSET_Y: f32 = 3.0;
 const SHADOW_SIGMA: f32 = 3.0;
 const SHADOW_MAX_DISTANCE: f32 = SHADOW_SIGMA * 3.0;
+#[cfg(test)]
 const DEFAULT_SHADOW_OPACITY: f32 = 0.22;
 const HALO_SIGMA: f32 = 6.0;
 const HALO_MAX_DISTANCE: f32 = HALO_SIGMA * 3.0;
@@ -29,7 +30,7 @@ pub(crate) struct RenderParams {
 }
 
 /// Draws a centered shape into a top-down BGRA premultiplied-alpha buffer.
-#[allow(dead_code)] // Public platform-neutral rendering entry point; the window uses a top-margin variant.
+#[cfg(test)]
 pub(crate) fn render_frame(pixels: &mut [u8], size: (u32, u32), state: ShapeState) {
     render_frame_with_margin(
         pixels,

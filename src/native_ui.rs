@@ -551,7 +551,6 @@ fn composite_rects(c: &mut Canvas<'_>, shapes: &[(Rect, f32, [u8; 3])]) {
 }
 
 /// Rounded card with a one-logical-pixel inset border (normally radius 14).
-#[allow(dead_code)] // Shared primitives are adopted by the window rewrites.
 pub(crate) fn card(c: &mut Canvas<'_>, rect: Rect, radius: f32, fill: [u8; 3], border: [u8; 3]) {
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return;
@@ -569,7 +568,7 @@ pub(crate) fn card(c: &mut Canvas<'_>, rect: Rect, radius: f32, fill: [u8; 3], b
     composite_rects(c, &shapes[..count]);
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn section_header(
     c: &mut Canvas<'_>,
     rect: Rect,
@@ -603,7 +602,6 @@ pub(crate) fn section_header(
     c.clip = old_clip;
 }
 
-#[allow(dead_code)]
 pub(crate) fn chip(c: &mut Canvas<'_>, rect: Rect, label: &str, tint: [u8; 3], text_scale: f32) {
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return;
@@ -624,7 +622,6 @@ pub(crate) fn chip(c: &mut Canvas<'_>, rect: Rect, label: &str, tint: [u8; 3], t
 }
 
 /// A 36x20 logical-pixel track, centered in the supplied control rectangle.
-#[allow(dead_code)]
 pub(crate) fn switch(c: &mut Canvas<'_>, rect: Rect, on: bool, accent: [u8; 3]) {
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return;
@@ -665,7 +662,6 @@ pub(crate) fn switch(c: &mut Canvas<'_>, rect: Rect, on: bool, accent: [u8; 3]) 
 }
 
 /// An inset 1.5-pixel rounded stroke (normally radius 10), preserving its interior.
-#[allow(dead_code)]
 pub(crate) fn focus_ring(c: &mut Canvas<'_>, rect: Rect, radius: f32, accent: [u8; 3]) {
     if rect.w <= 0.0 || rect.h <= 0.0 || c.opacity <= 0.0 {
         return;
@@ -1459,7 +1455,15 @@ mod notices {
                 DestroyWindow(hwnd);
                 return;
             }
-            if crate::window_chrome::install(hwnd, false, false).is_err() {
+            if crate::window_chrome::install(
+                hwnd,
+                crate::window_chrome::ChromeOptions {
+                    resizable: false,
+                    minimize: false,
+                },
+            )
+            .is_err()
+            {
                 DestroyWindow(hwnd);
                 return;
             }

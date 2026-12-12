@@ -634,8 +634,16 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                             }
                             animation.collapse();
                         }
-                        33 => surface.player.wheel(false, false),
-                        34 => surface.player.wheel(true, false),
+                        33 => surface.player.wheel(crate::player::WheelInput {
+                            down: false,
+                            control: false,
+                            over_lyrics: false,
+                        }),
+                        34 => surface.player.wheel(crate::player::WheelInput {
+                            down: true,
+                            control: false,
+                            over_lyrics: false,
+                        }),
                         38 => {
                             surface.player.browse_lines(false);
                         }
@@ -681,7 +689,11 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                         || animation.current.height >= 400.0_f32.min(animation.target.height));
                 if layout_ready {
                     for _ in 0..steps {
-                        surface.player.wheel_at(down, control, over_lyrics);
+                        surface.player.wheel_at(crate::player::WheelInput {
+                            down,
+                            control,
+                            over_lyrics,
+                        });
                     }
                     // These notches are applied now; buffered ones must not be
                     // replayed later as a second, delayed scroll.
@@ -887,10 +899,12 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                         hwnd,
                         &mut quick_menu,
                         &mut menu_button_latched,
-                        surface.player.music,
-                        surface.player.browse.is_some(),
-                        surface.passthrough,
-                        shortcut.as_deref(),
+                        crate::quick_menu::MenuOptions {
+                            music: surface.player.music,
+                            browsing: surface.player.browse.is_some(),
+                            passthrough: surface.passthrough,
+                            shortcut: shortcut.as_deref(),
+                        },
                     );
                 }
             }
@@ -1033,11 +1047,11 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     let down = pending_wheel > 0;
                     let steps = pending_wheel.unsigned_abs().min(10);
                     for _ in 0..steps {
-                        surface.player.wheel_at(
+                        surface.player.wheel_at(crate::player::WheelInput {
                             down,
-                            pending_wheel_control,
-                            pending_wheel_over_lyrics,
-                        );
+                            control: pending_wheel_control,
+                            over_lyrics: pending_wheel_over_lyrics,
+                        });
                     }
                     pending_wheel = 0;
                     pending_wheel_control = false;
@@ -1317,10 +1331,12 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                             hwnd,
                             &mut quick_menu,
                             &mut menu_button_latched,
-                            surface.player.music,
-                            surface.player.browse.is_some(),
-                            surface.passthrough,
-                            shortcut.as_deref(),
+                            crate::quick_menu::MenuOptions {
+                                music: surface.player.music,
+                                browsing: surface.player.browse.is_some(),
+                                passthrough: surface.passthrough,
+                                shortcut: shortcut.as_deref(),
+                            },
                         );
                     }
                 }
@@ -1631,6 +1647,10 @@ impl Surface {
     fn logical_width(&self) -> f32 {
         self.size.0 as f32 / self.painter.scale
     }
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "bools are the animation's current moving/expanded facts; the loop state they summarize is threaded explicitly"
+    )]
     fn needs_animation(&self, shape_moving: bool, expanded: bool) -> bool {
         if self.fullscreen.hidden && !self.fullscreen.moving() {
             return false;
@@ -1972,8 +1992,10 @@ impl Surface {
             let pulse = compact_pulse.map_or(1.0, |(start, at)| {
                 crate::compact::wait_pulse(
                     start - at,
-                    self.player.snapshot.playing,
-                    state.compact_content_alpha() > 0.0 && !self.fullscreen.hidden,
+                    crate::compact::PulseGates {
+                        playing: self.player.snapshot.playing,
+                        visible: state.compact_content_alpha() > 0.0 && !self.fullscreen.hidden,
+                    },
                 )
             });
             canvas.opacity = state.compact_content_alpha() * compact_mix * pulse;
@@ -2493,17 +2515,13 @@ fn cursor_point() -> Option<POINT> {
     (unsafe { GetCursorPos(&mut point) } != 0).then_some(point)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn open_quick_menu(
     hwnd: HWND,
     quick_menu: &mut Option<crate::quick_menu::Menu>,
     menu_button_latched: &mut bool,
-    music: bool,
-    browsing: bool,
-    passthrough: bool,
-    shortcut: Option<&str>,
+    options: crate::quick_menu::MenuOptions<'_>,
 ) {
-    *quick_menu = crate::quick_menu::show(hwnd, music, browsing, passthrough, shortcut);
+    *quick_menu = crate::quick_menu::show(hwnd, options);
     if quick_menu.is_some() {
         // The click that opened the menu is still down on some devices. Treat
         // it as already handled so the watchdog waits for the next press.
@@ -2530,7 +2548,6 @@ fn resume_after_menu(
     animation_timer.ensure_started();
 }
 
-#[allow(clippy::too_many_arguments)]
 fn dismiss_quick_menu(
     hwnd: HWND,
     quick_menu: &mut Option<crate::quick_menu::Menu>,
@@ -2549,7 +2566,6 @@ fn dismiss_quick_menu(
     resume_after_menu(hwnd, hover, animation, animation_timer, last_frame);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finish_quick_menu(
     hwnd: HWND,
     quick_menu: &mut Option<crate::quick_menu::Menu>,
@@ -2569,14 +2585,23 @@ fn finish_quick_menu(
     resume_after_menu(hwnd, hover, animation, animation_timer, last_frame);
 }
 
-fn outside_press_dismisses(latched: bool, buttons: bool, inside: bool) -> bool {
-    !latched && buttons && !inside
+struct OutsidePress {
+    latched: bool,
+    buttons: bool,
+    inside: bool,
+}
+
+fn outside_press_dismisses(press: OutsidePress) -> bool {
+    !press.latched && press.buttons && !press.inside
 }
 
 /// A modeless menu owned by a layered, non-activating window never sees a
 /// click outside itself, so it can stay on screen forever. Poll the real
 /// pointer buttons and dismiss the popup on the first outside press.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run-loop state is threaded explicitly; bundling it was deferred as non-mechanical"
+)]
 fn poll_quick_menu(
     hwnd: HWND,
     quick_menu: &mut Option<crate::quick_menu::Menu>,
@@ -2615,7 +2640,11 @@ fn poll_quick_menu(
     let (down, pressed) = mouse_button_states();
     let buttons = down || pressed;
     let inside = cursor_point().is_none_or(|point| menu.contains(point));
-    if outside_press_dismisses(*menu_button_latched, buttons, inside) {
+    if outside_press_dismisses(OutsidePress {
+        latched: *menu_button_latched,
+        buttons,
+        inside,
+    }) {
         dismiss_quick_menu(
             hwnd,
             quick_menu,
@@ -3006,7 +3035,6 @@ fn update_clock(clock: &mut ClockSnapshot, updated: ClockSnapshot, ticking: bool
     !ticking
 }
 
-#[allow(clippy::too_many_arguments)]
 fn open_settings(
     hwnd: HWND,
     settings: &mut Settings,
@@ -3015,7 +3043,10 @@ fn open_settings(
     crate::preferences::show(hwnd, settings, shortcut_available)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run-loop state is threaded explicitly; bundling it was deferred as non-mechanical"
+)]
 fn apply_quick_action(
     hwnd: HWND,
     action: crate::quick_menu::Action,
@@ -3071,7 +3102,10 @@ fn apply_quick_action(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run-loop state is threaded explicitly; bundling it was deferred as non-mechanical"
+)]
 fn apply_tray_command(
     hwnd: HWND,
     command: TrayCommand,
@@ -3501,11 +3535,27 @@ mod tests {
     fn menu_watchdog_ignores_the_opening_press_and_clicks_inside() {
         // The press that opened the menu (or was already down) must not close
         // it, and neither must a press on a menu item.
-        assert!(!super::outside_press_dismisses(true, true, false));
-        assert!(!super::outside_press_dismisses(false, true, true));
-        assert!(!super::outside_press_dismisses(false, false, false));
+        assert!(!super::outside_press_dismisses(super::OutsidePress {
+            latched: true,
+            buttons: true,
+            inside: false
+        }));
+        assert!(!super::outside_press_dismisses(super::OutsidePress {
+            latched: false,
+            buttons: true,
+            inside: true
+        }));
+        assert!(!super::outside_press_dismisses(super::OutsidePress {
+            latched: false,
+            buttons: false,
+            inside: false
+        }));
         // The next press outside the popup is the one that dismisses it.
-        assert!(super::outside_press_dismisses(false, true, false));
+        assert!(super::outside_press_dismisses(super::OutsidePress {
+            latched: false,
+            buttons: true,
+            inside: false
+        }));
     }
 
     #[test]
@@ -4270,7 +4320,11 @@ mod tests {
                 true
             ));
             surface.player.music = true;
-            surface.player.wheel_at(true, false, true);
+            surface.player.wheel_at(crate::player::WheelInput {
+                down: true,
+                control: false,
+                over_lyrics: true,
+            });
             assert!(surface.player.music && surface.player.browse.is_some());
         }
     }

@@ -2401,7 +2401,13 @@ mod native {
             }));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
             WINDOW.with(|window| window.set(hwnd));
-            if let Err(error) = crate::window_chrome::install(hwnd, true, true) {
+            if let Err(error) = crate::window_chrome::install(
+                hwnd,
+                crate::window_chrome::ChromeOptions {
+                    resizable: true,
+                    minimize: true,
+                },
+            ) {
                 eprintln!("Lyrics search chrome: {error}");
                 DestroyWindow(hwnd);
                 native_ui::notice(

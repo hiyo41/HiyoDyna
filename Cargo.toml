@@ -54,13 +54,24 @@ rust_2018_idioms = { level = "warn", priority = -1 }
 
 [lints.clippy]
 unwrap_used = "warn"
-expect_used = "allow"
+expect_used = "warn"
+fn_params_excessive_bools = "warn"
+undocumented_unsafe_blocks = "warn"
+# Casts between Win32/DPI integer types are the deliberate house idiom
+# (screen, LOGFONT and DIB sizes are bounded by construction); targeted
+# truncation fixes landed per-module, these cover the residual pattern.
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+cast_possible_wrap = "allow"
+borrow_as_ptr = "allow"
 missing_assert_message = "warn"
 string_add = "warn"
 dbg_macro = "warn"
 todo = "warn"
 rc_buffer = "warn"
-module_name_repetitions = "allow"
-must_use_candidate = "allow"
-module_inception = "allow"
-enum_glob_use = "allow"
+# The remaining allows are crate-wide idiom decisions, not oversights:
+module_name_repetitions = "allow" # Media/lyric module type names repeat their module by design.
+must_use_candidate = "allow" # Most getters are internal; call sites already consume the value.
+module_inception = "allow" # widget modules legitimately contain a Widget type.
+enum_glob_use = "allow" # Glob imports of our own enums mirror the Win32 constant idiom.

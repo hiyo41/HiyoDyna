@@ -7,9 +7,14 @@ use crate::theme;
 const SIZE: f32 = 13.0;
 pub(crate) const SOURCE_SPACE: f32 = 13.0;
 
-pub(crate) fn wait_pulse(remaining: f64, playing: bool, visible: bool) -> f32 {
-    if playing
-        && visible
+pub(crate) struct PulseGates {
+    pub playing: bool,
+    pub visible: bool,
+}
+
+pub(crate) fn wait_pulse(remaining: f64, gates: PulseGates) -> f32 {
+    if gates.playing
+        && gates.visible
         && !crate::animation::reduced_motion()
         && remaining > 0.0
         && remaining <= 3.0
@@ -403,7 +408,16 @@ mod tests {
     #[test]
     fn compact_reduced_motion_snaps_and_holds_pulse() {
         crate::animation::force_reduced_motion(true);
-        assert_eq!(super::wait_pulse(1.5, true, true), 1.0);
+        assert_eq!(
+            super::wait_pulse(
+                1.5,
+                super::PulseGates {
+                    playing: true,
+                    visible: true
+                }
+            ),
+            1.0
+        );
         let line = |start: f64, text: &str| crate::lyrics::LyricLine {
             start,
             end: start + 1.0,
@@ -456,23 +470,53 @@ mod tests {
             (0.0, true, true, 1.0),
             (-0.1, true, true, 1.0),
         ] {
-            assert_eq!(super::wait_pulse(remaining, playing, visible), expected);
+            assert_eq!(
+                super::wait_pulse(remaining, super::PulseGates { playing, visible }),
+                expected
+            );
         }
     }
 
     #[test]
     fn pulse_has_a_continuous_bounded_one_point_six_second_cycle() {
         for (elapsed, expected) in [(0.0, 1.0), (0.4, 0.8), (0.8, 0.6), (1.2, 0.8), (1.6, 1.0)] {
-            assert!((super::wait_pulse(3.0 - elapsed, true, true) - expected).abs() < 0.00001);
+            assert!(
+                (super::wait_pulse(
+                    3.0 - elapsed,
+                    super::PulseGates {
+                        playing: true,
+                        visible: true
+                    }
+                ) - expected)
+                    .abs()
+                    < 0.00001
+            );
         }
         let mut previous = 1.0;
         for step in 0..1600 {
             let remaining = 3.0 - step as f64 / 1000.0;
-            let pulse = super::wait_pulse(remaining, true, true);
+            let pulse = super::wait_pulse(
+                remaining,
+                super::PulseGates {
+                    playing: true,
+                    visible: true,
+                },
+            );
             assert!((0.6..=1.0).contains(&pulse));
             assert!((pulse - previous).abs() < 0.001);
             if remaining > 1.6 {
-                assert!((pulse - super::wait_pulse(remaining - 1.6, true, true)).abs() < 0.00001);
+                assert!(
+                    (pulse
+                        - super::wait_pulse(
+                            remaining - 1.6,
+                            super::PulseGates {
+                                playing: true,
+                                visible: true
+                            }
+                        ))
+                    .abs()
+                        < 0.00001
+                );
             }
             previous = pulse;
         }
