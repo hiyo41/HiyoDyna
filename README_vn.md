@@ -10,14 +10,14 @@ Website: [hiyo41.github.io/HiyoDyna](https://hiyo41.github.io/HiyoDyna/)
 
 ## Tính năng
 
-- Capsule mở rộng khi rê chuột và thu lại sau một khoảng ngắn với hiệu ứng lò xo, nhịp khung hình bám theo tần số quét màn hình (60–240 Hz) và có tùy chọn FPS không giới hạn
+- Capsule mở rộng sau một lúc rê chuột và thu lại sau một khoảng ngắn với hiệu ứng lò xo, nhịp khung hình bám theo tần số quét màn hình (60–240 Hz) và có tùy chọn FPS không giới hạn
 - Đồng hồ trực tiếp với định dạng 24 hoặc 12 giờ, giây nhỏ hơn, chỉ báo màu nhấn, thứ và ngày, vai lõm sát mép màn hình, góc dưới bo tròn, bóng mềm và quầng sáng khi rê chuột
 - Win32 native và render phần mềm với typography Inter đi kèm; không dùng webview, HTML hay JavaScript
 - Trình phát với ảnh bìa, chọn nguồn, tua và lời bài hát đồng bộ từ AMLL TTML DB, LRCLIB và NetEase
 - Lời bài hát thu gọn với quầng sáng lấy từ ảnh bìa, cùng cửa sổ Cài đặt và Tìm lời bài hát native
 - Menu nhanh trên Island và khay hệ thống, ba màu nhấn pastel, ghim trái/giữa/phải, khoảng cách trên tùy chọn và chuyển đổi trực tiếp giữa tiếng Anh và tiếng Việt
 - Phím tắt Ctrl+Alt+D tùy chỉnh để làm mờ và nhấp xuyên qua, tự thu lại khi có toàn màn hình, tùy chọn khởi động cùng Windows và cài đặt tại `%APPDATA%\HiyoDyna\settings.ini`
-- Cập nhật trong app qua kênh **Bản thử nghiệm** (Build) và **Bản ổn định** (Stable) với xác minh SHA-256, cùng Windows UI Automation và điều hướng bàn phím
+- Cập nhật trong app qua kênh **Bản thử nghiệm** (Build) và **Bản ổn định** (Stable) với xác minh SHA-256 và chữ ký phát hành, cùng Windows UI Automation và điều hướng bàn phím
 
 ## Yêu cầu
 
@@ -48,7 +48,7 @@ Trình cài này build checkout cục bộ và cần Rust. Bản tải từ Rele
 
 ### Đồng hồ và trình phát
 
-Rê chuột lên capsule để mở bảng đồng hồ. Cuộn xuống/lên hoặc dùng hai chấm tròn ở giữa bên phải để chuyển giữa đồng hồ và trình phát; chấm của trang đang mở sáng hơn. Di chuyển chuột ra ngoài, Island thu lại sau một khoảng ngắn; kéo thanh tua màu trắng xem trước vị trí ngay, giữ Island mở và gửi lệnh tua cuối khi thả.
+Đặt chuột lên capsule một lúc để mở bảng đồng hồ. Cuộn xuống/lên hoặc dùng hai chấm tròn ở giữa bên phải để chuyển giữa đồng hồ và trình phát; chấm của trang đang mở sáng hơn. Di chuyển chuột ra ngoài, Island thu lại sau một khoảng ngắn; kéo thanh tua màu trắng xem trước vị trí ngay, giữ Island mở và gửi lệnh tua cuối khi thả.
 
 Phát nhạc trên Spotify desktop hoặc ứng dụng khác có phát Windows media session. HiyoDyna tự ưu tiên Spotify khi có phiên của ứng dụng này; lựa chọn nguồn thủ công được giữ đến khi nguồn đó biến mất. Không cần đăng nhập Spotify.
 
@@ -86,7 +86,7 @@ HiyoDyna tự cập nhật từ GitHub. App kiểm tra lúc khởi động và m
 
 - **Bản thử nghiệm** (Build) theo bản pre-release từ `main` (`pre-N`).
 - **Bản ổn định** (Stable) theo bản chính thức; trước khi có bản chính thức đầu tiên, kênh này dùng pre-release mới nhất.
-- Bản tải được xác minh SHA-256 trước khi đưa vào hàng chờ và áp dụng.
+- Bản tải được xác minh SHA-256 và chữ ký phát hành trước khi đưa vào hàng chờ và áp dụng; bản tải không có chữ ký hợp lệ sẽ bị từ chối.
 - Nhật ký: `%LOCALAPPDATA%\HiyoDyna\auto-update.log`
 
 Bộ cập nhật chạy trong HiyoDyna. Chỉ một tiến trình phụ ngắn hạn được tạo khi thay executable; không có tiến trình theo dõi thường trú và không có shortcut trong thư mục Startup cho việc cập nhật.
@@ -117,7 +117,7 @@ Tệp thực thi được ghi vào `target\release\hiyodyna.exe`.
 
 ## Phát hành
 
-Tải bản dựng từ [trang Releases](https://github.com/hiyo41/HiyoDyna/releases). Mỗi bản phát hành có executable thô và SHA-256 cho bộ cập nhật trong app, cùng một file zip gồm executable, hai bản README, giấy phép và giấy phép font Inter (`OFL.txt`).
+Tải bản dựng từ [trang Releases](https://github.com/hiyo41/HiyoDyna/releases). Mỗi bản phát hành có executable thô cùng SHA-256 và chữ ký cho bộ cập nhật trong app, cùng một file zip gồm executable, hai bản README, giấy phép và giấy phép font Inter (`OFL.txt`).
 
 Bản pre-release là bản thử nghiệm từ `main` và cấp cho kênh **Bản thử nghiệm**. Bản chính thức cấp cho kênh **Bản ổn định** và có changelog đầy đủ.
 

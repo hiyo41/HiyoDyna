@@ -10,14 +10,14 @@ Website: [hiyo41.github.io/HiyoDyna](https://hiyo41.github.io/HiyoDyna/)
 
 ## Features
 
-- Spring-animated capsule that expands on hover and collapses after a short delay, paced by the monitor refresh rate (60–240 Hz) with an optional unlimited frame rate
+- Spring-animated capsule that expands after a brief hover and collapses after a short delay, paced by the monitor refresh rate (60-240 Hz) with an optional unlimited frame rate
 - Live clock with 24- or 12-hour format, smaller seconds, an accent indicator, weekday and date, concave shoulders at the screen edge, rounded lower corners, a soft shadow, and a hover glow
 - Native Win32 and software rendering with bundled Inter typography; no webview, HTML, or JavaScript
 - Player with artwork, source selection, seeking, and synchronized lyrics from AMLL TTML DB, LRCLIB, and NetEase
 - Compact lyrics with a cover-sampled glow, plus native Settings and Find lyrics windows
 - Tray and Island quick menus, three pastel accents, left/center/right docking, an optional top gap, and live English/Vietnamese switching
 - Configurable Ctrl+Alt+D fade and click-through, fullscreen auto-retract, optional Start with Windows, and settings in `%APPDATA%\HiyoDyna\settings.ini`
-- In-app Build and Stable updates with SHA-256 verification, plus Windows UI Automation and keyboard navigation
+- In-app Build and Stable updates with SHA-256 and release-signature verification, plus Windows UI Automation and keyboard navigation
 
 ## Requirements
 
@@ -48,7 +48,7 @@ This installer builds the checkout locally and needs Rust. Release downloads run
 
 ### Clock and player
 
-Hover over the capsule to expand the clock. Scroll down/up or use the two dots at the right center to switch between clock and player; the active page's dot is brighter. Moving away collapses the Island after a short delay; dragging the white seek thumb previews the position immediately, keeps the Island open, and sends the final seek when released.
+Rest the pointer on the capsule to expand the clock. Scroll down/up or use the two dots at the right center to switch between clock and player; the active page's dot is brighter. Moving away collapses the Island after a short delay; dragging the white seek thumb previews the position immediately, keeps the Island open, and sends the final seek when released.
 
 Play music in Spotify desktop or another app that publishes a Windows media session. HiyoDyna prefers Spotify automatically when its session is available; a manual source choice stays selected until that source disappears. No Spotify login is required.
 
@@ -86,7 +86,7 @@ HiyoDyna updates itself from GitHub. It checks at startup and every 30 minutes. 
 
 - **Build** follows pre-release builds from `main` (`pre-N`).
 - **Stable** follows official releases; until the first official release exists it uses the newest pre-release.
-- Downloads are verified with SHA-256 before they are staged and applied.
+- Downloads are verified with SHA-256 and a release signature before they are staged and applied; unsigned downloads are rejected.
 - Log: `%LOCALAPPDATA%\HiyoDyna\auto-update.log`
 
 The updater runs inside HiyoDyna. It starts a short-lived helper only while replacing the executable; there is no resident watcher and no Startup shortcut for updates.
@@ -117,7 +117,7 @@ The executable is written to `target\release\hiyodyna.exe`.
 
 ## Releases
 
-Download builds from the [Releases page](https://github.com/hiyo41/HiyoDyna/releases). Each release includes the raw executable and its SHA-256 for the in-app updater, plus a zip with the executable, both READMEs, the license, and the Inter font license (`OFL.txt`).
+Download builds from the [Releases page](https://github.com/hiyo41/HiyoDyna/releases). Each release includes the raw executable and its SHA-256 and signature for the in-app updater, plus a zip with the executable, both READMEs, the license, and the Inter font license (`OFL.txt`).
 
 Pre-releases are test builds from `main` and feed the Build channel. Official releases feed the Stable channel and include a full changelog.
 
