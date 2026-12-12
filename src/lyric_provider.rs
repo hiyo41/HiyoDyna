@@ -923,16 +923,44 @@ fn resolve_with(
                 automatic_match_normalized(result, &query_title, &query_artist, duration)
             });
             let query_album = normalize(album);
-            let mut keyed: Vec<(bool, u64, SearchResult)> = results
+            // Fetch the clearest candidates first: album match, then
+            // verified timing (Words > Lines > Text > Unknown), then the
+            // closest duration. Unknown-duration candidates sort last
+            // within their timing class instead of winning by id order.
+            let mut keyed: Vec<(bool, std::cmp::Reverse<u8>, f64, u64, SearchResult)> = results
                 .into_iter()
                 .map(|result| {
-                    let key = (normalize(&result.album) != query_album, result.id);
-                    (key.0, key.1, result)
+                    let timing = match result.timing.as_str() {
+                        "Words" => 3,
+                        "Lines" => 2,
+                        "Text" => 1,
+                        _ => 0,
+                    };
+                    let delta = if duration > 0.0 && result.duration > 0.0 {
+                        (result.duration - duration).abs()
+                    } else {
+                        f64::INFINITY
+                    };
+                    (
+                        normalize(&result.album) != query_album,
+                        std::cmp::Reverse(timing),
+                        delta,
+                        result.id,
+                        result,
+                    )
                 })
                 .collect();
-            keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            results = keyed.into_iter().map(|(_, _, result)| result).collect();
-            for result in results.into_iter().take(2) {
+            keyed.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.total_cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+            results = keyed
+                .into_iter()
+                .map(|(_, _, _, _, result)| result)
+                .collect();
+            for result in results.into_iter().take(3) {
                 match fetch_using(&result, current, &mut request) {
                     Ok(lyrics) => choose_lyrics(&mut best, lyrics),
                     Err(_) => complete.set(false),
