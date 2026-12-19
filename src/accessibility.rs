@@ -172,7 +172,10 @@ fn lock_data(data: &Mutex<Data>) -> MutexGuard<'_, Data> {
         Ok(guard) => guard,
         Err(poisoned) => {
             if !POISON_LOGGED.swap(true, Ordering::SeqCst) {
-                eprintln!("HiyoDyna accessibility data lock poisoned; recovering its contents");
+                crate::debug_log::warning!(
+                    "a11y",
+                    "accessibility data lock poisoned; recovering its contents"
+                );
             }
             poisoned.into_inner()
         }
@@ -203,7 +206,7 @@ impl ComApartment {
         // SAFETY: COM is initialized once for this thread and released by Drop.
         let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if result.is_err() {
-            eprintln!("HiyoDyna could not initialize COM: {result:?}");
+            crate::report::trouble(&format!("HiyoDyna could not initialize COM: {result:?}"));
             return None;
         }
         // S_FALSE means COM was already initialized on this thread; the
@@ -243,8 +246,9 @@ impl Host {
         // removed in Drop before it dies (see callback).
         unsafe {
             if SetWindowSubclass(hwnd, Some(callback), 41, Arc::as_ptr(&data) as usize) == 0 {
-                eprintln!(
-                    "HiyoDyna could not install the accessibility subclass: {}",
+                crate::debug_log::error!(
+                    "a11y",
+                    "could not install the accessibility subclass: {}",
                     windows::core::Error::from_thread()
                 );
             }
@@ -365,8 +369,9 @@ impl Drop for Host {
         // callback can no longer run.
         unsafe {
             if RemoveWindowSubclass(self.hwnd as _, Some(callback), 41) == 0 {
-                eprintln!(
-                    "HiyoDyna could not remove the accessibility subclass: {}",
+                crate::debug_log::error!(
+                    "a11y",
+                    "could not remove the accessibility subclass: {}",
                     windows::core::Error::from_thread()
                 );
             }

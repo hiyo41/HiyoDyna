@@ -283,9 +283,6 @@ impl Player {
         }
         changed
     }
-    pub fn compact_lyrics_rect(left: f32, width: f32) -> Rect {
-        Rect::new(left + width - 292.0, 12.0, 153.0, 30.0)
-    }
     fn source_capacity(&self) -> usize {
         ((self.height - 93.0) / 36.0).floor().max(0.0) as usize + 1
     }
@@ -674,6 +671,11 @@ impl Player {
     ) {
         self.dirty = false;
         self.following = false;
+        // Fully transparent content draws nothing; skip layout, masking and
+        // accessibility bookkeeping during the hidden half of the reveal.
+        if c.opacity <= 0.0 {
+            return;
+        }
         self.height = height;
         self.clamp_sources();
         let controls_y = self.controls_y();
@@ -709,30 +711,6 @@ impl Player {
             DIM,
         );
         c.gear(Rect::new(left + width - 49.0, 12.0, 30.0, 30.0), MUTED);
-        let toggle = Self::compact_lyrics_rect(left, width);
-        c.rect(
-            toggle,
-            15.0,
-            WHITE,
-            if settings.compact_lyrics { 0.11 } else { 0.045 },
-        );
-        c.rect(
-            Rect::new(toggle.x + 12.0, toggle.y + 11.0, 8.0, 8.0),
-            4.0,
-            if settings.compact_lyrics { accent } else { DIM },
-            1.0,
-        );
-        c.ellipsis(
-            crate::i18n::tr("Compact lyrics"),
-            Rect::new(toggle.x + 28.0, toggle.y, toggle.w - 36.0, toggle.h),
-            10.0,
-            true,
-            if settings.compact_lyrics {
-                WHITE
-            } else {
-                MUTED
-            },
-        );
         if s.key.is_empty() {
             c.rect(
                 Rect::new(left + width * 0.5 - 32.0, 95.0, 64.0, 64.0),
@@ -1239,9 +1217,16 @@ impl Player {
         if self.music && !self.source_picker {
             let rect = self.search_rect(left, width);
             c.rect(rect, rect.h * 0.5, WHITE, 0.07);
-            c.text(
-                tr("Find lyrics"),
-                Rect::new(rect.x + 12.0, rect.y, rect.w - 24.0, rect.h),
+            let label = tr("Find lyrics");
+            let text_w = c.painter.width(label, 10.0, true);
+            c.ellipsis(
+                label,
+                Rect::new(
+                    rect.x + ((rect.w - text_w) * 0.5).max(5.0),
+                    rect.y,
+                    (rect.w - 10.0).max(0.0),
+                    rect.h,
+                ),
                 10.0,
                 true,
                 MUTED,
@@ -1321,14 +1306,6 @@ impl Player {
             Rect::new(left + width - 52.0, 10.0, 36.0, 34.0),
             true,
         )]);
-        if self.music {
-            nodes.push(Node::button(
-                24,
-                tr("Compact lyrics"),
-                Self::compact_lyrics_rect(left, width),
-                true,
-            ));
-        }
         if self.snapshot.key.is_empty() {
             return nodes;
         }
@@ -1476,9 +1453,9 @@ impl LyricEdgeFade {
             {
                 // Interpolate premultiplied BGRA back to the pre-lyric pixels;
                 // the shape, controls and any existing content remain intact.
-                *pixel = (f32::from(background)
-                    + (f32::from(*pixel) - f32::from(background)) * opacity)
-                    .round() as u8;
+                *pixel = crate::render::round_u8(
+                    f32::from(background) + (f32::from(*pixel) - f32::from(background)) * opacity,
+                );
             }
         }
     }
@@ -1867,21 +1844,14 @@ mod tests {
         assert!(player.compact_lyric(Instant::now(), 0).is_none());
     }
     #[test]
-    fn compact_header_toggle_has_a_unique_accessible_id_and_separate_hit_target() {
+    fn player_header_has_no_compact_lyrics_toggle() {
+        // Compact lyrics is configured in Settings, not from the player header.
         let mut player = seekable_player();
         player.music = true;
-        let rect = Player::compact_lyrics_rect(0.0, 420.0);
         let nodes = player.accessible_nodes(0.0, 420.0, player.height);
-        for id in [2, 3] {
-            let other = nodes.iter().find(|node| node.id == id).unwrap().rect;
-            assert!(
-                rect.intersect(other).w == 0.0 || rect.intersect(other).h == 0.0,
-                "the compact toggle must not overlap header action {id}"
-            );
-        }
         assert!(
-            nodes.iter().any(|node| node.id == 24),
-            "the compact toggle must have its own accessible action"
+            nodes.iter().all(|node| node.name != tr("Compact lyrics")),
+            "the player must not expose a compact lyrics toggle"
         );
         let mut ids = std::collections::HashSet::new();
         assert!(nodes.iter().all(|node| ids.insert(node.id)));
@@ -3453,6 +3423,90 @@ mod tests {
             over_lyrics: false,
         });
         assert!(player.needs_frame());
+    }
+
+    #[test]
+    #[ignore = "Measures one steady-state player frame per configuration in release mode"]
+    fn bench_player_frame() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let artwork = std::sync::Arc::new(image::RgbaImage::from_fn(160, 160, |x, y| {
+            image::Rgba([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255])
+        }));
+        // Thirty word-timed lines; the second span is long enough to wrap in
+        // the 420 px page, so layout, word fill and edge clipping all run.
+        let mut ttml = String::from("<tt>");
+        for i in 0..30 {
+            ttml.push_str(&format!(
+                "<p begin=\"{i}s\" end=\"{}s\"><span begin=\"{i}s\" end=\"{}.5s\">Grow </span><span begin=\"{}.5s\" end=\"{}s\">the night until the morning finds us dancing in the light</span></p>",
+                i + 1,
+                i,
+                i,
+                i + 1
+            ));
+        }
+        ttml.push_str("</tt>");
+        let lyrics = std::sync::Arc::new(crate::lyrics::parse_ttml(&ttml).expect("bench lyrics"));
+        for scale in [1.0_f32, 2.0] {
+            for (name, with_lyrics, with_artwork, lines_mode) in [
+                ("lyrics+artwork+words", true, true, false),
+                ("lyrics+words", true, false, false),
+                ("lyrics+lines", true, true, true),
+                ("artwork only", false, true, false),
+                ("bare", false, false, false),
+            ] {
+                let mut player = seekable_player();
+                player.music = true;
+                player.source_picker = false;
+                player.snapshot.key = "bench".into();
+                player.snapshot.source = "Spotify.exe".into();
+                player.snapshot.playing = true;
+                player.snapshot.lyrics = with_lyrics.then(|| lyrics.clone());
+                player.snapshot.artwork = with_artwork.then(|| artwork.clone());
+                player.snapshot.timeline = Some(crate::media::Timeline {
+                    position: 5.2,
+                    duration: 200.0,
+                    playing: true,
+                    rate: 1.0,
+                    sampled: Instant::now(),
+                });
+                let settings = Settings {
+                    lyrics: if lines_mode {
+                        LyricsMode::Lines
+                    } else {
+                        LyricsMode::Auto
+                    },
+                    ..Settings::default()
+                };
+                let size = ((960.0 * scale) as u32, (580.0 * scale) as u32);
+                let mut painter = crate::canvas::Painter::new(scale).unwrap();
+                let mut pixels = vec![0; (size.0 * size.1 * 4) as usize];
+                let now = player.snapshot.timeline.as_ref().unwrap().sampled;
+                let mut draw = |pixels: &mut Vec<u8>, painter: &mut crate::canvas::Painter| {
+                    player.draw_at(
+                        &mut Canvas::new(pixels, size, painter),
+                        100.0,
+                        420.0,
+                        500.0,
+                        &settings,
+                        420.0,
+                        now,
+                    );
+                };
+                // Warm the layout, masks and width caches.
+                draw(&mut pixels, &mut painter);
+                let frames = 60_u32;
+                let started = Instant::now();
+                for _ in 0..frames {
+                    draw(&mut pixels, &mut painter);
+                }
+                black_box(&pixels);
+                println!(
+                    "player frame {scale}x {name}: {:.3} ms",
+                    started.elapsed().as_secs_f64() * 1000.0 / f64::from(frames)
+                );
+            }
+        }
     }
 
     #[test]

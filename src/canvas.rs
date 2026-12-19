@@ -68,9 +68,21 @@ impl Painter {
         if !self.masks.contains_key(&key) {
             let mask = self.text.label_mask(text, size, bold)?;
             let bytes = key.0.len() + mask.coverage.len();
-            if self.masks.len() > 800 || self.mask_bytes + bytes > MAX_MASK_CACHE_BYTES {
-                self.masks.clear();
-                self.mask_bytes = 0;
+            while self.masks.len() >= 800 || self.mask_bytes + bytes > MAX_MASK_CACHE_BYTES {
+                if self.masks.is_empty() {
+                    break;
+                }
+                // Evict a quarter at a time rather than discarding the whole
+                // cache, so one long scroll does not re-raster every label.
+                let evict = (self.masks.len() / 4).max(1);
+                let keys: Vec<_> = self.masks.keys().take(evict).cloned().collect();
+                for evicted in keys {
+                    if let Some(mask) = self.masks.remove(&evicted) {
+                        self.mask_bytes = self
+                            .mask_bytes
+                            .saturating_sub(evicted.0.len() + mask.coverage.len());
+                    }
+                }
             }
             self.mask_bytes += bytes;
             self.masks.insert(key.clone(), mask);
@@ -87,9 +99,19 @@ impl Painter {
         // caching it would poison later layout until eviction.
         if width > 0.0 {
             let bytes = key.0.len() + std::mem::size_of::<f32>();
-            if self.widths.len() > 4000 || self.width_bytes + bytes > MAX_WIDTH_CACHE_BYTES {
-                self.widths.clear();
-                self.width_bytes = 0;
+            while self.widths.len() >= 4000 || self.width_bytes + bytes > MAX_WIDTH_CACHE_BYTES {
+                if self.widths.is_empty() {
+                    break;
+                }
+                let evict = (self.widths.len() / 4).max(1);
+                let keys: Vec<_> = self.widths.keys().take(evict).cloned().collect();
+                for evicted in keys {
+                    if self.widths.remove(&evicted).is_some() {
+                        self.width_bytes = self
+                            .width_bytes
+                            .saturating_sub(evicted.0.len() + std::mem::size_of::<f32>());
+                    }
+                }
             }
             self.width_bytes += bytes;
             self.widths.insert(key, width);
@@ -454,7 +476,7 @@ fn blend_span(pixels: &mut [u8], color: [u8; 3], alpha: f32) {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         for channel in 0..4 {
             let value = source[channel] + pixel[channel] as f32 * inverse;
-            pixel[channel] = value.round().clamp(0.0, 255.0) as u8;
+            pixel[channel] = crate::render::round_u8(value);
         }
     }
 }

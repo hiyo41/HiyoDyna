@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::animation::{COMPACT, ShapeState};
-use crate::geometry::IslandDistance;
+use crate::geometry::{DistanceAxis, IslandDistance};
 use crate::render::RenderParams;
 
 #[derive(Default)]
@@ -99,36 +99,53 @@ impl CoverGlow {
         let right = (center.0 + shape.width * 0.5).ceil().min(size.0 as f32) as u32;
         let top = (params.top_margin + shape.height * 0.30).floor().max(0.0) as u32;
         let bottom = (params.top_margin + shape.height).ceil().min(size.1 as f32) as u32;
-        for y in top..bottom {
-            let vertical = ((y as f32 + 0.5 - params.top_margin) / shape.height - 0.30) / 0.70;
-            let fade = vertical.clamp(0.0, 1.0).powf(1.2) * 0.82 * opacity;
-            let row = geometry.row(y as f32 + 0.5, center.1);
-            for x in left..right {
-                let column = geometry.column(x as f32 + 0.5, center.0);
-                let coverage = (0.5 - geometry.distance(column, row)).clamp(0.0, 1.0);
-                if coverage == 0.0 {
-                    continue;
-                }
+        // Palette position, blended color and oscillation depend on the
+        // column alone: preparing them once per column keeps the cube roots
+        // and trigonometry out of the per-pixel loop.
+        struct Column {
+            axis: DistanceAxis,
+            color: [f32; 4],
+            oscillate: f32,
+        }
+        let columns: Vec<Column> = (left..right)
+            .map(|x| {
                 let along = ((x as f32 + 0.5 - center.0) / shape.width + 0.5).clamp(0.0, 1.0);
                 let position =
                     (along + 0.075 * (self.phase + along * 4.0).sin()).clamp(0.0, 1.0) * 7.0;
                 let index = position.floor() as usize;
                 let next = (index + 1).min(7);
                 let mix = position - index as f32;
-                let color: [f32; 4] = std::array::from_fn(|channel| {
-                    self.palette[index][channel] * (1.0 - mix) + self.palette[next][channel] * mix
-                });
+                Column {
+                    axis: geometry.column(x as f32 + 0.5, center.0),
+                    color: std::array::from_fn(|channel| {
+                        self.palette[index][channel] * (1.0 - mix)
+                            + self.palette[next][channel] * mix
+                    }),
+                    oscillate: 1.04 + 0.04 * (self.phase * 0.7 - along * 8.0).cos(),
+                }
+            })
+            .collect();
+        for y in top..bottom {
+            let vertical = ((y as f32 + 0.5 - params.top_margin) / shape.height - 0.30) / 0.70;
+            let fade = vertical.clamp(0.0, 1.0).powf(1.2) * 0.82 * opacity;
+            let row = geometry.row(y as f32 + 0.5, center.1);
+            for (x, column) in (left..right).zip(&columns) {
+                let coverage = (0.5 - geometry.distance(column.axis, row)).clamp(0.0, 1.0);
+                if coverage == 0.0 {
+                    continue;
+                }
+                let color = column.color;
                 let pixel = &mut pixels[((y * size.0 + x) * 4) as usize..][..4];
                 let alpha = f32::from(pixel[3]) / 255.0;
+                let bound = f32::from(pixel[3]);
                 for channel in 0..3 {
-                    pixel[channel] = (f32::from(pixel[channel])
+                    let value = f32::from(pixel[channel])
                         + (color[channel] * alpha - f32::from(pixel[channel]))
                             * fade
                             * coverage
                             * color[3]
-                            * (1.04 + 0.04 * (self.phase * 0.7 - along * 8.0).cos()))
-                    .round()
-                    .clamp(0.0, f32::from(pixel[3])) as u8;
+                            * column.oscillate;
+                    pixel[channel] = (value.clamp(0.0, bound) + 0.5) as u8;
                 }
             }
         }
@@ -372,6 +389,193 @@ mod tests {
                 &pixels[lower..lower + 4]
             );
         }
+    }
+
+    /// The pre-optimization per-pixel glow loop, frozen so one benchmark
+    /// build can time both implementations under identical conditions.
+    fn reference_draw(glow: &CoverGlow, pixels: &mut [u8], size: (u32, u32), params: RenderParams) {
+        let shape = params.state;
+        let center = (size.0 as f32 * 0.5, params.top_margin + shape.height * 0.5);
+        let geometry = IslandDistance::new(shape, params.attached);
+        let logical = ShapeState {
+            height: params.state.height / params.scale,
+            ..COMPACT
+        };
+        let opacity = logical.compact_content_alpha();
+        let left = (center.0 - shape.width * 0.5).floor().max(0.0) as u32;
+        let right = (center.0 + shape.width * 0.5).ceil().min(size.0 as f32) as u32;
+        let top = (params.top_margin + shape.height * 0.30).floor().max(0.0) as u32;
+        let bottom = (params.top_margin + shape.height).ceil().min(size.1 as f32) as u32;
+        for y in top..bottom {
+            let vertical = ((y as f32 + 0.5 - params.top_margin) / shape.height - 0.30) / 0.70;
+            let fade = vertical.clamp(0.0, 1.0).powf(1.2) * 0.82 * opacity;
+            let row = geometry.row(y as f32 + 0.5, center.1);
+            for x in left..right {
+                let column = geometry.column(x as f32 + 0.5, center.0);
+                let coverage = (0.5 - geometry.distance(column, row)).clamp(0.0, 1.0);
+                if coverage == 0.0 {
+                    continue;
+                }
+                let along = ((x as f32 + 0.5 - center.0) / shape.width + 0.5).clamp(0.0, 1.0);
+                let position =
+                    (along + 0.075 * (glow.phase + along * 4.0).sin()).clamp(0.0, 1.0) * 7.0;
+                let index = position.floor() as usize;
+                let next = (index + 1).min(7);
+                let mix = position - index as f32;
+                let color: [f32; 4] = std::array::from_fn(|channel| {
+                    glow.palette[index][channel] * (1.0 - mix) + glow.palette[next][channel] * mix
+                });
+                let pixel = &mut pixels[((y * size.0 + x) * 4) as usize..][..4];
+                let alpha = f32::from(pixel[3]) / 255.0;
+                for channel in 0..3 {
+                    pixel[channel] = (f32::from(pixel[channel])
+                        + (color[channel] * alpha - f32::from(pixel[channel]))
+                            * fade
+                            * coverage
+                            * color[3]
+                            * (1.04 + 0.04 * (glow.phase * 0.7 - along * 8.0).cos()))
+                    .round()
+                    .clamp(0.0, f32::from(pixel[3])) as u8;
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Measures the compact glow pass in release mode"]
+    fn compact_glow_frame_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let artwork = Arc::new(image::RgbaImage::from_fn(32, 32, |x, _| {
+            image::Rgba([40 + x as u8 * 4, 90, 160, 255])
+        }));
+        let mut glow = CoverGlow::default();
+        glow.update(Some(&artwork));
+        for scale in [1.0_f32, 2.0] {
+            for width in [360.0_f32, 1000.0] {
+                let size = (((width + 80.0) * scale) as u32, (80.0 * scale) as u32);
+                let params = RenderParams {
+                    state: ShapeState {
+                        width: width * scale,
+                        height: 40.0 * scale,
+                        radius: 20.0 * scale,
+                    },
+                    top_margin: 0.0,
+                    attached: true,
+                    scale,
+                    shadow_opacity: 0.0,
+                    hover: 0.0,
+                    accent: crate::theme::ICE,
+                };
+                let frames = 60_u32;
+                let mut timings = [0.0_f64; 2];
+                for (slot, reference) in [false, true].into_iter().enumerate() {
+                    glow.phase = 0.0;
+                    let mut pixels = vec![0_u8; (size.0 * size.1 * 4) as usize];
+                    let started = Instant::now();
+                    for _ in 0..frames {
+                        glow.advance(1.0 / 60.0, true);
+                        if reference {
+                            reference_draw(&glow, &mut pixels, size, params);
+                        } else {
+                            glow.draw_with_compact_mix(&mut pixels, size, params, 1.0);
+                        }
+                    }
+                    black_box(&pixels);
+                    timings[slot] = started.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+                }
+                println!(
+                    "compact glow {scale}x width {width}: optimized {:.3} ms/frame, reference {:.3} ms/frame ({:.2}x)",
+                    timings[0],
+                    timings[1],
+                    timings[1] / timings[0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Measures the compact glow inner-loop components in release mode"]
+    fn bench_compact_glow_components() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let scale = 2.0_f32;
+        let width = 1000.0_f32;
+        let size = (((width + 80.0) * scale) as u32, (80.0 * scale) as u32);
+        let shape = ShapeState {
+            width: width * scale,
+            height: 40.0 * scale,
+            radius: 20.0 * scale,
+        };
+        let center = (size.0 as f32 * 0.5, shape.height * 0.5);
+        let geometry = IslandDistance::new(shape, true);
+        let left = (center.0 - shape.width * 0.5).floor().max(0.0) as u32;
+        let right = (center.0 + shape.width * 0.5).ceil().min(size.0 as f32) as u32;
+        let top = (shape.height * 0.30).floor().max(0.0) as u32;
+        let bottom = shape.height.ceil().min(size.1 as f32) as u32;
+        let columns: Vec<_> = (left..right)
+            .map(|x| geometry.column(x as f32 + 0.5, center.0))
+            .collect();
+        let rows: Vec<_> = (top..bottom)
+            .map(|y| geometry.row(y as f32 + 0.5, center.1))
+            .collect();
+        let frames = 60_u32;
+        macro_rules! measure {
+            ($label:expr, $work:block) => {{
+                let started = Instant::now();
+                for _ in 0..frames {
+                    $work
+                }
+                println!(
+                    "{}: {:.3} ms/frame",
+                    $label,
+                    started.elapsed().as_secs_f64() * 1000.0 / f64::from(frames)
+                );
+            }};
+        }
+        let mut pixels = vec![200_u8; (size.0 * size.1 * 4) as usize];
+        let mut sum = 0.0_f32;
+        measure!("glow geometry only", {
+            for row in &rows {
+                for column in &columns {
+                    sum += geometry.distance(*column, *row);
+                }
+            }
+            black_box(sum);
+        });
+        let color = [120.0_f32, 80.0, 200.0, 0.8];
+        let k = 0.35_f32;
+        // The two loops below mirror the production blend exactly (rounding
+        // via truncation, not f32::round) so their cost stays comparable.
+        measure!("glow blend only", {
+            for y in top..bottom {
+                for x in left..right {
+                    let pixel = &mut pixels[((y * size.0 + x) * 4) as usize..][..4];
+                    let alpha = f32::from(pixel[3]) / 255.0;
+                    let bound = f32::from(pixel[3]);
+                    for channel in 0..3 {
+                        let value = f32::from(pixel[channel])
+                            + (color[channel] * alpha - f32::from(pixel[channel])) * k;
+                        pixel[channel] = (value.clamp(0.0, bound) + 0.5) as u8;
+                    }
+                }
+            }
+        });
+        measure!("glow blend with coverage", {
+            for row in &rows {
+                for column in &columns {
+                    let coverage = (0.5 - geometry.distance(*column, *row)).clamp(0.0, 1.0);
+                    let pixel = &mut pixels[((top * size.0 + left) * 4) as usize..][..4];
+                    let alpha = f32::from(pixel[3]) / 255.0;
+                    let bound = f32::from(pixel[3]);
+                    for channel in 0..3 {
+                        let value = f32::from(pixel[channel])
+                            + (color[channel] * alpha - f32::from(pixel[channel])) * k * coverage;
+                        pixel[channel] = (value.clamp(0.0, bound) + 0.5) as u8;
+                    }
+                }
+            }
+        });
     }
 
     #[test]

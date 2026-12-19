@@ -26,6 +26,10 @@ pub(crate) struct LyricWord {
 const MAX_BYTES: usize = 2_000_000;
 const MAX_LINES: usize = 3000;
 const MAX_EXPANDED_BYTES: usize = 8 * 1024 * 1024;
+// Charge each cloned LyricWord its struct size plus heap allocation slack so
+// marker-dense lines cannot materialize millions of tiny words within the
+// byte budget.
+const EXPANDED_WORD_OVERHEAD: usize = std::mem::size_of::<LyricWord>() + 16;
 
 impl LyricLine {
     pub fn text(&self) -> String {
@@ -366,8 +370,19 @@ pub(crate) fn parse_lrc(text: &str) -> Option<Lyrics> {
         // them into real word timing instead of leaking them into the text.
         let enhanced = enhanced_words(remainder.trim(), offset);
         let line_bytes = enhanced.as_ref().map_or_else(
-            || remainder.trim().len(),
-            |segments| segments.iter().map(|(text, _)| text.len()).sum(),
+            || {
+                remainder
+                    .trim()
+                    .len()
+                    .saturating_add(EXPANDED_WORD_OVERHEAD)
+            },
+            |segments| {
+                segments.iter().fold(0usize, |total, (text, _)| {
+                    total
+                        .saturating_add(text.len())
+                        .saturating_add(EXPANDED_WORD_OVERHEAD)
+                })
+            },
         );
         let additional_bytes = line_bytes.checked_mul(times.len())?;
         expanded_bytes = expanded_bytes.checked_add(additional_bytes)?;
@@ -971,6 +986,16 @@ mod tests {
     fn lrc_rejects_expanded_text_over_eight_mib() {
         // 3,000 clones of 2,797 bytes total 8,391,000 bytes, just over 8 MiB.
         let text = format!("{}{}", "[00:01.00]".repeat(3000), "x".repeat(2797));
+        assert!(parse_lrc(&text).is_none());
+    }
+
+    #[test]
+    fn lrc_rejects_word_bomb_expansion() {
+        // 20 copies of a line with 20k timed one-character words stays small
+        // on the wire but would allocate hundreds of thousands of LyricWords.
+        let body = "<00:00.01>x".repeat(20_000);
+        let text = format!("{}{body}", "[00:01.00]".repeat(20));
+        assert!(text.len() < super::MAX_BYTES);
         assert!(parse_lrc(&text).is_none());
     }
 

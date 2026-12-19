@@ -8,3 +8,17 @@
 - Do not repeat existing information; edit or remove before adding.
 - Prefer scripts and automation over long AI-dependent rules.
 - Run `.\scripts\check.ps1` before committing Rust changes; run the checks in `site/README.md` before committing site changes. CI runs both and validates workflow and release policies.
+
+## Agent skills
+
+### Issue tracker
+
+Issues are tracked on GitHub Issues. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default triage label vocabulary is used. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout: `GLOSSARY.md` at the repo root and `docs/adr/`. See `docs/agents/domain.md`.

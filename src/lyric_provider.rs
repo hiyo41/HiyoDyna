@@ -21,7 +21,10 @@ fn matches_recording(title: &str, artist: &str, other_title: &str, other_artist:
 }
 
 fn cache_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("HiyoDyna").join("lyrics"))
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| std::env::temp_dir().join("HiyoDyna"), PathBuf::from);
+    Some(base.join("lyrics"))
 }
 
 pub(crate) fn clear_cache() {
@@ -49,6 +52,9 @@ fn cache_path(key: &str) -> Option<PathBuf> {
 
 const MAX_RESPONSE_BYTES: usize = 2_000_000;
 const MAX_REDIRECTS: usize = 10;
+// The search request asks for 8 items; cap how many matched candidates a
+// hostile or bloated response can make the resolver download sequentially.
+const AMLL_MAX_MATCH_FETCHES: usize = 8;
 
 static PROVIDER_POISON_LOGGED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -103,21 +109,15 @@ pub(crate) struct SearchResult {
     lyrics: Option<Lyrics>,
 }
 
-#[cfg(test)]
-impl SearchResult {
-    pub(crate) fn fixture(title: &str, artist: &str) -> Self {
-        Self {
-            title: title.into(),
-            artist: artist.into(),
-            album: "Native renderer preview".into(),
-            duration: 200.0,
-            source: "LRCLIB".into(),
-            timing: "Lines".into(),
-            provider: Provider::Lrclib,
-            id: 1,
-            lyrics: None,
-        }
-    }
+/// One process-wide client so searches reuse pooled keep-alive connections
+/// instead of paying DNS/TCP/TLS setup on every click.
+static SHARED_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+
+fn shared_client() -> Result<&'static Client, String> {
+    SHARED_CLIENT
+        .get_or_init(client)
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 fn client() -> Result<Client, String> {
@@ -456,7 +456,7 @@ pub(crate) fn search(
     if title.len() > 500 || artist.len() > 500 {
         return Err("Search title or artist is too long".into());
     }
-    let client = client()?;
+    let client = shared_client()?;
     let mut results = Vec::new();
     let mut errors = Vec::new();
     let mut successes = 0;
@@ -594,7 +594,7 @@ fn require_sync(lyrics: Lyrics) -> Result<Lyrics, String> {
 /// Manual choices never overwrite the automatic match cache.
 pub(crate) fn fetch(result: &SearchResult, current: impl Fn() -> bool) -> Result<Lyrics, String> {
     check_current(&current)?;
-    fetch_with(&client()?, result, &current)
+    fetch_with(shared_client()?, result, &current)
 }
 
 #[cfg(test)]
@@ -711,7 +711,6 @@ pub(crate) fn resolve(
         length_prefix(album),
         duration.round()
     );
-    let http = std::cell::OnceCell::new();
     resolve_with(
         title,
         artist,
@@ -720,7 +719,7 @@ pub(crate) fn resolve(
         &current,
         cache_path(&key),
         |url, provider| {
-            let client = http.get_or_init(client).as_ref().map_err(Clone::clone)?;
+            let client = shared_client()?;
             request_optional(client, url, provider, &current)
         },
     )
@@ -740,6 +739,29 @@ fn read_cache_capped(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
+}
+
+/// One tracked provider request: failures and non-LRCLIB misses mark the
+/// lookup incomplete so an authoritative miss is never cached for them.
+fn tracked_get(
+    request: &mut impl FnMut(&str, Provider) -> Result<Option<Value>, String>,
+    complete: &std::cell::Cell<bool>,
+    url: &str,
+    provider: Provider,
+) -> Option<Value> {
+    match request(url, provider) {
+        Ok(data) => {
+            // Only LRCLIB's direct recording lookup defines HTTP 404 as a miss.
+            if data.is_none() && provider != Provider::Lrclib {
+                complete.set(false);
+            }
+            data
+        }
+        Err(_) => {
+            complete.set(false);
+            None
+        }
+    }
 }
 
 fn resolve_with(
@@ -778,19 +800,6 @@ fn resolve_with(
         }
     }
     let complete = std::cell::Cell::new(true);
-    let mut get = |url: &str, provider| match request(url, provider) {
-        Ok(data) => {
-            // Only LRCLIB's direct recording lookup defines HTTP 404 as a miss.
-            if data.is_none() && provider != Provider::Lrclib {
-                complete.set(false);
-            }
-            data
-        }
-        Err(_) => {
-            complete.set(false);
-            None
-        }
-    };
     let mut best = None;
     let search = url(
         "https://api.amll.dev/v1/lyrics/search",
@@ -800,7 +809,7 @@ fn resolve_with(
             ("pageSize", "8".into()),
         ],
     );
-    if let Some(data) = get(&search, Provider::Amll)
+    if let Some(data) = tracked_get(&mut request, &complete, &search, Provider::Amll)
         && data["status"].as_u64() == Some(200)
         && let Some(items) = data["data"]["items"].as_array()
     {
@@ -814,30 +823,41 @@ fn resolve_with(
         }) {
             complete.set(false);
         }
+        let normalized_title = normalize(title);
+        let normalized_artist = normalize(artist);
         let matches: Vec<_> = items
             .iter()
             .filter(|item| {
                 item["musicNames"].as_array().is_some_and(|names| {
                     names
                         .iter()
-                        .any(|n| normalize(n.as_str().unwrap_or_default()) == normalize(title))
+                        .any(|n| normalize(n.as_str().unwrap_or_default()) == normalized_title)
                 }) && item["artistNames"].as_array().is_some_and(|names| {
                     names
                         .iter()
-                        .any(|n| normalize(n.as_str().unwrap_or_default()) == normalize(artist))
+                        .any(|n| normalize(n.as_str().unwrap_or_default()) == normalized_artist)
                 })
             })
             .collect();
-        if matches.len() == 1 {
-            let item = matches[0];
+        if matches.len() > AMLL_MAX_MATCH_FETCHES {
+            complete.set(false);
+        }
+        // Try matches in provider order: when one cannot be downloaded or
+        // its timing runs past the track, fall through to the next match
+        // instead of skipping AMLL entirely.
+        for item in matches.iter().take(AMLL_MAX_MATCH_FETCHES) {
+            let mut fetched = false;
             if let Some(id) = item["id"].as_u64()
-                && let Some(data) = get(
+                && let Some(data) = tracked_get(
+                    &mut request,
+                    &complete,
                     &format!("https://api.amll.dev/v1/lyrics/get?id={id}"),
                     Provider::Amll,
                 )
                 && data["status"].as_u64() == Some(200)
                 && let Some(mut lyrics) = data["data"]["lyrics"].as_str().and_then(parse_ttml)
             {
+                fetched = true;
                 lyrics.source = "AMLL TTML DB".into();
                 lyrics.credits = data["data"]["authorUsernames"]
                     .as_array()
@@ -851,13 +871,18 @@ fn resolve_with(
                 if duration <= 0.0 || lyrics.lines.iter().all(|line| line.end <= duration + 3.0) {
                     choose_lyrics(&mut best, lyrics);
                 }
-            } else {
+            }
+            if !fetched {
                 complete.set(false);
+            }
+            if best.is_some() || !current() {
+                break;
             }
         }
     } else {
         complete.set(false);
     }
+    let mut lrclib_usable = false;
     if needs_fallback(best.as_ref()) {
         let mut pairs = vec![("track_name", title.into()), ("artist_name", artist.into())];
         if !album.is_empty() {
@@ -866,7 +891,12 @@ fn resolve_with(
         if (1.0..=3600.0).contains(&duration) {
             pairs.push(("duration", duration.round().to_string()));
         }
-        if let Some(data) = get(&url("https://lrclib.net/api/get", &pairs), Provider::Lrclib) {
+        if let Some(data) = tracked_get(
+            &mut request,
+            &complete,
+            &url("https://lrclib.net/api/get", &pairs),
+            Provider::Lrclib,
+        ) {
             if !data["trackName"].is_string()
                 || !data["artistName"].is_string()
                 || !data["duration"]
@@ -895,6 +925,7 @@ fn resolve_with(
                         complete.set(false);
                     }
                     result.source = "LRCLIB".into();
+                    lrclib_usable |= quality(&result).0 > 0;
                     choose_lyrics(&mut best, result);
                 } else if !(data.get("syncedLyrics").is_some_and(Value::is_null)
                     && data.get("plainLyrics").is_some_and(Value::is_null)
@@ -905,8 +936,67 @@ fn resolve_with(
             }
         }
     }
+    // The direct LRCLIB lookup returns a single recording; when it is
+    // unusable, search LRCLIB for the next candidates (best timing and
+    // closest duration first) before falling through to NetEase.
+    if needs_fallback(best.as_ref())
+        && !lrclib_usable
+        && let Some(data) = tracked_get(
+            &mut request,
+            &complete,
+            &search_url(Provider::Lrclib, title, artist),
+            Provider::Lrclib,
+        )
+    {
+        match search_results(Provider::Lrclib, &data) {
+            Ok(mut results) => {
+                if data
+                    .as_array()
+                    .is_some_and(|items| results.len() < items.len().min(100))
+                {
+                    complete.set(false);
+                }
+                let query_title = normalize(title);
+                let query_artist = normalize(artist);
+                results.retain(|result| {
+                    automatic_match_normalized(result, &query_title, &query_artist, duration)
+                });
+                results.sort_by(|a, b| {
+                    let timing = |result: &SearchResult| match result.timing.as_str() {
+                        "Words" => 3,
+                        "Lines" => 2,
+                        "Text" => 1,
+                        _ => 0,
+                    };
+                    let delta = |result: &SearchResult| {
+                        if duration > 0.0 && result.duration > 0.0 {
+                            (result.duration - duration).abs()
+                        } else {
+                            f64::INFINITY
+                        }
+                    };
+                    timing(b)
+                        .cmp(&timing(a))
+                        .then_with(|| delta(a).total_cmp(&delta(b)))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                for result in results.into_iter().take(3) {
+                    match fetch_using(&result, current, &mut request) {
+                        Ok(lyrics) => choose_lyrics(&mut best, lyrics),
+                        Err(_) => complete.set(false),
+                    }
+                    if !current() || !needs_fallback(best.as_ref()) {
+                        break;
+                    }
+                }
+            }
+            Err(_) => complete.set(false),
+        }
+    }
     if needs_fallback(best.as_ref()) {
-        if let Some(data) = get(
+        if let Some(data) = tracked_get(
+            &mut request,
+            &complete,
             &search_url(Provider::Netease, title, artist),
             Provider::Netease,
         ) && let Ok(mut results) = search_results(Provider::Netease, &data)
@@ -1231,7 +1321,14 @@ mod tests {
         let cache = ResolutionCache::new();
         assert!(
             cache
-                .resolve(&|| true, |_, provider| Ok(Some(no_match(provider))))
+                .resolve(&|| true, |url, provider| {
+                    // The LRCLIB search fallback is a real second endpoint;
+                    // answer it with an authoritative empty result list.
+                    if provider == Provider::Lrclib && url.contains("/api/search") {
+                        return Ok(Some(serde_json::json!([])));
+                    }
+                    Ok(Some(no_match(provider)))
+                })
                 .is_none()
         );
         assert_eq!(std::fs::read(&cache.0).unwrap(), b"null");
@@ -1301,6 +1398,81 @@ mod tests {
             })
             .unwrap();
         assert_eq!(cached.lines[1].text(), "Next line");
+    }
+
+    #[test]
+    fn automatic_resolution_tries_next_amll_match_when_the_first_download_fails() {
+        let cache = ResolutionCache::new();
+        let lyrics = cache
+            .resolve(&|| true, |url, provider| match provider {
+                Provider::Amll if url.contains("/lyrics/search") => {
+                    Ok(Some(serde_json::json!({"status": 200, "data": {"items": [
+                        {"id": 1, "musicNames": ["Title"], "artistNames": ["Artist"]},
+                        {"id": 2, "musicNames": ["Title"], "artistNames": ["Artist"]}
+                    ]}})))
+                }
+                Provider::Amll if url.contains("id=1") => Err("operation timed out".into()),
+                Provider::Amll => Ok(Some(serde_json::json!({"status": 200, "data": {
+                    "lyrics": "<tt><body><p begin=\"1s\" end=\"5s\"><span begin=\"1s\" end=\"2s\">Second </span><span begin=\"2s\" end=\"5s\">match</span></p></body></tt>",
+                    "authorUsernames": []
+                }}))),
+                _ => Ok(Some(no_match(provider))),
+            })
+            .expect("the second AMLL match should be used");
+        assert_eq!(lyrics.source, "AMLL TTML DB");
+        assert_eq!(lyrics.lines[0].text(), "Second match");
+        assert!(
+            cache.0.exists(),
+            "usable lyrics are cached despite the failed first download"
+        );
+    }
+
+    #[test]
+    fn automatic_resolution_tries_next_amll_match_when_the_first_runs_past_the_track() {
+        let cache = ResolutionCache::new();
+        let lyrics = cache
+            .resolve(&|| true, |url, provider| match provider {
+                Provider::Amll if url.contains("/lyrics/search") => {
+                    Ok(Some(serde_json::json!({"status": 200, "data": {"items": [
+                        {"id": 1, "musicNames": ["Title"], "artistNames": ["Artist"]},
+                        {"id": 2, "musicNames": ["Title"], "artistNames": ["Artist"]}
+                    ]}})))
+                }
+                Provider::Amll if url.contains("id=1") => Ok(Some(serde_json::json!({"status": 200, "data": {
+                    "lyrics": "<tt><body><p begin=\"1s\" end=\"500s\"><span begin=\"1s\" end=\"500s\">Wrong recording</span></p></body></tt>",
+                    "authorUsernames": []
+                }}))),
+                Provider::Amll => Ok(Some(serde_json::json!({"status": 200, "data": {
+                    "lyrics": "<tt><body><p begin=\"1s\" end=\"5s\"><span begin=\"1s\" end=\"5s\">Right recording</span></p></body></tt>",
+                    "authorUsernames": []
+                }}))),
+                _ => Ok(Some(no_match(provider))),
+            })
+            .expect("the in-duration AMLL match should be used");
+        assert_eq!(lyrics.lines[0].text(), "Right recording");
+    }
+
+    #[test]
+    fn automatic_resolution_searches_lrclib_when_the_direct_recording_is_unusable() {
+        let cache = ResolutionCache::new();
+        let lyrics = cache
+            .resolve(&|| true, |url, provider| match provider {
+                Provider::Amll => Ok(Some(no_match(provider))),
+                Provider::Lrclib if url.contains("/api/search") => Ok(Some(serde_json::json!([
+                    {"id": 11, "trackName": "Title", "artistName": "Artist", "albumName": "Album",
+                     "duration": 120.0, "syncedLyrics": null, "plainLyrics": "Plain only"},
+                    {"id": 12, "trackName": "Title", "artistName": "Artist", "albumName": "Album",
+                     "duration": 120.0, "syncedLyrics": "[00:01]From search\n[00:04]Second line"}
+                ]))),
+                // The direct lookup answers with the wrong duration, so it
+                // cannot be used and the search fallback must take over.
+                Provider::Lrclib => Ok(Some(serde_json::json!({"trackName": "Title", "artistName": "Artist", "duration": 999.0,
+                    "syncedLyrics": "[00:01]Wrong duration"}))),
+                _ => Ok(Some(no_match(provider))),
+            })
+            .expect("LRCLIB search should supply the lyrics");
+        assert_eq!(lyrics.source, "LRCLIB");
+        assert_eq!(lyrics.lines[0].text(), "From search");
     }
 
     #[test]

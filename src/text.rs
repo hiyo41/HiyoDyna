@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::mem::{MaybeUninit, size_of};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -311,6 +312,7 @@ pub(crate) struct TextLayer {
     compact_seconds: Option<Mask>,
     expanded_seconds: Option<Mask>,
     date: Option<Mask>,
+    label_fonts: HashMap<(i32, bool), HFONT>,
 }
 
 /// Restores the font selected before [`FontRestoreGuard::select`] when
@@ -357,14 +359,19 @@ impl TextLayer {
     /// SemiBold"); plain "Inter" exists only as the typographic family that
     /// `CreateFontW` never matches, so request the weight-matched family and
     /// verify the mapper actually honored it instead of silently substituting.
-    fn label_font(&self, px: f32, bold: bool) -> HFONT {
+    fn label_font(&mut self, px: f32, bold: bool) -> HFONT {
         let physical = px * self.scale * SUPERSAMPLE_SCALE;
+        let key = (physical.round().max(1.0) as i32, bold);
+        if let Some(font) = self.label_fonts.get(&key) {
+            return *font;
+        }
         let weight = if bold { 600 } else { 400 };
         let candidates: [&str; 2] = if bold {
             ["Inter SemiBold", "Inter"]
         } else {
             ["Inter Medium", "Inter"]
         };
+        let mut created = null_mut();
         for name in candidates {
             let font = create_font(physical, weight, &wide(name));
             if font.is_null() {
@@ -380,32 +387,39 @@ impl TextLayer {
                 let face = selected_face(self.dc);
                 SelectObject(self.dc, previous);
                 if face.to_ascii_lowercase().contains("inter") {
-                    return font;
+                    created = font;
+                    break;
                 }
                 DeleteObject(font);
             }
         }
         // Fall back to the system UI face so measurement and drawing stay
         // consistent even without the bundled fonts.
-        create_font(physical, weight, &wide("Segoe UI"))
+        let font = if created.is_null() {
+            create_font(physical, weight, &wide("Segoe UI"))
+        } else {
+            created
+        };
+        if !font.is_null() {
+            self.label_fonts.insert(key, font);
+        }
+        font
     }
 
-    pub(crate) fn label_advance(&self, text: &str, px: f32, bold: bool) -> f32 {
+    pub(crate) fn label_advance(&mut self, text: &str, px: f32, bold: bool) -> f32 {
         let font = self.label_font(px, bold);
         if font.is_null() {
             return 0.0;
         }
-        // SAFETY: dc is the owned scratch DC; font was just created by label_font and is deleted below
-        // after the restore.
+        // SAFETY: dc is the owned scratch DC; font comes from the label-font
+        // cache and stays alive until TextLayer::drop.
         unsafe {
             let previous = SelectObject(self.dc, font);
             if select_failed(previous) {
-                DeleteObject(font);
                 return 0.0;
             }
             let width = text_extent(self.dc, text).0 as f32 / (SUPERSAMPLE_SCALE * self.scale);
             SelectObject(self.dc, previous);
-            DeleteObject(font);
             width
         }
     }
@@ -414,13 +428,10 @@ impl TextLayer {
         if font.is_null() {
             return None;
         }
-        // SAFETY: same selection discipline as label_advance: owned DC, just-created font,
-        // restore-then-delete below.
+        // SAFETY: same selection discipline as label_advance: owned DC and a
+        // cached font that stays alive until TextLayer::drop.
         let previous = unsafe { SelectObject(self.dc, font) };
         if select_failed(previous) {
-            // SAFETY: font is the just-created GDI handle that failed to select
-            // into the owned DC; deleting it here retires it exactly once.
-            unsafe { DeleteObject(font) };
             return None;
         }
         // Panic backstop: if the raster block below unwinds, the guard
@@ -493,10 +504,10 @@ impl TextLayer {
         } else {
             None
         };
-        // SAFETY: previous/font are the pair selected at fn entry; restore happens before the delete.
+        // SAFETY: previous is whatever was selected at fn entry; the cached
+        // font is not deleted here.
         unsafe {
             SelectObject(self.dc, previous);
-            DeleteObject(font);
         }
         result
     }
@@ -564,6 +575,7 @@ impl TextLayer {
                 compact_seconds: None,
                 expanded_seconds: None,
                 date: None,
+                label_fonts: HashMap::new(),
             })
         }
     }
@@ -1046,6 +1058,9 @@ impl Drop for TextLayer {
             for font in self.fonts.all() {
                 DeleteObject(font);
             }
+            for font in self.label_fonts.values() {
+                DeleteObject(*font);
+            }
             SelectObject(self.dc, self.previous_bitmap);
             DeleteObject(self.bitmap);
             DeleteDC(self.dc);
@@ -1095,7 +1110,10 @@ fn install_fonts() -> Option<FontResources> {
         .join("HiyoDyna")
         .join("fonts");
     if let Err(error) = std::fs::create_dir_all(&directory) {
-        eprintln!("HiyoDyna could not create the bundled-fonts directory: {error}");
+        crate::debug_log::error!(
+            "text",
+            "could not create the bundled-fonts directory: {error}"
+        );
         return None;
     }
     let mut paths = Vec::with_capacity(EMBEDDED_FONTS.len());
@@ -1113,11 +1131,11 @@ fn install_fonts() -> Option<FontResources> {
             // instance never feeds a torn font to AddFontResourceExW.
             let temporary = directory.join(format!("{name}.tmp"));
             if let Err(error) = std::fs::write(&temporary, data) {
-                eprintln!("HiyoDyna could not write bundled font {name}: {error}");
+                crate::debug_log::error!("text", "could not write bundled font {name}: {error}");
                 continue;
             }
             if let Err(error) = std::fs::rename(&temporary, &path) {
-                eprintln!("HiyoDyna could not install bundled font {name}: {error}");
+                crate::debug_log::error!("text", "could not install bundled font {name}: {error}");
                 let _ = std::fs::remove_file(&temporary);
                 continue;
             }

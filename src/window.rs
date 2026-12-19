@@ -21,7 +21,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+    GetThreadDpiAwarenessContext, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LBUTTON, VK_RBUTTON,
@@ -83,7 +84,7 @@ struct HotkeyGuard {
 }
 impl HotkeyGuard {
     /// Registers `shortcut`. Returns `None` when the binding needs no new
-    /// OS registration (`Registration::Existing` — the live binding stays
+    /// OS registration (`Registration::Existing` â€” the live binding stays
     /// owned by `current`, and a guard created for it would unregister
     /// that binding on drop), is invalid, or registration fails.
     fn register(
@@ -125,16 +126,56 @@ impl Drop for InstanceGuard {
 }
 
 pub(crate) fn run() -> Result<(), String> {
+    crate::debug_log::init();
+    crate::debug_log::install_panic_hook();
+    let result = run_inner();
+    let stats = crate::debug_log::stats();
+    crate::debug_log::info!(
+        "app",
+        "session end log={} ok={} uptime_s={} lines={} bytes={} dropped={} rotations={} write_failures={}{}",
+        crate::debug_log::log_path().display(),
+        result.is_ok(),
+        crate::debug_log::uptime_secs(),
+        stats.lines,
+        stats.bytes,
+        stats.dropped,
+        stats.rotations,
+        stats.write_failures,
+        match &result {
+            Ok(()) => String::new(),
+            Err(error) => format!(" error={error}"),
+        },
+    );
+    crate::debug_log::flush();
+    result
+}
+
+fn run_inner() -> Result<(), String> {
+    crate::debug_log::info!(
+        "app",
+        "start pid={} version={} {}",
+        std::process::id(),
+        env!("CARGO_PKG_VERSION"),
+        crate::debug_log::config_summary(),
+    );
     // The Island's UI Automation provider is marshalled to clients, which
     // needs COM on this thread; the guard releases it when the loop exits.
     let _com = crate::accessibility::ComApartment::initialize();
     // SAFETY: All HWND/GDI handles remain owned by this thread until the loop exits.
     unsafe {
-        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
-            eprintln!(
+        // An embedded manifest (the GPUI runtime linked for the Settings
+        // window ships one) may already declare PerMonitorV2; setting the
+        // process awareness again is then denied instead of being a problem.
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0
+            && AreDpiAwarenessContextsEqual(
+                GetThreadDpiAwarenessContext(),
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            ) == 0
+        {
+            crate::report::trouble(&format!(
                 "HiyoDyna could not set per-monitor DPI awareness: {}",
                 last_error("SetProcessDpiAwarenessContext")
-            );
+            ));
         }
         let mutex_name = wide("Local\\HiyoDynaInstance");
         let instance_mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
@@ -195,6 +236,11 @@ pub(crate) fn run() -> Result<(), String> {
         }
 
         let (result, media_shutdown) = run_loop(hwnd);
+        // The Settings and Find lyrics windows run their own GPUI message
+        // loops on worker threads; stop them before the Island window they
+        // report to is destroyed.
+        crate::preferences::shutdown();
+        crate::lyric_search::shutdown();
         if IsWindow(hwnd) != 0 {
             DestroyWindow(hwnd);
         }
@@ -205,16 +251,19 @@ pub(crate) fn run() -> Result<(), String> {
             media_shutdown.join();
         }
         let exit_action = result?;
+        Settings::flush_pending_save();
         drop(_instance_guard);
         if exit_action == ExitAction::Restart {
             match std::env::current_exe() {
                 Ok(executable) => {
                     if let Err(error) = std::process::Command::new(executable).spawn() {
-                        eprintln!("HiyoDyna restart: {error}");
+                        crate::report::trouble(&format!("HiyoDyna restart: {error}"));
                     }
                 }
                 Err(error) => {
-                    eprintln!("HiyoDyna restart: could not locate the running exe: {error}");
+                    crate::report::trouble(&format!(
+                        "HiyoDyna restart: could not locate the running exe: {error}"
+                    ));
                 }
             }
         }
@@ -227,7 +276,7 @@ pub(crate) fn run() -> Result<(), String> {
 /// message; start-up calls before the message loop keep using `?`.
 fn tolerate<T>(context: &str, action: impl FnOnce() -> Result<T, String>) -> Option<T> {
     action()
-        .inspect_err(|error| eprintln!("HiyoDyna {context}: {error}"))
+        .inspect_err(|error| crate::report::trouble(&format!("HiyoDyna {context}: {error}")))
         .ok()
 }
 
@@ -273,10 +322,10 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
     surface.hotkey = HotkeyGuard::register(hwnd, settings.shortcut, None);
     surface.shortcut_available = surface.hotkey.is_some();
     if !surface.shortcut_available {
-        eprintln!(
+        crate::report::trouble(&format!(
             "HiyoDyna: {} is unavailable; use Settings or the tray menu to restore interaction",
             settings.shortcut.label()
-        );
+        ));
         crate::native_ui::notice(
             hwnd,
             crate::i18n::tr("Global shortcut"),
@@ -338,7 +387,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
     let mut pending_wheel_over_lyrics = false;
     let mut pending_wheel_since = Instant::now();
     let mut animation_timer = AnimationTimer::new(hwnd);
-    animation_timer.set_unlimited(settings.unlimited_fps)?;
+    animation_timer.set_frame_rate(settings.frame_rate)?;
     let trace_frames = std::env::var_os("HIYODYNA_TRACE_FRAMES").is_some();
     let mut trace_first_frame = None;
     let mut trace_last_frame = None;
@@ -352,7 +401,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
     let mut tray = match Tray::create(hwnd, settings.accent) {
         Ok(tray) => Some(tray),
         Err(error) => {
-            eprintln!("HiyoDyna tray unavailable: {error}");
+            crate::report::trouble(&format!("HiyoDyna tray unavailable: {error}"));
             None
         }
     };
@@ -387,6 +436,51 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
             )
         {
             continue;
+        }
+
+        // Debug log: every discrete input the Island receives at DEBUG;
+        // mouse motion is TRACE-only (hover polling covers it implicitly
+        // via frame logs at lower levels).
+        match message.message {
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP
+            | WM_MBUTTONDOWN | WM_MBUTTONUP => {
+                let (x, y) = mouse_position(message.lParam);
+                crate::debug_log::debug!(
+                    "input",
+                    "mouse msg={:#06x} x={x:.0} y={y:.0} island={}",
+                    message.message,
+                    message.hwnd == hwnd
+                );
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                crate::debug_log::debug!(
+                    "input",
+                    "wheel msg={:#06x} delta={} island={}",
+                    message.message,
+                    (message.wParam >> 16) as u16 as i16,
+                    message.hwnd == hwnd
+                );
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                crate::debug_log::debug!(
+                    "input",
+                    "keydown vk={:#06x} island={}",
+                    message.wParam,
+                    message.hwnd == hwnd
+                );
+            }
+            WM_HOTKEY => {
+                crate::debug_log::debug!("input", "hotkey id={}", message.wParam);
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = mouse_position(message.lParam);
+                crate::debug_log::trace!(
+                    "input",
+                    "mousemove x={x:.0} y={y:.0} island={}",
+                    message.hwnd == hwnd
+                );
+            }
+            _ => {}
         }
 
         match message.message {
@@ -547,29 +641,6 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                                 } else {
                                     crate::animation::EXPANDED
                                 };
-                            } else if surface.player.music
-                                && crate::player::Player::compact_lyrics_rect(
-                                    left,
-                                    animation.current.width,
-                                )
-                                .contains(x, y)
-                            {
-                                tolerate("compact lyrics", || {
-                                    apply_tray_command(
-                                        hwnd,
-                                        TrayCommand::CompactLyrics(!settings.compact_lyrics),
-                                        &mut settings,
-                                        &mut animation,
-                                        &mut animation_timer,
-                                        surface,
-                                        tray.as_mut(),
-                                        scale,
-                                        &mut position,
-                                        &clock,
-                                        &mut exit_action,
-                                    )
-                                });
-                                crate::preferences::update(&settings, surface.shortcut_available);
                             } else if Rect::new(
                                 left + animation.current.width - 52.0,
                                 10.0,
@@ -589,7 +660,11 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                                 .player
                                 .search_hit(x, y, left, animation.current.width)
                             {
-                                crate::lyric_search::show(hwnd, &surface.player.snapshot);
+                                crate::lyric_search::show(
+                                    hwnd,
+                                    &surface.player.snapshot,
+                                    settings.accent_bgra(),
+                                );
                             } else if surface.player.music {
                                 surface.player.click(x, y, left, animation.current.width);
                                 surface.player.finish_seek();
@@ -741,27 +816,6 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     };
                     last_frame = Instant::now();
                     animation_timer.ensure_started();
-                } else if surface.player.music
-                    && crate::player::Player::compact_lyrics_rect(left, animation.current.width)
-                        .contains(x, y)
-                {
-                    tolerate("compact lyrics", || {
-                        apply_tray_command(
-                            hwnd,
-                            TrayCommand::CompactLyrics(!settings.compact_lyrics),
-                            &mut settings,
-                            &mut animation,
-                            &mut animation_timer,
-                            surface,
-                            tray.as_mut(),
-                            scale,
-                            &mut position,
-                            &clock,
-                            &mut exit_action,
-                        )
-                    });
-                    crate::preferences::update(&settings, surface.shortcut_available);
-                    animation_timer.ensure_started();
                 } else if animation.current.progress() > 0.9
                     && Rect::new(left + animation.current.width - 52.0, 10.0, 36.0, 34.0)
                         .contains(x, y)
@@ -786,7 +840,11 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                         .player
                         .search_hit(x, y, left, animation.current.width)
                 {
-                    crate::lyric_search::show(hwnd, &surface.player.snapshot);
+                    crate::lyric_search::show(
+                        hwnd,
+                        &surface.player.snapshot,
+                        settings.accent_bgra(),
+                    );
                 } else if surface.player.music {
                     surface.player.click(x, y, left, animation.current.width);
                     if surface.player.dragging {
@@ -951,7 +1009,12 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                     // A Settings/Find lyrics scroll has the floor for its short
                     // motion. Advance the island state but defer drawing so the
                     // two surfaces do not compete for the same frame budget.
-                    let present_start = if crate::native_ui::scroll_animating() && moving {
+                    let dialog_visible =
+                        crate::preferences::is_visible() || crate::lyric_search::is_visible();
+                    let present_start = if (moving || dialog_visible)
+                        && (crate::native_ui::scroll_animating()
+                            || crate::lyric_search::is_animating())
+                    {
                         draw_start
                     } else {
                         surface.draw(animation.current, scale, &settings, &clock, animation.hover);
@@ -971,8 +1034,36 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                         trace_total_present_ms +=
                             Instant::now().duration_since(present_start).as_secs_f64() * 1000.0;
                     }
-                    if presented && !animation_timer.unlimited_fps() {
+                    // DwmFlush blocks this UI thread until the next present;
+                    // while a dialog is up the dialog owns the frame budget,
+                    // so do not park its paints behind the Island vsync wait.
+                    // Unlimited FPS keeps its 1 ms timer for low latency,
+                    // but presenting still phase-locks to the panel: a
+                    // layered window cannot be composited faster than the
+                    // refresh anyway, and free-running presents land at a
+                    // drifting phase that reads as judder.
+                    if presented && !dialog_visible {
                         crate::display::wait_for_vblank();
+                    }
+                    // Per-frame tracing is TRACE-only: at DEBUG (the debug
+                    // build default) formatting, scrubbing and flushing one
+                    // line per frame on this thread measurably janks the
+                    // animation it is meant to observe. The aggregated
+                    // summary below keeps the timings available by default
+                    // whenever HIYODYNA_TRACE_FRAMES is set.
+                    if crate::debug_log::enabled(crate::debug_log::Level::Trace, "render.frame") {
+                        crate::debug_log::trace!(
+                            "render.frame",
+                            "frame dt={:.2}ms draw={:.2}ms present_flush={:.2}ms moving={moving} presented={presented} shape={:.0}x{:.0} progress={:.2} dialog={dialog_visible} scroll_anim={} lyric_anim={}",
+                            elapsed * 1000.0,
+                            present_start.duration_since(draw_start).as_secs_f64() * 1000.0,
+                            Instant::now().duration_since(present_start).as_secs_f64() * 1000.0,
+                            animation.current.width,
+                            animation.current.height,
+                            animation.current.progress(),
+                            crate::native_ui::scroll_animating(),
+                            crate::lyric_search::is_animating(),
+                        );
                     }
                     if !surface.needs_animation(moving, animation.current.progress() > 0.9) {
                         animation_timer.stop();
@@ -981,11 +1072,12 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                                 .zip(trace_last_frame)
                                 .map(|(first, last)| last.saturating_duration_since(first))
                                 .unwrap_or_default();
-                            eprintln!(
-                                "animation refresh={}Hz interval={}ms unlimited={} elapsed_fps={:.1} wall_fps={} frames={} avg_dt_ms={:.2} max_dt_ms={:.2} avg_draw_ms={:.2} max_draw_ms={:.2} avg_present_ms={:.2} max_present_ms={:.2} frame_span_ms={:.2}",
+                            crate::debug_log::info!(
+                                "render.frame",
+                                "animation refresh={}Hz interval={}ms frame_rate={} elapsed_fps={:.1} wall_fps={} frames={} avg_dt_ms={:.2} max_dt_ms={:.2} avg_draw_ms={:.2} max_draw_ms={:.2} avg_present_ms={:.2} max_present_ms={:.2} frame_span_ms={:.2}",
                                 animation_timer.refresh_hz(),
                                 animation_timer.interval_millis(),
-                                animation_timer.unlimited_fps(),
+                                animation_timer.frame_rate().as_str(),
                                 1000.0 / (trace_elapsed_ms / f64::from(trace_frame_count)),
                                 format_frames_per_second(trace_frame_count, wall_duration),
                                 trace_frame_count,
@@ -1046,16 +1138,24 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                         || animation.current.height >= 400.0_f32.min(animation.target.height));
                 if wheel_ready {
                     let down = pending_wheel > 0;
+                    let was_music = surface.player.music;
                     surface.player.wheel_at(crate::player::WheelInput {
                         down,
                         control: pending_wheel_control,
                         over_lyrics: pending_wheel_over_lyrics,
                     });
-                    // Drain one notch per frame instead of teleporting the
-                    // browse target by every accumulated notch at once: the
-                    // eased lyric scroll then cascades continuously instead
-                    // of rubber-banding after a burst.
-                    if down {
+                    if surface.player.music != was_music {
+                        // A page switch ends this wheel burst: draining the
+                        // remaining buffered notches one per frame would
+                        // flip the spring target back and forth (the jitter
+                        // seen on fast wheel reversals). Lyric browsing
+                        // continues on the next live wheel notch.
+                        pending_wheel = 0;
+                    } else if down {
+                        // Drain one notch per frame instead of teleporting the
+                        // browse target by every accumulated notch at once: the
+                        // eased lyric scroll then cascades continuously instead
+                        // of rubber-banding after a burst.
                         pending_wheel -= 1;
                     } else {
                         pending_wheel += 1;
@@ -1263,7 +1363,10 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                 // SAFETY: hwnd is the live island window; the SetTimer result is checked and logged by the
                 // caller expression.
                 if unsafe { SetTimer(hwnd, TIMER_ID_MEDIA, 100, None) } == 0 {
-                    eprintln!("HiyoDyna media poll re-arm: {}", last_error("SetTimer"));
+                    crate::report::trouble(&format!(
+                        "HiyoDyna media poll re-arm: {}",
+                        last_error("SetTimer")
+                    ));
                 }
                 if !surface.fullscreen.hidden
                     && (needs_frame || resized || page_changed || (collapsed && source_changed))
@@ -1298,7 +1401,7 @@ fn run_loop_inner(hwnd: HWND, surface_slot: &mut Option<Surface>) -> Result<Exit
                 match surface.resize(canvas_size(new_scale), new_scale) {
                     Ok(()) => scale = new_scale,
                     Err(error) => {
-                        eprintln!("HiyoDyna surface resize: {error}");
+                        crate::report::trouble(&format!("HiyoDyna surface resize: {error}"));
                     }
                 }
                 surface.music_height = player_shape(hwnd, scale).height;
@@ -1879,10 +1982,15 @@ impl Surface {
         // DESIGN.md: reduced motion removes the automatic spring, overshoot,
         // and halo. The shadow lift and rim brightening ride on hover too, so
         // zeroing it here keeps the resting look under reduced motion.
+        //
+        // Hover is quantized for the background cache: the spring sweeps it
+        // every frame, and each distinct value would re-rasterize the whole
+        // island. Steps this small are invisible but let most frames reuse
+        // the previous background.
         let hover = if crate::animation::reduced_motion() {
             0.0
         } else {
-            hover
+            (hover.clamp(0.0, 1.0) * 16.0).round() / 16.0
         };
         let goal = if self.passthrough { 0.16 } else { 1.0 };
         let elapsed = now
@@ -1955,9 +2063,13 @@ impl Surface {
             hover,
             accent,
         };
+        let phase = crate::native_ui::trace_start();
         if self.background_params != Some(params) {
             render_frame_with_margin(&mut self.background, self.size, params);
             self.background_params = Some(params);
+            crate::native_ui::trace_ui("island", "background", phase);
+        } else {
+            crate::native_ui::trace_ui("island", "background-cached", phase);
         }
         pixels.copy_from_slice(&self.background);
         self.cover_glow
@@ -1971,7 +2083,8 @@ impl Surface {
                 .draw_with_compact_mix(pixels, self.size, params, compact_mix);
         }
         self.text.update(clock, settings.clock);
-        let music_mix = self.page_fade.advance(self.player.music, Instant::now());
+        let music_mix = self.page_fade.advance(self.player.music, now);
+        let phase = crate::native_ui::trace_start();
         if compact_mix < 1.0 {
             self.text.draw_with_opacity(
                 pixels,
@@ -1995,6 +2108,7 @@ impl Surface {
                 (1.0 - compact_mix) * (1.0 - music_mix * state.expanded_content_alpha()),
             );
         }
+        crate::native_ui::trace_ui("island", "clock-text", phase);
         let mut canvas = Canvas::new(pixels, self.size, &mut self.painter);
         let left = (self.size.0 as f32 / scale - state.width) * 0.5;
         canvas.clip = Rect::new(
@@ -2042,6 +2156,7 @@ impl Surface {
             );
         }
         canvas.opacity = state.expanded_content_alpha();
+        let phase = crate::native_ui::trace_start();
         if music_mix > 0.0 {
             canvas.opacity *= music_mix;
             self.player.draw(
@@ -2054,6 +2169,7 @@ impl Surface {
             );
             canvas.opacity = state.expanded_content_alpha();
         }
+        crate::native_ui::trace_ui("island", "player", phase);
         if music_mix < 1.0 && canvas.opacity > 0.0 {
             canvas.opacity *= 1.0 - music_mix;
             canvas.gear(
@@ -2081,14 +2197,6 @@ impl Surface {
                 }
                 nodes
             };
-            if let Some(toggle) = nodes.iter_mut().find(|node| node.id == 24) {
-                toggle.name = crate::i18n::tr(if settings.compact_lyrics {
-                    "Hide compact lyrics"
-                } else {
-                    "Show compact lyrics"
-                })
-                .into();
-            }
             nodes.retain(|n| n.id != 20 && n.id != 21);
             let mut pages = crate::player::page_nodes(left, state.width, state.height);
             if let [clock_page, music_page] = pages.as_mut_slice() {
@@ -2104,7 +2212,7 @@ impl Surface {
                         crate::i18n::tr("Open music player").to_owned()
                     } else {
                         format!(
-                            "{} — {}",
+                            "{} â€” {}",
                             crate::i18n::tr("Open clock"),
                             crate::text::clock_hint(clock, settings.clock)
                         )
@@ -2124,7 +2232,7 @@ impl Surface {
             access.update(
                 if self.player.music && state.progress() > 0.9 {
                     crate::i18n::format_copy(
-                        "HiyoDyna: {title} — {artist}",
+                        "HiyoDyna: {title} â€” {artist}",
                         &[
                             ("title", &self.player.snapshot.title),
                             ("artist", &self.player.snapshot.artist),
@@ -2172,7 +2280,10 @@ impl Surface {
         // SAFETY: `old_dc` still owns the old bitmap, restored before teardown.
         unsafe {
             if SelectObject(old_dc, old_previous_bitmap).is_null() {
-                eprintln!("HiyoDyna could not restore the previous bitmap while resizing");
+                crate::debug_log::error!(
+                    "window",
+                    "could not restore the previous bitmap while resizing"
+                );
             }
             DeleteObject(old_bitmap);
             DeleteDC(old_dc);
@@ -2554,7 +2665,10 @@ fn open_quick_menu(
         // SAFETY: timer id belongs to this window on its UI thread; SetTimer/KillTimer on an absent
         // timer is harmless.
         if unsafe { SetTimer(hwnd, TIMER_ID_MENU_WATCH, MENU_WATCH_MILLISECONDS, None) } == 0 {
-            eprintln!("HiyoDyna menu watch: {}", last_error("SetTimer menu watch"));
+            crate::report::trouble(&format!(
+                "HiyoDyna menu watch: {}",
+                last_error("SetTimer menu watch")
+            ));
         }
     }
 }
@@ -2862,7 +2976,7 @@ struct AnimationTimer {
     refresh_hz: u32,
     interval_millis: u32,
     period_active: bool,
-    unlimited_fps: bool,
+    frame_rate: crate::settings::FrameRate,
 }
 
 #[derive(Clone, Copy)]
@@ -2882,7 +2996,7 @@ impl AnimationTimer {
                 crate::display::FALLBACK_REFRESH_HZ,
             ),
             period_active: false,
-            unlimited_fps: false,
+            frame_rate: crate::settings::FrameRate::Display,
         }
     }
 
@@ -2902,15 +3016,15 @@ impl AnimationTimer {
         self.interval_millis
     }
 
-    fn unlimited_fps(&self) -> bool {
-        self.unlimited_fps
+    fn frame_rate(&self) -> crate::settings::FrameRate {
+        self.frame_rate
     }
 
-    fn set_unlimited(&mut self, unlimited: bool) -> Result<(), String> {
-        if self.unlimited_fps == unlimited {
+    fn set_frame_rate(&mut self, rate: crate::settings::FrameRate) -> Result<(), String> {
+        if self.frame_rate == rate {
             return Ok(());
         }
-        self.unlimited_fps = unlimited;
+        self.frame_rate = rate;
         if self.is_active() {
             self.stop();
             self.start()?;
@@ -2926,11 +3040,7 @@ impl AnimationTimer {
         // Re-query on every start so a display mode change cannot leave the
         // animation locked to a previous panel rate.
         self.refresh_hz = crate::display::refresh_hz(self.hwnd);
-        self.interval_millis = if self.unlimited_fps {
-            1
-        } else {
-            crate::display::timer_interval_millis(self.refresh_hz)
-        };
+        self.interval_millis = frame_interval_millis(self.frame_rate, self.refresh_hz);
         // A tick racing with the previous stop can leave the flags set; a new
         // animation must be able to post its first frame.
         ANIMATION_FRAME_PENDING.store(false, Ordering::Release);
@@ -2962,7 +3072,9 @@ impl AnimationTimer {
             ACTIVE_ANIMATION_TIMER_GENERATION.store(0, Ordering::Release);
         }
 
-        eprintln!("HiyoDyna high-resolution timer unavailable; using WM_TIMER fallback");
+        crate::report::trouble(
+            "HiyoDyna high-resolution timer unavailable; using WM_TIMER fallback",
+        );
         // SAFETY: hwnd was stored at AnimationTimer construction; the generation value doubles as the
         // timer id.
         if unsafe { SetTimer(self.hwnd, self.generation, self.interval_millis, None) } == 0 {
@@ -2978,7 +3090,7 @@ impl AnimationTimer {
     /// the next event retries instead of tearing the overlay down.
     fn ensure_started(&mut self) {
         if let Err(error) = self.start() {
-            eprintln!("HiyoDyna animation timer unavailable: {error}");
+            crate::report::trouble(&format!("HiyoDyna animation timer unavailable: {error}"));
         }
     }
 
@@ -3015,6 +3127,22 @@ impl AnimationTimer {
 impl Drop for AnimationTimer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Timer interval for a frame-rate choice. The timer never runs slower than
+/// the panel, a cap below the refresh slows it down, and anything at or above
+/// the refresh keeps the refresh-derived cadence (presentation waits for
+/// vblank either way).
+fn frame_interval_millis(rate: crate::settings::FrameRate, refresh_hz: u32) -> u32 {
+    use crate::settings::FrameRate;
+    let display = crate::display::timer_interval_millis(refresh_hz);
+    match rate {
+        FrameRate::Display => display,
+        FrameRate::Unlimited => 1,
+        FrameRate::Fixed(fps) => (1000 / fps.clamp(FrameRate::MIN_FPS, FrameRate::MAX_FPS))
+            .max(1)
+            .max(display),
     }
 }
 
@@ -3096,7 +3224,7 @@ fn apply_quick_action(
             surface.player.resume_lyrics();
         }
         crate::quick_menu::Action::SearchLyrics => {
-            crate::lyric_search::show(hwnd, &surface.player.snapshot);
+            crate::lyric_search::show(hwnd, &surface.player.snapshot, settings.accent_bgra());
         }
         crate::quick_menu::Action::TogglePassthrough => {
             surface.set_passthrough(hwnd, !surface.passthrough)?;
@@ -3142,10 +3270,8 @@ fn apply_tray_command(
     clock: &ClockSnapshot,
     exit_action: &mut ExitAction,
 ) -> Result<(), String> {
+    crate::debug_log::log("command", &format!("tray/settings command={command:?}"));
     match command {
-        TrayCommand::Settings => {
-            return crate::preferences::show(hwnd, settings, surface.shortcut_available);
-        }
         TrayCommand::Dock(dock) => settings.dock = dock,
         TrayCommand::TogglePassthrough => {
             surface.set_passthrough(hwnd, !surface.passthrough)?;
@@ -3194,10 +3320,10 @@ fn apply_tray_command(
         TrayCommand::Clock(format) => settings.clock = format,
         TrayCommand::Accent(accent) => settings.accent = accent,
         TrayCommand::ShowSeconds(enabled) => settings.show_seconds = enabled,
-        TrayCommand::UnlimitedFps(enabled) => settings.unlimited_fps = enabled,
+        TrayCommand::FrameRate(rate) => settings.frame_rate = rate,
         TrayCommand::ToggleAutostart => {
             if let Err(error) = crate::autostart::toggle() {
-                eprintln!("HiyoDyna autostart: {error}");
+                crate::report::trouble(&format!("HiyoDyna autostart: {error}"));
             }
             return Ok(());
         }
@@ -3218,22 +3344,6 @@ fn apply_tray_command(
                     .arg(directory)
                     .spawn();
             }
-            return Ok(());
-        }
-        TrayCommand::About => {
-            let settings_path = crate::settings::config_path()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "unavailable".to_string());
-            let tag = update::applied_tag().unwrap_or_else(|| "local".to_string());
-            show_about(
-                hwnd,
-                &format!(
-                    "HiyoDyna {}\n\nUpdate: {} ({tag})\nSettings: {settings_path}\nUpdate log: {}",
-                    env!("CARGO_PKG_VERSION"),
-                    settings.update.label(),
-                    update::log_path()
-                ),
-            );
             return Ok(());
         }
         TrayCommand::Reset => {
@@ -3288,8 +3398,8 @@ fn apply_tray_command(
         crate::lyric_search::refresh_accent(settings.accent_bgra());
         crate::native_ui::refresh_accent(settings.accent_bgra());
     }
-    tolerate("unlimited fps switch", || {
-        animation_timer.set_unlimited(settings.unlimited_fps)
+    tolerate("frame rate switch", || {
+        animation_timer.set_frame_rate(settings.frame_rate)
     });
     animation.set_tuning(settings.tuning());
     if animation.target.height <= crate::animation::COMPACT.height + 1.0 {
@@ -3322,9 +3432,8 @@ fn apply_tray_command(
     }
     surface.draw(animation.current, scale, settings, clock, animation.hover);
     surface.present(hwnd, *position)?;
-    settings
-        .save()
-        .map_err(|error| format!("could not save settings: {error}"))?;
+    // Disk sync stays off the UI thread; flush_pending_save runs on exit.
+    settings.save_debounced();
     Ok(())
 }
 
@@ -4314,7 +4423,7 @@ mod tests {
             surface.player.worker = crate::media::MediaWorker::test_worker();
             surface.player.snapshot.lyrics = crate::lyrics::parse_lrc(&format!(
                 "[00:00]{}",
-                "Ngàn vì sao ở trên cao lấp lánh đang ngắm nhìn đôi ta bên nhau đêm nay ".repeat(3)
+                "NgÃ n vÃ¬ sao á»Ÿ trÃªn cao láº¥p lÃ¡nh Ä‘ang ngáº¯m nhÃ¬n Ä‘Ã´i ta bÃªn nhau Ä‘Ãªm nay ".repeat(3)
             ))
             .map(std::sync::Arc::new);
             surface.player.select_page(true);
@@ -4505,28 +4614,29 @@ mod tests {
         let lines = crate::lyrics::parse_lrc("[00:00]Hello\n[00:04]A very long lyric line that stays fully visible inside its compact capsule without losing the final words").unwrap();
         let reference =
             crate::lyrics::parse_lrc("[00:00]But now I know a perfect way to let you go").unwrap();
-        let live_line = crate::lyrics::parse_lrc("[00:00]Muốn sáng tạo").unwrap();
+        let live_line = crate::lyrics::parse_lrc("[00:00]Muá»‘n sÃ¡ng táº¡o").unwrap();
         let upcoming = crate::lyrics::parse_lrc("[00:10]The music starts here").unwrap();
         let live_cover = std::env::var_os("HIYODYNA_COVER_FILE")
             .map(|path| std::sync::Arc::new(image::open(path).unwrap().into_rgba8()));
-        let vietnamese =
-            crate::lyrics::parse_lrc("[00:00]Ngàn vì sao ở trên cao lấp lánh đang ngắm nhìn")
-                .unwrap();
+        let vietnamese = crate::lyrics::parse_lrc(
+            "[00:00]NgÃ n vÃ¬ sao á»Ÿ trÃªn cao láº¥p lÃ¡nh Ä‘ang ngáº¯m nhÃ¬n",
+        )
+        .unwrap();
         let long_words = LyricLine {
             start: 0.0,
             end: 10.0,
             word_sync: true,
             words: [
-                "Ngàn ",
-                "vì sao ",
-                "ở trên ",
+                "NgÃ n ",
+                "vÃ¬ sao ",
+                "á»Ÿ trÃªn ",
                 "cao ",
-                "lấp lánh ",
-                "đang ",
-                "ngắm nhìn ",
-                "đôi ta ",
-                "bên nhau ",
-                "đêm nay",
+                "láº¥p lÃ¡nh ",
+                "Ä‘ang ",
+                "ngáº¯m nhÃ¬n ",
+                "Ä‘Ã´i ta ",
+                "bÃªn nhau ",
+                "Ä‘Ãªm nay",
             ]
             .iter()
             .enumerate()
@@ -4630,7 +4740,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let old_language = crate::i18n::language();
         let clock = ClockSnapshot::now();
-        let lyrics = std::sync::Arc::new(crate::lyrics::parse_ttml("<tt><p begin='1s' end='4s'><span begin='1s' end='2s'>Ngàn vì sao </span><span begin='2s' end='4s'>ở trên cao</span></p><p begin='12s' end='17s'><span begin='12s' end='14s'>Chờ em quay đi, </span><span begin='14s' end='17s'>quay về bên anh</span></p></tt>").unwrap());
+        let lyrics = std::sync::Arc::new(crate::lyrics::parse_ttml("<tt><p begin='1s' end='4s'><span begin='1s' end='2s'>NgÃ n vÃ¬ sao </span><span begin='2s' end='4s'>á»Ÿ trÃªn cao</span></p><p begin='12s' end='17s'><span begin='12s' end='14s'>Chá» em quay Ä‘i, </span><span begin='14s' end='17s'>quay vá» bÃªn anh</span></p></tt>").unwrap());
         for language in [
             crate::i18n::Language::English,
             crate::i18n::Language::Vietnamese,
@@ -4679,7 +4789,7 @@ mod tests {
                     surface.player.snapshot = crate::media::MediaSnapshot {
                         source: source.into(),
                         key: "polish-fixture".into(),
-                        title: "Ngủ Quên".into(),
+                        title: "Ngá»§ QuÃªn".into(),
                         artist: "Wren Evans".into(),
                         can_toggle: true,
                         can_seek: true,
@@ -4835,7 +4945,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Checks Reset conflict feedback using isolated settings and native hotkey registrations"]
+    #[ignore = "Checks Reset conflict rollback using isolated settings and native hotkey registrations"]
     fn native_reset_shortcut_conflict_preserves_binding_and_explains_failure() {
         use super::*;
         let isolated = std::env::var_os("HIYODYNA_NATIVE_TEST_APPDATA")
@@ -4875,10 +4985,6 @@ mod tests {
             impl Drop for Cleanup {
                 fn drop(&mut self) {
                     unsafe {
-                        let popup = FindWindowW(wide("HiyoDynaPreferences").as_ptr(), null());
-                        if !popup.is_null() {
-                            DestroyWindow(popup);
-                        }
                         DestroyWindow(self.1);
                         DestroyWindow(self.0);
                     }
@@ -4908,7 +5014,6 @@ mod tests {
             surface.player.worker = crate::media::MediaWorker::test_worker();
             surface.hotkey = Some(previous);
             surface.shortcut_available = true;
-            crate::preferences::show(owner, &settings, true).unwrap();
             let mut animation = Animation::new_with_tuning(settings.tuning());
             let mut animation_timer = AnimationTimer::new(owner);
             let mut position = POINT::default();
@@ -4932,20 +5037,6 @@ mod tests {
             assert!(
                 HotkeyGuard::register(first, shortcut, None).is_none(),
                 "Reset must retain the previous effective binding after conflict"
-            );
-            let popup = FindWindowW(wide("HiyoDynaPreferences").as_ptr(), null());
-            let feedback = FindWindowExW(
-                popup,
-                null_mut(),
-                wide("STATIC").as_ptr(),
-                wide(crate::i18n::tr(
-                    "This shortcut is unavailable. Your previous shortcut is unchanged.",
-                ))
-                .as_ptr(),
-            );
-            assert!(
-                !feedback.is_null(),
-                "Reset must disclose the shortcut conflict in Settings"
             );
         }
     }
@@ -5126,7 +5217,7 @@ mod tests {
                             window_scale(hwnd),
                             root.CurrentName().unwrap().display()
                         );
-                        crate::preferences::tests::save_window(
+                        crate::test_support::save_window(
                             hwnd,
                             &dir.join("island-settle-diagnostic.png"),
                         );
@@ -5137,7 +5228,7 @@ mod tests {
                     );
                     std::thread::park_timeout(std::time::Duration::from_millis(50));
                 }
-                crate::preferences::tests::save_window(hwnd, &dir.join("island-native.png"));
+                crate::test_support::save_window(hwnd, &dir.join("island-native.png"));
                 let mut lyric_point = POINT {
                     x: (canvas_size(window_scale(hwnd)).0 as f32 * 0.5) as i32,
                     y: (player_shape(hwnd, window_scale(hwnd)).height * 0.75 * window_scale(hwnd))
@@ -5425,7 +5516,7 @@ mod tests {
                     0,
                     "modeless settings must stay visible"
                 );
-                crate::preferences::tests::save_window(hwnd, &dir.join("island-click-through.png"));
+                crate::test_support::save_window(hwnd, &dir.join("island-click-through.png"));
                 PostMessageW(hwnd, WM_HOTKEY, HOTKEY_PASSTHROUGH as usize, 0);
                 let started = Instant::now();
                 while GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT != 0 {
@@ -5826,15 +5917,26 @@ mod tests {
     }
 
     #[test]
-    fn unlimited_fps_can_be_toggled_while_idle() {
+    fn frame_rate_choice_maps_to_timer_intervals() {
+        use crate::settings::FrameRate;
+        assert_eq!(super::frame_interval_millis(FrameRate::Display, 60), 16);
+        assert_eq!(super::frame_interval_millis(FrameRate::Unlimited, 60), 1);
+        assert_eq!(super::frame_interval_millis(FrameRate::Fixed(30), 60), 33);
+        assert_eq!(super::frame_interval_millis(FrameRate::Fixed(120), 60), 16);
+        assert_eq!(super::frame_interval_millis(FrameRate::Fixed(120), 144), 8);
+        // Out-of-range caps are clamped, never a zero-length interval.
+        assert_eq!(super::frame_interval_millis(FrameRate::Fixed(0), 60), 1000);
+        assert_eq!(
+            super::frame_interval_millis(FrameRate::Fixed(10_000), 60),
+            16
+        );
         let mut timer = super::AnimationTimer::new(std::ptr::null_mut());
-        assert!(!timer.unlimited_fps());
-        timer.set_unlimited(true).unwrap();
-        assert!(timer.unlimited_fps());
-        timer.set_unlimited(true).unwrap();
-        assert!(timer.unlimited_fps());
-        timer.set_unlimited(false).unwrap();
-        assert!(!timer.unlimited_fps());
+        assert_eq!(timer.frame_rate(), FrameRate::Display);
+        timer.set_frame_rate(FrameRate::Unlimited).unwrap();
+        assert_eq!(timer.frame_rate(), FrameRate::Unlimited);
+        timer.set_frame_rate(FrameRate::Unlimited).unwrap();
+        timer.set_frame_rate(FrameRate::Fixed(120)).unwrap();
+        assert_eq!(timer.frame_rate(), FrameRate::Fixed(120));
     }
 
     #[test]

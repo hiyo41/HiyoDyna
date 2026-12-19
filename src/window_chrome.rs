@@ -4,6 +4,9 @@
 pub(crate) struct ChromeOptions {
     pub resizable: bool,
     pub minimize: bool,
+    /// Header-strip color the caption buttons sit on; their square face
+    /// base is painted in it so no tray shows around the round pills.
+    pub background: [u8; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +72,7 @@ mod native {
         GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::*;
-    use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
+    use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -80,6 +83,7 @@ mod native {
     /// Window property marking a window that already has chrome installed.
     const CHROME_INSTALLED_PROP: &str = "HiyoDynaChromeInstalled";
     const SET_ACCENT: u32 = WM_APP + 46;
+    const SET_BACKGROUND: u32 = WM_APP + 47;
     // Undocumented messages UxTheme sends to paint the native caption/frame.
     const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
     const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
@@ -88,12 +92,14 @@ mod native {
     struct Motion {
         restore: Option<RECT>,
         expanded: bool,
+        resizing: bool,
     }
 
     struct Chrome {
         resizable: bool,
         minimize: bool,
         accent: Cell<[u8; 3]>,
+        background: Cell<[u8; 3]>,
         painter: RefCell<Painter>,
         motion: RefCell<Motion>,
         return_focus: HWND,
@@ -121,6 +127,7 @@ mod native {
         let ChromeOptions {
             resizable,
             minimize,
+            background,
         } = options;
         // SAFETY: hwnd is the caller's live utility window; the Chrome box's ownership passes to the
         // subclass refdata and is reclaimed in WM_NCDESTROY. Every failure after the subclass lands
@@ -136,6 +143,7 @@ mod native {
                 resizable,
                 minimize,
                 accent: Cell::new(settings.accent_bgra()),
+                background: Cell::new(background),
                 painter: RefCell::new(Painter::new(scale)?),
                 motion: RefCell::new(Motion::default()),
                 return_focus: windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus(),
@@ -373,33 +381,15 @@ mod native {
                     );
                 }
             }
-            let mut window = RECT::default();
-            if GetWindowRect(hwnd, &mut window) != 0 {
-                // An expanded window fills the work area; clipping it with a
-                // rounded region would cut the screen corners, so it goes without.
-                if expanded(hwnd) {
-                    SetWindowRgn(hwnd, null_mut(), 1);
-                } else {
-                    let region = CreateRoundRectRgn(
-                        0,
-                        0,
-                        window.right - window.left + 1,
-                        window.bottom - window.top + 1,
-                        (2.0 * crate::island_surface::radius(
-                            window.right as f32 / scale - window.left as f32 / scale,
-                            window.bottom as f32 / scale - window.top as f32 / scale,
-                        ) * scale)
-                            .round() as i32,
-                        (2.0 * crate::animation::EXPANDED.radius * scale).round() as i32,
-                    );
-                    // A null region must not reach SetWindowRgn: it would
-                    // clear the previous rounding instead of keeping it.
-                    if !region.is_null() && SetWindowRgn(hwnd, region, 1) == 0 {
-                        DeleteObject(region);
-                    }
-                }
+            // Utility windows have square corners: clear any window region
+            // (an expanded window filling the work area needs none either).
+            SetWindowRgn(hwnd, null_mut(), 1);
+            // Refresh (synchronous UpdateWindow per title button) is skipped
+            // mid-drag: arranging the buttons is enough while the modal
+            // sizing loop owns the frame. WM_EXITSIZEMOVE refreshes for real.
+            if !chrome.motion.borrow().resizing {
+                refresh(hwnd);
             }
-            refresh(hwnd);
         }
     }
 
@@ -448,6 +438,12 @@ mod native {
                 SET_ACCENT => {
                     let color = (wparam as u32).to_le_bytes();
                     chrome.accent.set([color[0], color[1], color[2]]);
+                    refresh(hwnd);
+                    0
+                }
+                SET_BACKGROUND => {
+                    let color = (wparam as u32).to_le_bytes();
+                    chrome.background.set([color[0], color[1], color[2]]);
                     refresh(hwnd);
                     0
                 }
@@ -540,10 +536,25 @@ mod native {
                             &mut c,
                             "",
                             ButtonStyle {
-                                focused: item.itemState & ODS_FOCUS != 0,
+                                // No focus decoration on chrome buttons:
+                                // the shared style's accent pill (and a
+                                // stroke ring alike) read as a glitch oval
+                                // or rectangle frame around the round
+                                // button. Hover/press states still show.
+                                focused: false,
                                 pressed: item.itemState & ODS_SELECTED != 0,
                                 hovered,
                                 accent: chrome.accent.get(),
+                                // Base matches the host header strip so no
+                                // square tray shows; the pill steps one
+                                // tone up from a SURFACE strip (BG hosts
+                                // keep the stepped SURFACE pill).
+                                background: chrome.background.get(),
+                                fill: if chrome.background.get() == crate::theme::SURFACE {
+                                    crate::theme::SURFACE_RAISED
+                                } else {
+                                    crate::theme::SURFACE
+                                },
                                 ..Default::default()
                             },
                         );
@@ -551,7 +562,7 @@ mod native {
                         let r = Rect::new(center.0 - 4.0, center.1 - 4.0, 8.0, 8.0);
                         match item.CtlID as i32 {
                             MINIMIZE => {
-                                c.rect(Rect::new(r.x, center.1 + 3.0, 8.0, 1.0), 0.0, WHITE, 1.0)
+                                c.rect(Rect::new(r.x, center.1 - 0.5, 8.0, 1.0), 0.0, WHITE, 1.0)
                             }
                             MAXIMIZE => {
                                 if expanded(hwnd) {
@@ -583,6 +594,15 @@ mod native {
                     }
                     native_ui::blit(item.hDC, &pixels, size);
                     1
+                }
+                WM_ENTERSIZEMOVE => {
+                    chrome.motion.borrow_mut().resizing = true;
+                    0
+                }
+                WM_EXITSIZEMOVE => {
+                    chrome.motion.borrow_mut().resizing = false;
+                    arrange(hwnd, chrome);
+                    0
                 }
                 WM_SIZE => {
                     arrange(hwnd, chrome);
@@ -725,32 +745,22 @@ mod native {
                 }
                 return;
             }
+            crate::debug_log::log(
+                "window",
+                &format!("chrome toggle expanded={}", chrome.motion.borrow().expanded),
+            );
             refresh(hwnd);
-        }
-    }
-
-    /// Expands a resizable utility window unless it is already expanded.
-    /// Used when a window should open expanded by default.
-    /// # Safety
-    /// `hwnd` must be a chrome-installed live window.
-    pub(crate) unsafe fn maximize(hwnd: HWND) {
-        // SAFETY: goes through the real SC_MAXIMIZE command path on this live window.
-        unsafe {
-            if !expanded(hwnd) {
-                SendMessageW(hwnd, WM_COMMAND, MAXIMIZE as usize, 0);
-            }
         }
     }
 }
 
 #[cfg(windows)]
-pub(crate) use native::{
-    CLOSE, MAXIMIZE, MINIMIZE, install, is_button, maximize, refresh, set_accent,
-};
+pub(crate) use native::{install, is_button, refresh, set_accent};
 
 #[cfg(all(windows, test))]
 pub(crate) use native::{
-    SUBCLASS, arm_button_failure_for_test, chrome_ptr_for_test, frame_proc, toggle_for_test,
+    CLOSE, MAXIMIZE, MINIMIZE, SUBCLASS, arm_button_failure_for_test, chrome_ptr_for_test,
+    frame_proc, toggle_for_test,
 };
 
 #[cfg(test)]
@@ -791,6 +801,7 @@ mod tests {
                 crate::window_chrome::ChromeOptions {
                     resizable: true,
                     minimize: true,
+                    background: crate::theme::BG,
                 },
             )
             .unwrap();
@@ -856,6 +867,7 @@ mod tests {
                 crate::window_chrome::ChromeOptions {
                     resizable: true,
                     minimize: true,
+                    background: crate::theme::BG,
                 },
             )
             .unwrap();
@@ -943,6 +955,7 @@ mod tests {
                 crate::window_chrome::ChromeOptions {
                     resizable: true,
                     minimize: false,
+                    background: crate::theme::BG,
                 },
             )
             .unwrap();
@@ -1160,6 +1173,7 @@ mod tests {
                 crate::window_chrome::ChromeOptions {
                     resizable: true,
                     minimize: true,
+                    background: crate::theme::BG,
                 },
             )
             .unwrap();
@@ -1193,6 +1207,7 @@ mod tests {
                 crate::window_chrome::ChromeOptions {
                     resizable: true,
                     minimize: true,
+                    background: crate::theme::BG,
                 },
             )
             .unwrap();
@@ -1233,7 +1248,8 @@ mod tests {
                     window,
                     crate::window_chrome::ChromeOptions {
                         resizable: true,
-                        minimize: true
+                        minimize: true,
+                        background: crate::theme::BG,
                     }
                 )
                 .is_err(),
@@ -1258,6 +1274,7 @@ mod tests {
                 crate::window_chrome::ChromeOptions {
                     resizable: true,
                     minimize: true,
+                    background: crate::theme::BG,
                 },
             )
             .unwrap();
@@ -1266,7 +1283,8 @@ mod tests {
                     window,
                     crate::window_chrome::ChromeOptions {
                         resizable: true,
-                        minimize: true
+                        minimize: true,
+                        background: crate::theme::BG,
                     }
                 )
                 .is_err(),

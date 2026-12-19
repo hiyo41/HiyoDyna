@@ -1,15 +1,24 @@
-use crate::canvas::{Canvas, DIM, MUTED, Rect, WHITE};
+#[cfg(test)]
+use crate::canvas::MUTED;
+use crate::canvas::{Canvas, DIM, Rect, WHITE};
 
 pub(crate) use crate::theme::{BG as BACKGROUND, SURFACE};
 
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
+#[cfg(test)]
 use windows_sys::Win32::Foundation::{HWND, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{HBITMAP, HDC, HGDIOBJ};
+use windows_sys::Win32::Graphics::Gdi::HDC;
+#[cfg(test)]
+use windows_sys::Win32::Graphics::Gdi::{HBITMAP, HGDIOBJ};
 
 /// A persistent, top-down BGRA DIB selected into its own memory DC.
 /// The DC/bitmap handles belong to the creating UI thread; the surface
 /// is `!Send` so it cannot migrate to a thread that would invalidate them.
+#[cfg(test)]
 pub(crate) struct WindowSurface {
     dc: HDC,
     bitmap: HBITMAP,
@@ -22,6 +31,7 @@ pub(crate) struct WindowSurface {
     pub(crate) presents: usize,
 }
 
+#[cfg(test)]
 impl WindowSurface {
     pub(crate) fn new() -> Option<Self> {
         // SAFETY: a null DC selects a screen-compatible DC; the result is null-checked immediately below.
@@ -150,6 +160,7 @@ impl WindowSurface {
     }
 }
 
+#[cfg(test)]
 impl Drop for WindowSurface {
     fn drop(&mut self) {
         use windows_sys::Win32::Graphics::Gdi::*;
@@ -167,6 +178,7 @@ impl Drop for WindowSurface {
     }
 }
 
+#[cfg(test)]
 struct FrameWakeup {
     hwnd: HWND,
     message: u32,
@@ -174,6 +186,7 @@ struct FrameWakeup {
     pending: AtomicBool,
 }
 
+#[cfg(test)]
 enum FrameSource {
     Multimedia(u32),
     Window(usize),
@@ -182,14 +195,17 @@ enum FrameSource {
 /// Drives frame wakeups for one window from its UI thread. The scroll
 /// counter it maintains is thread-local, so the pump is `!Send`: moving
 /// it would decrement the wrong thread's counter.
+#[cfg(test)]
 pub(crate) struct FramePump {
     wakeup: Box<FrameWakeup>,
     source: Option<FrameSource>,
     last_draw: Option<Instant>,
+    min_interval: Duration,
     scrolling: bool,
     _not_send: std::marker::PhantomData<*mut ()>,
 }
 
+#[cfg(test)]
 unsafe extern "system" fn frame_callback(_: u32, _: u32, user: usize, _: usize, _: usize) {
     // TIME_KILL_SYNCHRONOUS keeps this allocation alive until callbacks finish.
     // SAFETY: user is the Box<FrameWakeup> from FramePump::start; it lives until stop()'s
@@ -211,6 +227,7 @@ unsafe extern "system" fn frame_callback(_: u32, _: u32, user: usize, _: usize, 
     }
 }
 
+#[cfg(test)]
 impl FramePump {
     pub(crate) fn new(message: u32) -> Self {
         Self {
@@ -222,6 +239,8 @@ impl FramePump {
             }),
             source: None,
             last_draw: None,
+            // Matches the 60 Hz fallback until start() learns the real rate.
+            min_interval: Duration::from_millis(15),
             scrolling: false,
             _not_send: std::marker::PhantomData,
         }
@@ -256,12 +275,18 @@ impl FramePump {
         }
         self.wakeup.hwnd = hwnd;
         self.wakeup.generation = NEXT.fetch_add(1, Ordering::Relaxed).max(1);
+        // Pace to the panel the window is actually on (same derivation the
+        // Island timer uses) instead of a fixed 16 ms cadence that quantizes
+        // judder on 120/144/240 Hz displays. The multimedia timer may tick
+        // slightly early; should_draw drops wakeups inside one interval.
+        let interval = crate::display::timer_interval_millis(crate::display::refresh_hz(hwnd));
+        self.min_interval = Duration::from_millis(u64::from(interval).saturating_sub(1).max(1));
         // SAFETY: timeBeginPeriod is paired with timeEndPeriod on every failure path below
         // (period_active flag).
         unsafe {
             if timeBeginPeriod(1) == 0 {
                 let timer = timeSetEvent(
-                    16,
+                    interval,
                     1,
                     Some(frame_callback),
                     (&*self.wakeup as *const FrameWakeup) as usize,
@@ -273,7 +298,9 @@ impl FramePump {
                 }
                 timeEndPeriod(1);
             }
-            let timer = SetTimer(hwnd, self.wakeup.generation, 16, None);
+            // SetTimer clamps intervals below 10 ms to 10 ms; the clamp only
+            // matters on the no-multimedia-timer fallback path.
+            let timer = SetTimer(hwnd, self.wakeup.generation, interval.max(10), None);
             if timer != 0 {
                 self.source = Some(FrameSource::Window(timer));
             } else {
@@ -313,12 +340,12 @@ impl FramePump {
 
     pub(crate) fn should_draw(&mut self, now: Instant) -> bool {
         self.wakeup.pending.store(false, Ordering::Release);
-        // The 16 ms timer can post a catch-up message while a frame is still
+        // The timer can post a catch-up message while a frame is still
         // painting. Keep one display interval between frames instead of letting
         // that catch-up double the scroll work.
         if self
             .last_draw
-            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_millis(14))
+            .is_some_and(|last| now.saturating_duration_since(last) < self.min_interval)
         {
             return false;
         }
@@ -327,6 +354,7 @@ impl FramePump {
     }
 }
 
+#[cfg(test)]
 impl Drop for FramePump {
     fn drop(&mut self) {
         // SAFETY: stop() is idempotent and only touches fields owned by this FramePump.
@@ -334,11 +362,6 @@ impl Drop for FramePump {
             self.stop();
         }
     }
-}
-
-fn trace_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("HIYODYNA_TRACE_UI").is_some())
 }
 
 fn trace_epoch() -> Instant {
@@ -357,14 +380,24 @@ pub(crate) fn scroll_animating() -> bool {
 }
 
 pub(crate) fn trace_start() -> Option<Instant> {
-    trace_enabled().then(Instant::now)
+    // Always timed: the debug log consumes the measurements when paint
+    // tracing is enabled. One Instant::now per paint phase is negligible
+    // next to the paint itself.
+    Some(Instant::now())
 }
 
 pub(crate) fn trace_ui(window: &str, phase: &str, started: Option<Instant>) {
-    if let Some(started) = started {
-        eprintln!(
-            "HIYODYNA_TRACE_UI {window} {phase}={:.3}ms t={:.3}ms",
-            started.elapsed().as_secs_f64() * 1000.0,
+    // Paint-phase lines fire once per phase per paint; at DEBUG they taxed
+    // every Settings/Find-lyrics paint in debug builds. TRACE-only, like
+    // the per-frame line, keeps the default builds paint-quiet.
+    if let Some(started) = started
+        && crate::debug_log::enabled(crate::debug_log::Level::Trace, "render.paint")
+    {
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        crate::debug_log::trace!(
+            "render.paint",
+            "paint window={window} phase={phase} ms={:.3} t={:.3}ms",
+            elapsed_ms,
             trace_epoch().elapsed().as_secs_f64() * 1000.0
         );
     }
@@ -373,13 +406,24 @@ pub(crate) fn trace_ui(window: &str, phase: &str, started: Option<Instant>) {
 /// Bounded, elapsed-time scrolling. Input changes the target; the frame timer
 /// advances the viewport, so bursts of wheel messages share the same repaint.
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg(test)]
 pub(crate) struct SmoothScroll {
     offset: f32,
     target: f32,
     start: f32,
     started: Option<std::time::Instant>,
+    last_tick: Option<std::time::Instant>,
 }
 
+/// Hard cap on scroll velocity (logical px/s). The ease-out curve alone
+/// jumps a large fraction of a burst's distance on the first frame (over
+/// 160px for a 600px burst), so any one-frame lag between the background
+/// and its child controls reads as a large tear. Bounding the step makes
+/// the worst-case one-frame skew a few dozen pixels instead.
+#[cfg(test)]
+const MAX_SCROLL_SPEED: f32 = 3000.0;
+
+#[cfg(test)]
 impl SmoothScroll {
     pub(crate) fn offset(&self) -> f32 {
         self.offset
@@ -398,6 +442,7 @@ impl SmoothScroll {
         self.target = offset;
         self.start = offset;
         self.started = None;
+        self.last_tick = None;
     }
 
     pub(crate) fn clamp(&mut self, max: f32) {
@@ -425,6 +470,21 @@ impl SmoothScroll {
         if target == self.target {
             return;
         }
+        if let Some(started) = self.started {
+            // Retarget without restarting the ease: solve a new start point
+            // so the current curve still passes through the current offset
+            // at the current progress. The original 160 ms deadline is kept,
+            // so a burst of notches lands on time instead of postponing the
+            // finish (and rubber-banding velocity) on every notch.
+            let progress =
+                (now.saturating_duration_since(started).as_secs_f32() / 0.160).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - progress).powi(3);
+            if eased < 0.999 {
+                self.start = (self.offset - target * eased) / (1.0 - eased);
+                self.target = target;
+                return;
+            }
+        }
         self.start = self.offset;
         self.target = target;
         self.started = (self.start != self.target).then_some(now);
@@ -434,13 +494,29 @@ impl SmoothScroll {
         let Some(started) = self.started else {
             return false;
         };
+        let dt = now
+            .saturating_duration_since(self.last_tick.unwrap_or(started))
+            .as_secs_f32();
+        self.last_tick = Some(now);
+        let max_step = MAX_SCROLL_SPEED * dt;
         let old = self.offset;
         let progress = (now.saturating_duration_since(started).as_secs_f32() / 0.160).min(1.0);
-        if crate::animation::reduced_motion() || progress >= 1.0 {
+        if crate::animation::reduced_motion() {
             self.jump(self.target);
+        } else if progress >= 1.0 {
+            // The ease deadline passed but the velocity cap may still be
+            // catching up: keep moving at the cap until arrival instead of
+            // teleporting the remainder in one frame.
+            let remaining = self.target - self.offset;
+            if remaining.abs() <= max_step {
+                self.jump(self.target);
+            } else {
+                self.offset += remaining.signum() * max_step;
+            }
         } else {
             let eased = 1.0 - (1.0 - progress).powi(3);
-            self.offset = self.start + (self.target - self.start) * eased;
+            let desired = self.start + (self.target - self.start) * eased;
+            self.offset = old + (desired - old).clamp(-max_step, max_step);
         }
         self.offset != old
     }
@@ -485,17 +561,18 @@ pub(crate) unsafe fn style_window(hwnd: windows_sys::Win32::Foundation::HWND) {
             (&dark as *const i32).cast(),
             4,
         );
-        let corner = 2_u32;
-        // DWMWA_WINDOW_CORNER_PREFERENCE / DWMWCP_ROUND on supported Windows.
+        let corner = 1_u32;
+        // DWMWA_WINDOW_CORNER_PREFERENCE / DWMWCP_DONTROUND: utility windows stay square.
         let corner_result = DwmSetWindowAttribute(hwnd, 33, (&corner as *const u32).cast(), 4);
         if trace_start().is_some() && (dark_result < 0 || corner_result < 0) {
-            eprintln!("HIYODYNA_TRACE_UI DWM dark={dark_result:#x} corner={corner_result:#x}");
+            crate::debug_log::warning!("ui", "DWM dark={dark_result:#x} corner={corner_result:#x}");
         }
     }
 }
 
 /// Apply group opacity after composing overlapping rounded fills.
 /// The first shape bounds the group; an empty group paints nothing.
+#[cfg(test)]
 fn composite_rects(c: &mut Canvas<'_>, shapes: &[(Rect, f32, [u8; 3])]) {
     if shapes.is_empty() || c.opacity <= 0.0 {
         return;
@@ -551,6 +628,7 @@ fn composite_rects(c: &mut Canvas<'_>, shapes: &[(Rect, f32, [u8; 3])]) {
 }
 
 /// Rounded card with a one-logical-pixel inset border (normally radius 14).
+#[cfg(test)]
 pub(crate) fn card(c: &mut Canvas<'_>, rect: Rect, radius: f32, fill: [u8; 3], border: [u8; 3]) {
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return;
@@ -602,6 +680,7 @@ pub(crate) fn section_header(
     c.clip = old_clip;
 }
 
+#[cfg(test)]
 pub(crate) fn chip(c: &mut Canvas<'_>, rect: Rect, label: &str, tint: [u8; 3], text_scale: f32) {
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return;
@@ -621,47 +700,8 @@ pub(crate) fn chip(c: &mut Canvas<'_>, rect: Rect, label: &str, tint: [u8; 3], t
     c.clip = old_clip;
 }
 
-/// A 36x20 logical-pixel track, centered in the supplied control rectangle.
-pub(crate) fn switch(c: &mut Canvas<'_>, rect: Rect, on: bool, accent: [u8; 3]) {
-    if rect.w <= 0.0 || rect.h <= 0.0 {
-        return;
-    }
-    let old_clip = c.clip;
-    c.clip = old_clip.intersect(rect);
-    let track = Rect::new(
-        rect.x + (rect.w - 36.0) * 0.5,
-        rect.y + (rect.h - 20.0) * 0.5,
-        36.0,
-        20.0,
-    );
-    composite_rects(
-        c,
-        &[
-            (
-                track,
-                10.0,
-                if on {
-                    accent
-                } else {
-                    crate::theme::BORDER_STRONG
-                },
-            ),
-            (
-                Rect::new(
-                    track.x + if on { 19.0 } else { 3.0 },
-                    track.y + 3.0,
-                    14.0,
-                    14.0,
-                ),
-                7.0,
-                crate::theme::TEXT,
-            ),
-        ],
-    );
-    c.clip = old_clip;
-}
-
 /// An inset 1.5-pixel rounded stroke (normally radius 10), preserving its interior.
+#[cfg(test)]
 pub(crate) fn focus_ring(c: &mut Canvas<'_>, rect: Rect, radius: f32, accent: [u8; 3]) {
     if rect.w <= 0.0 || rect.h <= 0.0 || c.opacity <= 0.0 {
         return;
@@ -709,6 +749,9 @@ pub(crate) struct ButtonStyle {
     pub text_scale: f32,
     pub accent: [u8; 3],
     pub background: [u8; 3],
+    /// Idle pill fill (one step above `background` when the caller wants
+    /// the face to read as a raised button on a matching strip).
+    pub fill: [u8; 3],
     pub selected: bool,
     pub focused: bool,
     pub pressed: bool,
@@ -723,6 +766,7 @@ impl Default for ButtonStyle {
             text_scale: 1.0,
             accent: WHITE,
             background: BACKGROUND,
+            fill: SURFACE,
             selected: false,
             focused: false,
             pressed: false,
@@ -746,7 +790,7 @@ pub(crate) fn button(c: &mut Canvas<'_>, label: &str, style: ButtonStyle) {
         if style.selected && style.enabled {
             WHITE
         } else {
-            SURFACE
+            style.fill
         },
         1.0,
     );
@@ -807,51 +851,45 @@ pub(crate) fn button(c: &mut Canvas<'_>, label: &str, style: ButtonStyle) {
     }
 }
 
-/// Wrap without reducing the text size; used by native accessible status controls.
-pub(crate) fn wrapped_text(c: &mut Canvas<'_>, text: &str, rect: Rect, size: f32, color: [u8; 3]) {
-    let mut y = rect.y;
-    let height = size * 1.65;
-    for paragraph in text.split('\n') {
-        let mut line = String::new();
-        for word in paragraph.split_whitespace() {
-            let candidate = if line.is_empty() {
-                word.to_owned()
-            } else {
-                format!("{line} {word}")
-            };
-            if !line.is_empty() && c.painter.width(&candidate, size, false) > rect.w {
-                c.ellipsis(
-                    &line,
-                    Rect::new(rect.x, y, rect.w, height),
-                    size,
-                    false,
-                    color,
-                );
-                y += height;
-                line.clear();
-            }
-            if y + height > rect.y + rect.h {
-                return;
-            }
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(word);
-        }
-        if y + height > rect.y + rect.h {
-            return;
-        }
-        if !line.is_empty() {
-            c.ellipsis(
-                &line,
-                Rect::new(rect.x, y, rect.w, height),
-                size,
-                false,
-                color,
-            );
-        }
-        y += height;
+/// A 36x20 logical-pixel track, centered in the supplied control rectangle.
+#[cfg(test)]
+pub(crate) fn switch(c: &mut Canvas<'_>, rect: Rect, on: bool, accent: [u8; 3]) {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return;
     }
+    let old_clip = c.clip;
+    c.clip = old_clip.intersect(rect);
+    let track = Rect::new(
+        rect.x + (rect.w - 36.0) * 0.5,
+        rect.y + (rect.h - 20.0) * 0.5,
+        36.0,
+        20.0,
+    );
+    composite_rects(
+        c,
+        &[
+            (
+                track,
+                10.0,
+                if on {
+                    accent
+                } else {
+                    crate::theme::BORDER_STRONG
+                },
+            ),
+            (
+                Rect::new(
+                    track.x + if on { 19.0 } else { 3.0 },
+                    track.y + 3.0,
+                    14.0,
+                    14.0,
+                ),
+                7.0,
+                crate::theme::TEXT,
+            ),
+        ],
+    );
+    c.clip = old_clip;
 }
 
 /// # Safety
@@ -927,7 +965,8 @@ pub(crate) unsafe extern "system" fn hover_proc(
     }
 }
 
-/// Two-line native list row. The LISTBOX retains navigation and accessibility.
+/// Two-line row drawn into the caller's surface by the search dialog.
+#[cfg(test)]
 pub(crate) fn result_row(
     c: &mut Canvas<'_>,
     title: &str,
@@ -1420,7 +1459,10 @@ mod notices {
             }) == 0
                 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS
             {
-                eprintln!("{title}: could not register the notice window class");
+                crate::debug_log::error!(
+                    "ui",
+                    "{title}: could not register the notice window class"
+                );
                 return;
             }
             let hwnd = CreateWindowExW(
@@ -1438,7 +1480,7 @@ mod notices {
                 null(),
             );
             if hwnd.is_null() {
-                eprintln!("{title}: {message}");
+                crate::debug_log::error!("ui", "{title}: {message}");
                 return;
             }
             let scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
@@ -1465,6 +1507,7 @@ mod notices {
                 crate::window_chrome::ChromeOptions {
                     resizable: false,
                     minimize: false,
+                    background: crate::theme::BG,
                 },
             )
             .is_err()
@@ -1784,8 +1827,8 @@ mod tests {
     fn card_applies_opacity_once_over_transparent_and_translucent_pixels() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             for (background, expected) in [
-                ([0, 0, 0, 0], [11, 12, 14, 128]),
-                ([20, 40, 60, 100], [21, 32, 44, 178]),
+                ([0, 0, 0, 0], [14, 13, 12, 128]),
+                ([20, 40, 60, 100], [24, 33, 42, 178]),
             ] {
                 let (pixels, size) = raster(scale, |c| {
                     for pixel in c.pixels.as_chunks_mut::<4>().0 {
@@ -1808,9 +1851,9 @@ mod tests {
                 assert_eq!(
                     pixel_at(&pixels, size, scale, 60.0, 12.0),
                     [
-                        21 + background[0] / 2,
-                        23 + background[1] / 2,
-                        27 + background[2] / 2,
+                        27 + background[0] / 2,
+                        26 + background[1] / 2,
+                        24 + background[2] / 2,
                         expected[3]
                     ]
                 );
@@ -1840,7 +1883,7 @@ mod tests {
                         expected_knob,
                         "knob at {scale}x, on {on}, background {background:?}"
                     );
-                    let track = if on { [123, 100, 85] } else { [30, 33, 38] };
+                    let track = if on { [123, 100, 85] } else { [38, 36, 33] };
                     assert_eq!(
                         pixel_at(&pixels, size, scale, 30.0, 14.0),
                         [
@@ -1866,11 +1909,11 @@ mod tests {
             assert_ink_inside(&pixels, size, scale, rect);
             assert_eq!(
                 pixel_at(&pixels, size, scale, 60.0, 40.0),
-                &[22, 24, 28, 255]
+                &[27, 25, 23, 255]
             );
             assert_eq!(
                 pixel_at(&pixels, size, scale, 60.0, 12.0),
-                &[42, 46, 54, 255]
+                &[54, 51, 47, 255]
             );
             assert_eq!(pixel_at(&pixels, size, scale, 12.0, 12.0), &[0; 4]);
         }
@@ -1913,7 +1956,7 @@ mod tests {
                 chip(
                     c,
                     Rect::new(12.0, 12.0, 28.0, 28.0),
-                    "…",
+                    "â€¦",
                     crate::theme::ICE,
                     1.0,
                 )
@@ -1948,7 +1991,7 @@ mod tests {
                 pixel_at(&on, size, scale, 30.0, 14.0),
                 &[245, 200, 169, 255]
             );
-            assert_eq!(pixel_at(&off, size, scale, 30.0, 14.0), &[60, 66, 76, 255]);
+            assert_eq!(pixel_at(&off, size, scale, 30.0, 14.0), &[76, 71, 65, 255]);
             assert_eq!(
                 pixel_at(&off, size, scale, 22.0, 22.0),
                 &[248, 248, 248, 255]
@@ -1991,7 +2034,7 @@ mod tests {
             });
             assert_eq!(
                 pixel_at(&over_fill, size, scale, 60.0, 40.0),
-                &[22, 24, 28, 255]
+                &[27, 25, 23, 255]
             );
         }
     }
@@ -2003,7 +2046,7 @@ mod tests {
             let (long, size) = raster(scale, |c| {
                 section_header(c, rect, "WWWWWWWW", "WWWWWWWW", 1.0)
             });
-            let (ellipsis, _) = raster(scale, |c| section_header(c, rect, "…", "…", 1.0));
+            let (ellipsis, _) = raster(scale, |c| section_header(c, rect, "â€¦", "â€¦", 1.0));
             assert_eq!(long, ellipsis, "both lines must truncate at {scale}x");
             assert_ink_inside(&long, size, scale, rect);
             for (top, bottom) in [(12.0, 34.0), (38.0, 56.0)] {
@@ -2305,7 +2348,13 @@ mod tests {
         let mut scroll = SmoothScroll::default();
         scroll.scroll_to(1212.0, 1212.0, now);
         scroll.tick(now + Duration::from_millis(40));
-        assert_eq!(scroll.offset(), 700.6875);
+        // The uncapped ease would be at 700.6875 here; the velocity cap
+        // (3000px/s * 40ms) holds it at 120px instead.
+        let at_cap = scroll.offset();
+        assert!(
+            (at_cap - 120.0).abs() < 0.01,
+            "velocity-capped offset {at_cap}"
+        );
         scroll.clamp(1212.0);
         assert!(
             scroll.moving(),
@@ -2314,13 +2363,13 @@ mod tests {
         scroll.clamp(1092.0);
         assert_eq!(
             scroll.offset(),
-            700.6875,
+            at_cap,
             "resizing must retain a still-visible position"
         );
         scroll.tick(now + Duration::from_millis(41));
         assert_eq!(
             scroll.offset(),
-            700.6875,
+            at_cap,
             "a shorter range must cancel at the current frame instead of reversing its interpolation"
         );
         assert!(!scroll.moving());
@@ -2393,7 +2442,7 @@ mod tests {
                         | windows_sys::Win32::Graphics::Gdi::RDW_UPDATENOW,
                 );
                 windows_sys::Win32::Graphics::Dwm::DwmFlush();
-                crate::preferences::tests::save_window(hwnd, &path);
+                crate::test_support::save_window(hwnd, &path);
                 true
             });
             notice_formatted(
@@ -2438,7 +2487,7 @@ mod tests {
                 let mut pixels = vec![0; size.0 as usize * size.1 as usize * 4];
                 button(
                     &mut Canvas::new(&mut pixels, size, painter),
-                    "Bình thường",
+                    "BÃ¬nh thÆ°á»ng",
                     ButtonStyle::default(),
                 );
                 pixels

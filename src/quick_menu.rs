@@ -98,8 +98,9 @@ impl Menu {
             // ignored while the menu is modeless.
             // SAFETY: window is the live popup; the VK_ESCAPE key message carries no pointers.
             if unsafe { PostMessageW(window, WM_KEYDOWN, VK_ESCAPE as usize, 0) } == 0 {
-                eprintln!(
-                    "HiyoDyna could not dismiss the quick menu: {}",
+                crate::debug_log::warning!(
+                    "input",
+                    "could not dismiss the quick menu: {}",
                     std::io::Error::last_os_error()
                 );
             }

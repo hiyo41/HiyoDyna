@@ -10,11 +10,11 @@ Website: [hiyo41.github.io/HiyoDyna](https://hiyo41.github.io/HiyoDyna/)
 
 ## Features
 
-- Spring-animated capsule that expands after a brief hover and collapses after a short delay, paced by the monitor refresh rate (60-240 Hz) with an optional unlimited frame rate
+- Spring-animated capsule that expands after a brief hover and collapses after a short delay, paced by the monitor refresh rate (60-240 Hz) with a configurable frame rate (match display, unlimited, or any fixed FPS)
 - Live clock with 24- or 12-hour format, smaller seconds, an accent indicator, weekday and date, concave shoulders at the screen edge, rounded lower corners, a soft shadow, and a hover glow
 - Native Win32 and software rendering with bundled Inter typography; no webview, HTML, or JavaScript
 - Player with artwork, source selection, seeking, and synchronized lyrics from AMLL TTML DB, LRCLIB, and NetEase
-- Compact lyrics with a cover-sampled glow, plus native Settings and Find lyrics windows
+- Compact lyrics with a cover-sampled glow, plus Settings and Find lyrics windows
 - Tray and Island quick menus, three pastel accents, left/center/right docking, an optional top gap, and live English/Vietnamese switching
 - Configurable Ctrl+Alt+D fade and click-through, fullscreen auto-retract, optional Start with Windows, and settings in `%APPDATA%\HiyoDyna\settings.ini`
 - In-app Build and Stable updates with SHA-256 and release-signature verification, plus Windows UI Automation and keyboard navigation
@@ -60,25 +60,25 @@ Lyrics come from the free public [AMLL TTML DB](https://github.com/amll-dev/amll
 
 Scroll over the lyric area, use Ctrl+wheel, or press Up/Down to browse lyrics; visible lines keep their live playback highlighting. Choose **Resume lyrics** to follow again, or click a timed line to seek when supported. Wheel input outside the lyric area switches clock/player pages. The source name opens the scrollable session picker. Timing offset and mode are in Settings.
 
-Compact lyrics are enabled by default and can be changed in Settings or the expanded player. When disabled or unavailable, the compact view shows a clock with the active source icon. The collapsed capsule displays the current timed lyric and adapts its width to the text, with a clock fallback when timing is unavailable. Before the next lyric starts, it shows the upcoming line in muted text, retaining the note icon and cover glow. During the final three seconds, the lyric and note gently pulse in brightness while playing; pausing stops the pulse, and the capsule itself stays steady. A baseline-aligned countdown appears only while the wait exceeds three seconds. Compact lyrics display the complete sentence without ellipsis; the capsule grows within the display width and reduces the text size when necessary to fit. Pause indicators follow playback only during long gaps before an upcoming line; completed lyrics retain their final position.
+Compact lyrics are enabled by default and can be changed in Settings. When disabled or unavailable, the compact view shows a clock with the active source icon. The collapsed capsule displays the current timed lyric and adapts its width to the text, with a clock fallback when timing is unavailable. Before the next lyric starts, it shows the upcoming line in muted text, retaining the note icon and cover glow. During the final three seconds, the lyric and note gently pulse in brightness while playing; pausing stops the pulse, and the capsule itself stays steady. A baseline-aligned countdown appears only while the wait exceeds three seconds. Compact lyrics display the complete sentence without ellipsis; the capsule grows within the display width and reduces the text size when necessary to fit. Pause indicators follow playback only during long gaps before an upcoming line; completed lyrics retain their final position.
 
 Lyrics cache lives in `%LOCALAPPDATA%\HiyoDyna\lyrics`, bounded to 128 entries. Successful matches expire after seven days; misses after five minutes. **Clear lyrics cache** removes only this cache. The visual treatment is inspired by [Spicy Lyrics](https://github.com/Spikerko/spicy-lyrics); HiyoDyna has no Spicetify or companion service dependency.
 
 ### Find lyrics
 
-Choose **Find lyrics** in the player footer or **Find lyrics…** in the Island quick menu to search by an editable title and artist. The native window has a current-track header, a search card, scrollable recording rows, and a fixed status/action footer. Results show provider badges, duration, and timing chips: **Words**, **Lines**, or **Unknown** until fetched. Initial, searching, selected-result, empty, provider/network error, and no-target states keep the next action clear. Known untimed results are filtered; a fetched recording must contain synchronized lyrics or be identified as instrumental before it can be applied. Select a recording and choose **Use selected lyrics**; the window closes immediately when the selection is queued. Your choice stays active until the track changes or lyrics are explicitly refreshed; changing the query or track cancels obsolete requests. Searching runs in the background and leaves media controls available. Manual choices apply to the current playback session and are not saved to the automatic-match cache.
+Choose **Find lyrics** in the player footer or **Find lyrics…** in the Island quick menu to search by an editable title and artist. The window has a current-track header, a search card, scrollable recording rows, and a fixed status/action footer. Results show provider badges, duration, and timing chips: **Words**, **Lines**, or **Unknown** until fetched. Initial, searching, selected-result, empty, provider/network error, and no-target states keep the next action clear. Known untimed results are filtered; a fetched recording must contain synchronized lyrics or be identified as instrumental before it can be applied. Select a recording and choose **Use selected lyrics**; the window closes immediately when the selection is queued. Your choice stays active until the track changes or lyrics are explicitly refreshed; changing the query or track cancels obsolete requests. Searching runs in the background and leaves media controls available. Manual choices apply to the current playback session and are not saved to the automatic-match cache.
 
 ### Settings, shortcuts, and fullscreen
 
 Right-click the Island or tray icon for **Clock**, **Music player**, **Resume following lyrics**, **Find lyrics…**, **Fade and click through**, **Settings…**, and **Exit**. While click-through is active, its action becomes **Restore Island interaction**. Open Settings from this menu or the expanded gear for motion, bounce, shadow, accent, clock format, seconds, docking, lyrics, language, startup, and update options.
 
-Settings uses a two-column category sidebar and scrollable cards, with a fixed header and footer. Narrow windows replace the sidebar with a horizontal category row; selecting a category scrolls to its section. The window opens expanded to the work area; the title-bar restore button returns it to the smaller popup. It can be moved, resized, minimized, and left open while using other apps; changes apply immediately. Tab/Shift+Tab reveals each control, Enter/Space activates, Page Up/Down scrolls, and Escape closes the window.
+Settings opens in its own window: a searchable category sidebar with pages for Appearance, Motion, Clock & position, Music & lyrics, Application, and About, and grouped cards for each control. It can be moved, resized, minimized, and left open while using other apps; changes apply immediately, and the search field filters pages and items by name. Tab/Shift+Tab moves focus and Enter/Space activates the focused control.
 
 Settings offers left, center, or right docking and an optional 8 or 16 px top gap. Ctrl+Alt+D is the default shortcut for temporary fading and click-through; capture and apply another combination in Settings. A conflict preserves the previous binding and shows an explanation. Use the tray's **Restore Island interaction** action if the shortcut is unavailable. Fullscreen apps covering the Island's monitor automatically retract and fade it; leaving fullscreen restores it with the selected page and click-through preference retained. Ordinary maximized windows keep it visible. The clock defaults to 24-hour time and also supports 12-hour time. Settings also offers **System**, **English**, or **Vietnamese**, applied immediately to open application windows.
 
 ### Accessibility
 
-The Island exposes named controls and a seek slider through Windows UI Automation. When focused through accessibility tools, Tab moves between controls, Enter/Space activates, Page Up/Down switches pages, Up/Down browses lyrics or sources, Left/Right seeks five seconds when supported, and Escape returns to the capsule.
+The Island exposes named controls and a seek slider through Windows UI Automation. The Find lyrics Search, Use selected lyrics, and Cancel controls and its result rows are exposed the same way. When focused through accessibility tools, Tab moves between controls, Enter/Space activates, Page Up/Down switches pages, Up/Down browses lyrics or sources, Left/Right seeks five seconds when supported, and Escape returns to the capsule.
 
 ## Auto-update
 
@@ -138,6 +138,12 @@ Run the checks before committing:
 ```
 
 CI runs the Rust checks and workflow policy check on `windows-latest`, and the site tests, type check, and build on Ubuntu.
+
+## Debug log
+
+`%LOCALAPPDATA%\HiyoDyna\debug.log` records timestamped, leveled lines (render timings, input, window lifecycle, errors, and panic backtraces) for bug reports. Lines are scrubbed of your profile folder and user name, and the file is capped at 16 MiB with 3 rotated generations (`.1`–`.3`). Settings → About also offers a copy-ready diagnostics block: system info plus this run's errors with counts and source locations.
+
+Verbosity is controlled by `HIYODYNA_LOG_LEVEL` (`error|warn|info|debug|trace|off`, or per-category filters such as `render=trace,media=warn`) or the command-line equivalents `--log-level=…`, `--debug`, `--trace`, `--log-stderr`, `--log-file=<path>`, and `--log-max-mb=<n>`. Defaults are `info` (release) and `debug` (debug builds).
 
 ## Contributing
 

@@ -18,14 +18,6 @@ pub(crate) fn remember_bounds(hwnd: HWND, bounds: RECT) {
     BODY.with(|body| body.set(Some((hwnd, bounds))));
 }
 
-pub(crate) fn radius(width: f32, height: f32) -> f32 {
-    crate::animation::EXPANDED
-        .radius
-        .min(width * 0.5)
-        .min(height * 0.5)
-        .max(0.0)
-}
-
 pub(crate) fn fit_rect(rect: RECT, work: RECT) -> RECT {
     let width = rect
         .right
@@ -100,8 +92,9 @@ pub(crate) unsafe fn place(hwnd: HWND, owner: HWND, size: (f32, f32)) {
         let mut body = RECT::default();
         if !owner.is_null() && IsWindow(owner) != 0 {
             if GetWindowRect(owner, &mut body) == 0 {
-                eprintln!(
-                    "HiyoDyna could not read the owner window rect; using the cursor position"
+                crate::debug_log::warning!(
+                    "window",
+                    "could not read the owner window rect; using the cursor position"
                 );
                 let mut point = windows_sys::Win32::Foundation::POINT::default();
                 GetCursorPos(&mut point);
@@ -122,7 +115,10 @@ pub(crate) unsafe fn place(hwnd: HWND, owner: HWND, size: (f32, f32)) {
             BODY.with(|cached| cached.set(None));
             let mut point = windows_sys::Win32::Foundation::POINT::default();
             if GetCursorPos(&mut point) == 0 {
-                eprintln!("HiyoDyna could not read the cursor position for placement");
+                crate::debug_log::warning!(
+                    "window",
+                    "could not read the cursor position for placement"
+                );
             }
             body = RECT {
                 left: point.x,

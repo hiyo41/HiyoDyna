@@ -17,14 +17,19 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [target.'cfg(windows)'.dependencies]
+# The Settings window is a small GPUI application hosted on its own thread
+# (see src/preferences). GPUI is reached only through the Kit facade.
+gpui-kit = "1"
+smol = "2"
 windows-core = { version = "0.101.0", git = "https://github.com/microsoft/windows-rs", rev = "8e8f5cb9ad851aaa33c988c00a6c025e93f5fc39" }
-windows = { version = "0.101.0", git = "https://github.com/microsoft/windows-rs", rev = "8e8f5cb9ad851aaa33c988c00a6c025e93f5fc39", features = ["Foundation", "Foundation_Collections", "Media_Control", "Storage_Streams", "Win32_System_WinRT", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }
+windows = { version = "0.101.0", git = "https://github.com/microsoft/windows-rs", rev = "8e8f5cb9ad851aaa33c988c00a6c025e93f5fc39", features = ["Foundation", "Foundation_Collections", "Media_Control", "Storage_Streams", "Win32_System_WinRT", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi"] }
 # Media async operations are awaited with a deadline, which needs the
 # IAsyncOperation/AsyncStatus surface from this crate (already in the tree
 # through the windows dependency; the version stays locked in Cargo.lock).
 windows-future = { version = "0.101.0", git = "https://github.com/microsoft/windows-rs", rev = "8e8f5cb9ad851aaa33c988c00a6c025e93f5fc39" }
 windows-sys = { version = "0.101.0", git = "https://github.com/microsoft/windows-rs", rev = "8e8f5cb9ad851aaa33c988c00a6c025e93f5fc39", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_Media",
@@ -41,6 +46,10 @@ windows-sys = { version = "0.101.0", git = "https://github.com/microsoft/windows
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# UI integration tests drive the real Settings view in a headless window.
+gpui-kit = { version = "1", features = ["test-support"] }
 
 [profile.release]
 opt-level = "s"

@@ -1,15 +1,18 @@
 // The complete shared palette is consumed incrementally by native UI components.
 #![allow(dead_code)]
 
-pub(crate) const BG: [u8; 3] = [10, 11, 13];
-pub(crate) const SURFACE: [u8; 3] = [22, 24, 28];
-pub(crate) const SURFACE_RAISED: [u8; 3] = [30, 33, 39];
-pub(crate) const BORDER: [u8; 3] = [42, 46, 54];
-pub(crate) const BORDER_STRONG: [u8; 3] = [60, 66, 76];
+// Neutral-cool charcoal steps (arrays are [B, G, R]): each layer is a
+// small, even step up so panels, cards and controls separate by tone
+// instead of reading as one warm-black wash.
+pub(crate) const BG: [u8; 3] = [16, 15, 14];
+pub(crate) const SURFACE: [u8; 3] = [27, 25, 23];
+pub(crate) const SURFACE_RAISED: [u8; 3] = [38, 35, 32];
+pub(crate) const BORDER: [u8; 3] = [54, 51, 47];
+pub(crate) const BORDER_STRONG: [u8; 3] = [76, 71, 65];
 pub(crate) const TEXT: [u8; 3] = [248, 248, 248];
-pub(crate) const MUTED: [u8; 3] = [168, 174, 184];
-pub(crate) const DIM: [u8; 3] = [112, 118, 128];
-pub(crate) const INVERSE: [u8; 3] = [10, 11, 13];
+pub(crate) const MUTED: [u8; 3] = [186, 178, 169];
+pub(crate) const DIM: [u8; 3] = [132, 124, 115];
+pub(crate) const INVERSE: [u8; 3] = BG;
 pub(crate) const ICE: [u8; 3] = [245, 200, 169];
 pub(crate) const AMBER: [u8; 3] = [168, 201, 246];
 pub(crate) const MINT: [u8; 3] = [200, 232, 167];
@@ -55,15 +58,15 @@ mod tests {
 
     #[test]
     fn tokens_have_exact_bgr_values() {
-        assert_eq!(BG, [10, 11, 13]);
-        assert_eq!(SURFACE, [22, 24, 28]);
-        assert_eq!(SURFACE_RAISED, [30, 33, 39]);
-        assert_eq!(BORDER, [42, 46, 54]);
-        assert_eq!(BORDER_STRONG, [60, 66, 76]);
+        assert_eq!(BG, [16, 15, 14]);
+        assert_eq!(SURFACE, [27, 25, 23]);
+        assert_eq!(SURFACE_RAISED, [38, 35, 32]);
+        assert_eq!(BORDER, [54, 51, 47]);
+        assert_eq!(BORDER_STRONG, [76, 71, 65]);
         assert_eq!(TEXT, [248, 248, 248]);
-        assert_eq!(MUTED, [168, 174, 184]);
-        assert_eq!(DIM, [112, 118, 128]);
-        assert_eq!(INVERSE, [10, 11, 13]);
+        assert_eq!(MUTED, [186, 178, 169]);
+        assert_eq!(DIM, [132, 124, 115]);
+        assert_eq!(INVERSE, BG);
         assert_eq!(ICE, [245, 200, 169]);
         assert_eq!(AMBER, [168, 201, 246]);
         assert_eq!(MINT, [200, 232, 167]);

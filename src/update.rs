@@ -230,13 +230,14 @@ impl CheckSession {
                     }
                 }
                 let _guard = BusyGuard;
+                let _span = crate::debug_log::span("update", "manual check");
                 let identity = BuildIdentity::current();
                 let running_official = identity.tag.as_deref().is_some_and(is_official_tag);
                 let result = select_release(channel, running_official)
                     .map(|release| classify(release, &identity))
                     .unwrap_or_else(CheckStatus::Error);
                 if let CheckStatus::Error(error) = &result {
-                    eprintln!("Manual update check: {error}");
+                    crate::report::trouble(&format!("manual update check: {error}"));
                 }
                 let _ = sender.send(result);
             });
@@ -1903,6 +1904,9 @@ pub(crate) fn log_path() -> String {
 }
 
 pub(crate) fn log(message: &str) {
+    // Mirror into the unified debug log; auto-update.log below stays
+    // the dedicated record either way.
+    crate::debug_log::info!("update", "{message}");
     let path = log_path();
     let path = Path::new(&path);
     if let Some(parent) = path.parent() {

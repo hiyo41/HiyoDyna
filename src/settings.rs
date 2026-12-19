@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::animation::SpringTuning;
 use crate::clock::ClockFormat;
@@ -10,6 +12,76 @@ pub enum DockAnchor {
     #[default]
     Center,
     Right,
+}
+
+struct SaveState {
+    pending: Option<Settings>,
+    worker_running: bool,
+}
+
+// Lock order: SAVE_LOCK, then SAVE_STATE. SAVE_LOCK serializes every disk
+// write (debounced worker and exit flush) with its pending snapshot so an
+// older in-flight save can never rename over a newer flushed one.
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+static SAVE_STATE: Mutex<SaveState> = Mutex::new(SaveState {
+    pending: None,
+    worker_running: false,
+});
+
+fn save_lock() -> std::sync::MutexGuard<'static, ()> {
+    SAVE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn save_state_lock() -> std::sync::MutexGuard<'static, SaveState> {
+    SAVE_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn report_save_result(result: std::io::Result<()>) {
+    if let Err(error) = result {
+        crate::report::trouble(&format!("HiyoDyna could not save settings: {error}"));
+    }
+}
+
+fn flush_pending() {
+    let result = {
+        let _guard = save_lock();
+        save_state_lock()
+            .pending
+            .take()
+            .map(|settings| settings.save())
+    };
+    if let Some(result) = result {
+        report_save_result(result);
+    }
+}
+
+fn run_save_worker() {
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let result = {
+            let _save_guard = save_lock();
+            let pending = {
+                let mut state = save_state_lock();
+                if let Some(settings) = state.pending.take() {
+                    Some(settings)
+                } else {
+                    state.worker_running = false;
+                    None
+                }
+            };
+            match pending {
+                Some(settings) => Some(settings.save()),
+                None => return,
+            }
+        };
+        if let Some(result) = result {
+            report_save_result(result);
+        }
+    }
 }
 
 impl DockAnchor {
@@ -57,6 +129,48 @@ pub(crate) enum LyricsMode {
     Words,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FrameRate {
+    /// Pace frames with a refresh-derived timer (the legacy default).
+    #[default]
+    Display,
+    /// A 1 ms timer; presentation still waits for vblank, so this is the
+    /// most responsive mode when a frame runs long.
+    Unlimited,
+    /// At most this many frames per second.
+    Fixed(u32),
+}
+
+impl FrameRate {
+    /// Caps accepted from settings and the frame timer: below the supported
+    /// panels' slowest useful rate and above any refresh it can pace.
+    pub(crate) const MIN_FPS: u32 = 1;
+    pub(crate) const MAX_FPS: u32 = 500;
+
+    /// Quick choices offered by the Settings dropdown, newest panels first.
+    pub(crate) const PRESETS: [u32; 9] = [360, 240, 165, 144, 120, 90, 75, 60, 30];
+
+    pub(crate) fn as_str(self) -> String {
+        match self {
+            Self::Display => "display".to_owned(),
+            Self::Unlimited => "unlimited".to_owned(),
+            Self::Fixed(fps) => fps.to_string(),
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "display" => Some(Self::Display),
+            "unlimited" => Some(Self::Unlimited),
+            number => number
+                .parse::<u32>()
+                .ok()
+                .filter(|fps| (Self::MIN_FPS..=Self::MAX_FPS).contains(fps))
+                .map(Self::Fixed),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Settings {
     pub motion: MotionPreset,
@@ -67,7 +181,7 @@ pub(crate) struct Settings {
     pub clock: ClockFormat,
     pub accent: AccentPreset,
     pub show_seconds: bool,
-    pub unlimited_fps: bool,
+    pub frame_rate: FrameRate,
     pub update: UpdateChannel,
     pub lyrics: LyricsMode,
     pub lyric_offset_ms: i32,
@@ -79,20 +193,20 @@ pub(crate) struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            motion: MotionPreset::Normal,
-            bounce: BouncePreset::Medium,
-            shadow: true,
+            motion: MotionPreset::Slow,
+            bounce: BouncePreset::High,
+            shadow: false,
             top_gap: 0.0,
             dock: DockAnchor::Center,
             clock: ClockFormat::TwentyFourHour,
             accent: AccentPreset::Ice,
             show_seconds: true,
-            unlimited_fps: false,
-            update: UpdateChannel::Build,
+            frame_rate: FrameRate::Display,
+            update: UpdateChannel::Stable,
             lyrics: LyricsMode::Auto,
             lyric_offset_ms: 0,
             compact_lyrics: true,
-            language: crate::i18n::Language::System,
+            language: crate::i18n::Language::English,
             shortcut: crate::hotkey::Shortcut::default(),
         }
     }
@@ -185,10 +299,17 @@ impl Settings {
                     _ => {}
                 },
                 "unlimited_fps" => match value {
-                    "on" => settings.unlimited_fps = true,
-                    "off" => settings.unlimited_fps = false,
+                    // Legacy boolean key: on was the 1 ms timer, off the
+                    // refresh-derived one.
+                    "on" => settings.frame_rate = FrameRate::Unlimited,
+                    "off" => settings.frame_rate = FrameRate::Display,
                     _ => {}
                 },
+                "frame_rate" => {
+                    if let Some(rate) = FrameRate::parse(value) {
+                        settings.frame_rate = rate;
+                    }
+                }
                 "update" => {
                     if let Some(update) = UpdateChannel::parse(value) {
                         settings.update = update;
@@ -229,7 +350,7 @@ impl Settings {
 
     pub fn serialize(&self) -> String {
         format!(
-            "motion={}\nbounce={}\nshadow={}\ntop_gap={}\ndock={}\nclock={}\naccent={}\nseconds={}\nunlimited_fps={}\nupdate={}\nlyrics={}\nlyric_offset_ms={}\ncompact_lyrics={}\nlanguage={}\nshortcut={}\n",
+            "motion={}\nbounce={}\nshadow={}\ntop_gap={}\ndock={}\nclock={}\naccent={}\nseconds={}\nframe_rate={}\nupdate={}\nlyrics={}\nlyric_offset_ms={}\ncompact_lyrics={}\nlanguage={}\nshortcut={}\n",
             self.motion.as_str(),
             self.bounce.as_str(),
             if self.shadow { "soft" } else { "off" },
@@ -241,7 +362,7 @@ impl Settings {
             },
             self.accent.as_str(),
             if self.show_seconds { "on" } else { "off" },
-            if self.unlimited_fps { "on" } else { "off" },
+            self.frame_rate.as_str(),
             self.update.as_str(),
             match self.lyrics {
                 LyricsMode::Auto => "auto",
@@ -276,11 +397,15 @@ impl Settings {
             Err(error) => {
                 // An unreadable or undecodable file is preserved: the next save
                 // would otherwise replace the user's settings with defaults.
-                eprintln!("HiyoDyna could not read {}: {error}", path.display());
+                crate::report::trouble(&format!(
+                    "HiyoDyna could not read {}: {error}",
+                    path.display()
+                ));
                 let backup = path.with_extension("ini.bak");
                 if fs::rename(path, &backup).is_ok() {
-                    eprintln!(
-                        "HiyoDyna kept the previous settings in {}",
+                    crate::debug_log::warning!(
+                        "settings",
+                        "kept the previous settings in {}",
                         backup.display()
                     );
                 }
@@ -300,6 +425,39 @@ impl Settings {
             ));
         };
         self.save_to(&path)
+    }
+
+    /// Schedules a coalesced save ~300 ms later on a worker thread so a
+    /// settings click never blocks the UI thread on disk sync. Rapid toggles
+    /// collapse into one write of the latest state. Call
+    /// [`Settings::flush_pending_save`] before exit/restart so the last
+    /// toggle is not lost.
+    pub fn save_debounced(self) {
+        let spawn = {
+            let mut state = save_state_lock();
+            state.pending = Some(self);
+            if state.worker_running {
+                false
+            } else {
+                state.worker_running = true;
+                true
+            }
+        };
+        if !spawn {
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("settings-save".into())
+            .spawn(run_save_worker);
+        if spawned.is_err() {
+            save_state_lock().worker_running = false;
+            flush_pending();
+        }
+    }
+
+    /// Writes any debounced save still pending (used on exit/restart).
+    pub fn flush_pending_save() {
+        flush_pending();
     }
 
     fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
@@ -420,14 +578,6 @@ impl AccentPreset {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Ice => "Ice",
-            Self::Amber => "Amber",
-            Self::Mint => "Mint",
-        }
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             Self::Ice => "ice",
@@ -486,7 +636,7 @@ mod tests {
         let path = dir.join("settings.ini");
         // UTF-16 LE is what Notepad's "Unicode" encoding writes.
         std::fs::write(&path, [0xFF, 0xFE, b'a', 0]).unwrap();
-        let loaded = super::Settings::load_from(&path, super::UpdateChannel::Build);
+        let loaded = super::Settings::load_from(&path, super::UpdateChannel::Stable);
         assert_eq!(loaded.serialize(), super::Settings::default().serialize());
         assert!(!path.exists(), "the unreadable file must be moved aside");
         assert!(
@@ -500,7 +650,7 @@ mod tests {
     fn new_ui_preferences_default_and_survive_serialization() {
         let defaults = super::Settings::default().serialize();
         assert!(defaults.lines().any(|line| line == "compact_lyrics=on"));
-        assert!(defaults.lines().any(|line| line == "language=system"));
+        assert!(defaults.lines().any(|line| line == "language=en"));
         assert!(defaults.lines().any(|line| line == "shortcut=3:68"));
         let changed = super::Settings::parse("compact_lyrics=off\nlanguage=vi\nshortcut=6:37\n");
         let saved = changed.serialize();
@@ -509,30 +659,66 @@ mod tests {
         }
         assert_eq!(super::Settings::parse(&saved), changed);
         assert_eq!(
-            super::Settings::parse("language=bad\nshortcut=0:68\ncompact_lyrics=bad"),
+            super::Settings::parse_with_default(
+                "language=bad\nshortcut=0:68\ncompact_lyrics=bad",
+                super::UpdateChannel::Stable,
+            ),
             super::Settings::default()
         );
     }
     #[test]
     fn settings_accept_a_utf8_bom() {
         let settings = super::Settings::parse("\u{feff}unlimited_fps=on\nclock=12\n");
-        assert!(settings.unlimited_fps);
+        assert_eq!(settings.frame_rate, super::FrameRate::Unlimited);
         assert_eq!(settings.clock, ClockFormat::TwelveHour);
     }
 
     #[test]
-    fn unlimited_fps_round_trips_and_defaults_off() {
-        assert!(!super::Settings::default().unlimited_fps);
-
-        let settings = super::Settings::parse("unlimited_fps=on\n");
-        assert!(settings.unlimited_fps);
-        assert!(
-            settings
-                .serialize()
-                .lines()
-                .any(|line| line == "unlimited_fps=on")
+    fn frame_rate_round_trips_and_reads_the_legacy_boolean() {
+        assert_eq!(
+            super::Settings::default().frame_rate,
+            super::FrameRate::Display
         );
-        assert!(super::Settings::parse(&settings.serialize()).unlimited_fps);
+        for rate in [
+            super::FrameRate::Display,
+            super::FrameRate::Unlimited,
+            super::FrameRate::Fixed(30),
+            super::FrameRate::Fixed(120),
+            super::FrameRate::Fixed(97),
+        ] {
+            let settings = Settings {
+                frame_rate: rate,
+                ..Settings::default()
+            };
+            assert_eq!(Settings::parse(&settings.serialize()).frame_rate, rate);
+            assert!(
+                settings
+                    .serialize()
+                    .lines()
+                    .any(|line| line == format!("frame_rate={}", rate.as_str()))
+            );
+        }
+        // The old boolean key keeps its meaning: on was the 1 ms timer.
+        assert_eq!(
+            Settings::parse("unlimited_fps=on\n").frame_rate,
+            super::FrameRate::Unlimited
+        );
+        assert_eq!(
+            Settings::parse("unlimited_fps=off\n").frame_rate,
+            super::FrameRate::Display
+        );
+        for invalid in [
+            "frame_rate=abc",
+            "frame_rate=0",
+            "frame_rate=501",
+            "frame_rate=-5",
+        ] {
+            assert_eq!(
+                Settings::parse(invalid).frame_rate,
+                super::FrameRate::Display,
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
@@ -622,16 +808,18 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_normal_medium_soft_flush_and_24_hour() {
+    fn defaults_are_slow_high_flat_flush_and_24_hour() {
         let settings = Settings::default();
 
-        assert_eq!(settings.motion, MotionPreset::Normal);
-        assert_eq!(settings.bounce, BouncePreset::Medium);
-        assert!(settings.shadow);
+        assert_eq!(settings.motion, MotionPreset::Slow);
+        assert_eq!(settings.bounce, BouncePreset::High);
+        assert!(!settings.shadow);
         assert_eq!(settings.top_gap, 0.0);
         assert_eq!(settings.dock, super::DockAnchor::Center);
         assert_eq!(super::DockAnchor::default(), super::DockAnchor::Center);
         assert_eq!(settings.clock, ClockFormat::TwentyFourHour);
+        assert_eq!(settings.update, UpdateChannel::Stable);
+        assert_eq!(settings.language, crate::i18n::Language::English);
     }
 
     #[test]
@@ -652,9 +840,9 @@ mod tests {
             "motion=turbo\nbounce=high\nshadow=maybe\ntop_gap=5\nclock=13\nnonsense\n",
         );
 
-        assert_eq!(settings.motion, MotionPreset::Normal);
+        assert_eq!(settings.motion, MotionPreset::Slow);
         assert_eq!(settings.bounce, BouncePreset::High);
-        assert!(settings.shadow);
+        assert!(!settings.shadow);
         assert_eq!(settings.top_gap, 0.0);
         assert_eq!(settings.clock, ClockFormat::TwentyFourHour);
     }
@@ -695,7 +883,11 @@ mod tests {
             ..Settings::default()
         }
         .tuning();
-        let normal = Settings::default().tuning();
+        let normal = Settings {
+            motion: MotionPreset::Normal,
+            ..Settings::default()
+        }
+        .tuning();
         let fast = Settings {
             motion: MotionPreset::Fast,
             ..Settings::default()
@@ -717,7 +909,11 @@ mod tests {
             ..Settings::default()
         }
         .tuning();
-        let medium = Settings::default().tuning();
+        let medium = Settings {
+            bounce: BouncePreset::Medium,
+            ..Settings::default()
+        }
+        .tuning();
         let high = Settings {
             bounce: BouncePreset::High,
             ..Settings::default()
@@ -733,15 +929,15 @@ mod tests {
     }
 
     #[test]
-    fn shadow_off_removes_the_shadow() {
-        assert_eq!(Settings::default().shadow_opacity(), 0.22);
+    fn shadow_toggle_controls_the_shadow() {
+        assert_eq!(Settings::default().shadow_opacity(), 0.0);
         assert_eq!(
             Settings {
-                shadow: false,
+                shadow: true,
                 ..Settings::default()
             }
             .shadow_opacity(),
-            0.0
+            0.22
         );
     }
 

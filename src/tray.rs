@@ -15,7 +15,6 @@ pub(crate) const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 2;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum TrayCommand {
-    Settings,
     Motion(MotionPreset),
     Bounce(BouncePreset),
     Shadow(bool),
@@ -25,7 +24,7 @@ pub(crate) enum TrayCommand {
     Clock(ClockFormat),
     Accent(AccentPreset),
     ShowSeconds(bool),
-    UnlimitedFps(bool),
+    FrameRate(crate::settings::FrameRate),
     Lyrics(LyricsMode),
     LyricOffset(i32),
     CompactLyrics(bool),
@@ -36,7 +35,6 @@ pub(crate) enum TrayCommand {
     ToggleAutostart,
     Restart,
     OpenSettingsFolder,
-    About,
     Reset,
     Exit,
 }
@@ -78,8 +76,9 @@ impl Tray {
             (unsafe { Shell_NotifyIconW(NIM_MODIFY, data) }) != 0
         });
         if !accepted {
-            eprintln!(
-                "HiyoDyna could not update the tray icon: {}",
+            crate::debug_log::warning!(
+                "tray",
+                "could not update the tray icon: {}",
                 std::io::Error::last_os_error()
             );
         }
@@ -92,8 +91,9 @@ impl Tray {
         copy_wide(&mut self.data.szInfo, text);
         // SAFETY: data is this tray icon's initialized persistent NOTIFYICONDATAW.
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data) } == 0 {
-            eprintln!(
-                "HiyoDyna could not show the tray notification: {}",
+            crate::debug_log::warning!(
+                "tray",
+                "could not show the tray notification: {}",
                 std::io::Error::last_os_error()
             );
         }
@@ -127,8 +127,9 @@ impl Drop for Tray {
     fn drop(&mut self) {
         // SAFETY: same persistent data; the shell identity (hwnd + uID) is unchanged since NIM_ADD.
         if unsafe { Shell_NotifyIconW(NIM_DELETE, &self.data) } == 0 {
-            eprintln!(
-                "HiyoDyna could not remove the tray icon: {}",
+            crate::debug_log::warning!(
+                "tray",
+                "could not remove the tray icon: {}",
                 std::io::Error::last_os_error()
             );
         }

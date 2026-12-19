@@ -56,25 +56,6 @@ impl Shortcut {
             && self.modifiers & !15 == 0
             && matches!(self.key, 0x20..=0x28 | 0x2d..=0x2e | 0x30..=0x39 | 0x41..=0x5a | 0x70..=0x87)
     }
-    pub fn from_key(key: u32) -> Option<Self> {
-        #[cfg(windows)]
-        // SAFETY: synchronous USER32 key-state reads only; the extern block introduces no memory
-        // arguments.
-        let modifiers = unsafe {
-            #[link(name = "user32")]
-            unsafe extern "system" {
-                fn GetKeyState(key: i32) -> i16;
-            }
-            u32::from(GetKeyState(0x12) < 0)
-                | (u32::from(GetKeyState(0x11) < 0) << 1)
-                | (u32::from(GetKeyState(0x10) < 0) << 2)
-                | (u32::from(GetKeyState(0x5b) < 0 || GetKeyState(0x5c) < 0) << 3)
-        };
-        #[cfg(not(windows))]
-        let modifiers = 0;
-        let shortcut = Self { modifiers, key };
-        shortcut.is_valid().then_some(shortcut)
-    }
 }
 
 /// Outcome of [`registration`]. `Existing` is distinct from `Created`

@@ -1,11 +1,15 @@
 /target/
 /dist/
 /.worktrees/
-/.superpowers/
-/docs/superpowers/
 **/*.rs.bk
 
-# Local AI tooling and design-review runtime state.
 /.opencode/
 /.impeccable/*
 !/.impeccable/config.json
+
+/docs/agents/
+/.scratch/
+/handoff.md
+/GLOSSARY.md
+/GLOSSARY-MAP.md
+/docs/adr/

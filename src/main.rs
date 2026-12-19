@@ -17,14 +17,15 @@ mod clock;
 #[cfg(windows)]
 mod compact;
 mod compact_glow;
-#[cfg(windows)]
-mod dark_scrollbar;
+mod debug_log;
 #[cfg(any(windows, test))]
 mod display;
 #[cfg(windows)]
 mod fullscreen;
 #[cfg(any(windows, test))]
 mod geometry;
+#[cfg(windows)]
+mod gpu_surface;
 mod hotkey;
 #[cfg(any(windows, test))]
 mod hover;
@@ -56,6 +57,8 @@ mod report;
 mod settings;
 #[cfg(any(windows, test))]
 mod sha256;
+#[cfg(all(test, windows))]
+mod test_support;
 #[cfg(any(windows, test))]
 mod text;
 mod theme;
@@ -72,13 +75,17 @@ mod window_chrome;
 
 #[cfg(windows)]
 fn main() {
+    // Debug log first: the update-helper path below must be logged too,
+    // and a panic anywhere must land in the log with a backtrace.
+    debug_log::init();
+    debug_log::install_panic_hook();
     if update::is_apply_helper_invocation() {
         update::run_apply_helper();
+        debug_log::flush();
         return;
     }
-    dark_scrollbar::initialize();
     if let Err(error) = window::run() {
-        eprintln!("HiyoDyna could not start: {error}");
+        crate::report::trouble(&format!("HiyoDyna could not start: {error}"));
         native_ui::notice_formatted(
             std::ptr::null_mut(),
             "HiyoDyna",

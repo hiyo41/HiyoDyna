@@ -155,7 +155,12 @@ catalog! {
     MusicLyricsDescription => ("Timing & display", "Đồng bộ và hiển thị"),
     Application => ("Application", "Ứng dụng"),
     ApplicationDescription => ("Startup & updates", "Khởi động và cập nhật"),
-    UnlimitedFps => ("Unlimited FPS", "FPS không giới hạn"),
+    FrameRate => ("Frame rate", "Tốc độ khung hình"),
+    MatchDisplay => ("Match display", "Theo màn hình"),
+    Unlimited => ("Unlimited", "Không giới hạn"),
+    CustomFrameRate => ("Custom frame rate", "Tốc độ khung hình tùy chỉnh"),
+    CustomOption => ("Custom…", "Tùy chỉnh…"),
+    FrameRateHint => ("0 means unlimited; common values are 30, 60, 120 and 144.", "0 nghĩa là không giới hạn; các giá trị phổ biến: 30, 60, 120 và 144."),
     PreferencesDescription => ("Appearance, motion and playback", "Giao diện, chuyển động và phát nhạc"),
     Accent => ("Accent", "Màu nhấn"),
     Ice => ("Ice", "Băng"),
@@ -490,6 +495,7 @@ pub(crate) fn format_copy_in(
     result
 }
 
+#[cfg(test)]
 pub(crate) fn search_result_count_in(language: Language, count: usize, incomplete: bool) -> String {
     let template = match (count == 1, incomplete) {
         (true, false) => Message::SingleSearchResult,

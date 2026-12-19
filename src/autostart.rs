@@ -36,7 +36,7 @@ pub(crate) fn is_enabled() -> bool {
         Ok(Some(value)) => matches_target(&value, &target),
         Ok(None) => false,
         Err(error) => {
-            eprintln!("HiyoDyna could not read autostart state: {error}");
+            crate::debug_log::warning!("autostart", "could not read autostart state: {error}");
             false
         }
     }
