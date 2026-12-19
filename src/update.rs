@@ -1184,7 +1184,7 @@ fn epoch_seconds(time: std::time::SystemTime) -> Option<i64> {
 /// A key held in CI raises the bar against token compromise (the
 /// attacker needs a second exfiltration step) without stopping an
 /// attacker who already owns CI — that residual risk is accepted.
-const SIGNING_PUBLIC_KEY_BLOB_HEX: &str = "45435331200000007b97d48b8b764acf1988958aebc99db34b2b8da07fc99f33faf7dcbbf04b8670fde287a8e8d25dc03b632e18ea615bf54ea8bbadc2ba5cdd77c92086e260bf19";
+const SIGNING_PUBLIC_KEY_BLOB_HEX: &str = "4543533120000000feef11d366cd014b60eb7ab7bd5b08b7a3f50caf5401463d373ff1409d8902d1e938c2a817c4b033277e1c55a4ef14db6eca9739078ec79f296ceaf4bae13374";
 
 #[cfg(test)]
 const FIXTURE_PUBLIC_BLOB_HEX: &str = "4543533120000000b7ad921e7d6f285767985af4c9470181f06d3222f94148dc2bb8fb6f17083da571cf26339f85566986b47313dac127762a96d6c06c98651c26cc863a7dcd868c";
