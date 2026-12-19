@@ -2487,7 +2487,7 @@ mod tests {
                 let mut pixels = vec![0; size.0 as usize * size.1 as usize * 4];
                 button(
                     &mut Canvas::new(&mut pixels, size, painter),
-                    "BÃ¬nh thÆ°á»ng",
+                    "Bình thường",
                     ButtonStyle::default(),
                 );
                 pixels

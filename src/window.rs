@@ -2212,7 +2212,7 @@ impl Surface {
                         crate::i18n::tr("Open music player").to_owned()
                     } else {
                         format!(
-                            "{} â€” {}",
+                            "{} — {}",
                             crate::i18n::tr("Open clock"),
                             crate::text::clock_hint(clock, settings.clock)
                         )
@@ -2232,7 +2232,7 @@ impl Surface {
             access.update(
                 if self.player.music && state.progress() > 0.9 {
                     crate::i18n::format_copy(
-                        "HiyoDyna: {title} â€” {artist}",
+                        "HiyoDyna: {title} — {artist}",
                         &[
                             ("title", &self.player.snapshot.title),
                             ("artist", &self.player.snapshot.artist),
