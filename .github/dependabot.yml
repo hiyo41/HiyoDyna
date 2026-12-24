@@ -15,6 +15,6 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     ignore:
-      # TypeScript 7.0 lacks the API required by astro check.
+      # TypeScript 7 breaks @astrojs/check's "typescript" peer range.
       - dependency-name: typescript
-        versions: [">=7.0.0 <7.1.0"]
+        versions: [">=7.0.0"]
